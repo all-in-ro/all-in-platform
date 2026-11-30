@@ -77,6 +77,7 @@ import {
 } from "../lib/aif/api";
 import AllInAdminShopWorkflows, { type AllInAdminShopWorkflowMode } from "./AllInAdminShopWorkflows";
 import AllInAdminShiftRepair from "./AllInAdminShiftRepair";
+import AllInSettlementAttribution, { SettlementActors } from "../components/AllInSettlementAttribution";
 
 
 export type AllInAdminMagazinDashboardProps = {
@@ -283,6 +284,8 @@ function saleTypeBadge(value: string, balanceDue?: unknown) {
 
 
 type AdminRecentSaleExtended = AifAdminShopRecentSale & {
+  settlementOriginalActor?: string | null;
+  settlementReceiptActor?: string | null;
   originalSoldAt?: string | null;
   exchangeReturnOnly?: boolean;
   settlementAmount?: number | null;
@@ -2879,11 +2882,15 @@ export default function AllInAdminMagazinDashboard({
           />
         </section>
 
+        {/* Independent read-only ledger; never used as an input to the financial cards. */}
+        <AllInSettlementAttribution key={locationCode} locationCode={locationCode} from={applied.from} to={applied.to} employee={applied.employee || undefined} admin refreshKey={data?.generatedAt} />
+
         <section className="grid gap-3">
           <div className={`${card} overflow-hidden`}>
             <div className="border-b border-white/10 px-4 py-3">
               <p className="text-[9px] uppercase tracking-[0.14em] text-white/42">Csapat</p>
               <h2 className="mt-1 text-base">Eladók teljesítménye • rendezett hitelekkel</h2>
+              <p className="mt-1.5 text-[11px] leading-5 text-white/60">A hitelbefizetés forgalma és a teljesen rendezett hiteles termék darabszáma a fizetés napján, a befizetést elszámoló eladónál jelenik meg. Az eredeti hiteles elvitel a kiadó eladónál marad. Ez nem új tranzakció. A fenti befizetéskövetés külön tájékoztatás, nem hozzáadandó forgalom.</p>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full min-w-[760px] border-collapse text-xs">
@@ -3053,7 +3060,9 @@ export default function AllInAdminMagazinDashboard({
                         ) : null}
                       </td>
                       <td className="min-w-[145px] px-3 py-3">
-                        <p>{sale.actor || "-"}</p>
+                        {settlement ? <SettlementActors originalActor={settlementMeta.settlementOriginalActor}
+                          receiptActor={settlementMeta.settlementReceiptActor} reportActor={sale.actor}
+                          originalSoldAt={settlementMeta.originalSoldAt} paidAt={sale.soldAt} approximate={settlementMeta.settlementApproximate} /> : <p>{sale.actor || "-"}</p>}
                         {sale.transferId ? (
                           <p className="mt-1 rounded-lg border border-[#9be9e5]/30 bg-[#2a8d8b]/15 px-2 py-1 text-[10px] text-[#bff8f5]" title="Elfogadott eladói elszámolási átvezetés, nem új készletmozgás">
                             Átvezetve: {sale.transferredFrom || sale.originalActor || "-"} → {sale.transferredTo || sale.actor}
@@ -3183,7 +3192,7 @@ export default function AllInAdminMagazinDashboard({
                               <span>{sale.customerName || "Nincs kliens megadva"}</span>
                             </div>
                             <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-                              {[["Eredeti eladás", dateTime(settlementMeta.originalSoldAt)], ["Befizetés", dateTime(sale.soldAt)], ["Terméksori befizetés", money(settlementMeta.settlementAmount)], ["Rögzítette", sale.actor || "–"]].map(([label,value]) => (
+                              {[["Eredeti eladás", dateTime(settlementMeta.originalSoldAt)], ["Befizetés", dateTime(sale.soldAt)], [settlementMeta.settlementApproximate ? "Becsült terméksori rész" : "Terméksori befizetés", money(settlementMeta.settlementAmount)], ["Eredetileg kiadta", settlementMeta.settlementOriginalActor || "Nem ismert"], ["Pénzt átvette", settlementMeta.settlementReceiptActor || "Nem ismert"], ["Befizetés elszámolása", sale.actor || "Nem ismert"]].map(([label,value]) => (
                                 <div key={label} className="min-w-0 rounded-xl bg-white/[0.04] px-3 py-2"><p className="text-[10px] text-white/55">{label}</p><p className="mt-1 break-words text-sm tabular-nums text-white">{value}</p></div>
                               ))}
                             </div>
