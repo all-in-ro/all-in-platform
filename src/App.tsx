@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LogOut, UserRound, X } from "lucide-react";
 import Login from "./pages/Login";
 import AllInHome from "./pages/AllInHome";
@@ -77,7 +77,7 @@ type ScreenName =
 type Screen = { name: ScreenName };
 
 type Session =
-  | { role: "admin"; actor: string }
+  | { role: "admin"; actor: string; sessionScope?: string }
   | {
       role: "shop";
       shopId: ShopId;
@@ -85,13 +85,18 @@ type Session =
       locationCode?: string;
       locationName?: string;
       actor: string;
+      sessionScope?: string;
     };
 
 const SHOP_INACTIVITY_LOGOUT_MS = 10 * 60 * 1000;
-const INACTIVITY_CHECK_MS = 15 * 1000;
-const SESSION_ACTIVITY_HEARTBEAT_MS = 45 * 1000;
+const INACTIVITY_CHECK_MS = 5 * 1000;
+const SESSION_ACTIVITY_HEARTBEAT_MS = 30 * 1000;
+const SESSION_ACTIVITY_RETRY_MS = 5 * 1000;
 const LAST_LOGIN_MODE_KEY = "allin:last-login-mode";
-const LAST_ACTIVITY_AT_KEY = "allin:last-activity-at:v1";
+const LAST_ACTIVITY_AT_KEY = "allin:last-activity-at:v2:";
+const LAST_ROUTE_KEY = "allin:last-route:v2";
+const CURRENT_SCOPE_KEY = "allin:current-session-scope:v2";
+const SESSION_SCOPE_HEADER = "X-AllIn-Session-Scope";
 const SESSION_REQUIRED_HEADER = "X-AllIn-Auth";
 const SESSION_REQUIRED_VALUE = "session-required";
 
@@ -171,23 +176,59 @@ function ScreenLoader() {
   );
 }
 
-function readSharedLastActivityAt() {
-  if (typeof window === "undefined") return 0;
-  try {
-    const value = Number(window.localStorage.getItem(LAST_ACTIVITY_AT_KEY) || 0);
-    return Number.isFinite(value) && value > 0 ? value : 0;
-  } catch {
-    return 0;
-  }
+function sessionScope(session: Session): string {
+  return typeof session.sessionScope === "string" && /^[a-f0-9]{64}$/i.test(session.sessionScope)
+    ? session.sessionScope : "";
 }
 
-function writeSharedLastActivityAt(value = Date.now()) {
-  if (typeof window === "undefined") return;
+function sessionIdentity(session: Session): string {
+  return sessionScope(session) || `legacy:${session.role}:${session.role === "shop" ? session.shopId : ""}:${session.actor}`;
+}
+
+function sameSession(a: Session, b: Session): boolean {
+  const x = sessionScope(a), y = sessionScope(b);
+  if (x && y) return x === y;
+  return a.role === b.role && a.actor === b.actor &&
+    (a.role !== "shop" || (b.role === "shop" && a.shopId === b.shopId));
+}
+
+function scopedHeaders(session: Session): Record<string, string> {
+  const scope = sessionScope(session);
+  return scope ? { [SESSION_SCOPE_HEADER]: scope } : {};
+}
+
+function publishSessionScope(session: Session) {
   try {
-    window.localStorage.setItem(LAST_ACTIVITY_AT_KEY, String(value));
-  } catch {
-    // Ha a localStorage tiltott, az aktuális fül lokális aktivitása továbbra is működik.
-  }
+    const scope = sessionScope(session);
+    if (scope) window.localStorage.setItem(CURRENT_SCOPE_KEY, scope);
+  } catch { /* Storage may be disabled. The server still checks the cookie. */ }
+}
+
+function activityStorageKey(session: Session) {
+  return LAST_ACTIVITY_AT_KEY + encodeURIComponent(sessionIdentity(session));
+}
+
+function readSharedLastActivityAt(session: Session) {
+  try {
+    const now = Date.now();
+    const value = Number(window.localStorage.getItem(activityStorageKey(session)) || 0);
+    return Number.isFinite(value) && value > 0 && value <= now + 30_000 ? Math.min(value, now) : 0;
+  } catch { return 0; }
+}
+
+function writeSharedLastActivityAt(session: Session, value = Date.now()) {
+  try {
+    const next = Math.max(value, readSharedLastActivityAt(session));
+    window.localStorage.setItem(activityStorageKey(session), String(next));
+  } catch { /* In-memory tracking remains available. */ }
+}
+
+function effectiveActivityAt(session: Session, local: number) {
+  return Math.max(local, readSharedLastActivityAt(session));
+}
+
+function isIdleAt(now: number, lastActivityAt: number) {
+  return now - lastActivityAt >= SHOP_INACTIVITY_LOGOUT_MS;
 }
 
 function rememberLoginMode(session: Session | null) {
@@ -316,7 +357,7 @@ function hashToScreen(rawHash: string): Screen {
 
   if (key === "allinadmin") return { name: "home" };
   if (key === "allinproductmoves" || key === "allinstockdocuments" || key === "allin-stock-documents") return { name: "productmoves" };
-  if (key === "allinvacations") return { name: "vacations" };
+  if (key === "allinvacations" || key === "allin-vacations" || key === "aif-vacations") return { name: "vacations" };
   if (key === "allinusers") return { name: "users" };
   if (key === "allincars") return { name: "cars" };
   if (key === "allincarexpenses" || key === "allin-carexpenses" || key === "allin-car-expenses") return { name: "carexpenses" };
@@ -360,22 +401,63 @@ function go(name: ScreenName) {
   else window.location.hash = name;
 }
 
-function clearShopBrowserState() {
-  const keys: string[] = [];
-  for (let index = 0; index < sessionStorage.length; index += 1) {
-    const key = sessionStorage.key(index);
-    if (
-      key && (
-        key.startsWith("allin:shop-sale-cart:") ||
-        key.startsWith("allin:shop-administration-unlock:") ||
-        key.startsWith("allin:opening-inventory:") ||
-        key === "allin:last_hash"
-      )
-    ) {
-      keys.push(key);
+function canRestoreRoute(session: Session, screen: ScreenName) {
+  if (session.role === "shop") return isShopScreenAllowed(session.shopId, screen);
+  return screen !== "login" && !isShopFacingScreen(screen);
+}
+
+function rememberCurrentRoute(session: Session) {
+  try {
+    const hash = window.location.hash;
+    if (canRestoreRoute(session, hashToScreen(hash).name)) {
+      window.sessionStorage.setItem(LAST_ROUTE_KEY, JSON.stringify({ identity: sessionIdentity(session), hash }));
     }
+  } catch { /* Navigation itself is independent of storage. */ }
+}
+
+function wasReload() {
+  try {
+    const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+    return navigation ? navigation.type === "reload" : performance.navigation?.type === 1;
+  } catch { return false; }
+}
+
+function restoreRoute(session: Session, allowSaved: boolean): Screen {
+  let hash = window.location.hash;
+  let screen = hashToScreen(hash);
+  if (screen.name === "login" && allowSaved) {
+    try {
+      const saved = JSON.parse(window.sessionStorage.getItem(LAST_ROUTE_KEY) || "null");
+      if (saved?.identity === sessionIdentity(session) && typeof saved.hash === "string" &&
+          saved.hash.startsWith("#") && canRestoreRoute(session, hashToScreen(saved.hash).name)) {
+        hash = saved.hash;
+        screen = hashToScreen(hash);
+      }
+    } catch { /* Ignore invalid old view state. */ }
   }
-  keys.forEach((key) => sessionStorage.removeItem(key));
+  if (!canRestoreRoute(session, screen.name)) {
+    screen = { name: session.role === "shop" ? shopHomeScreen(session.shopId) : "home" };
+    hash = `#${screen.name}`;
+  }
+  if (window.location.hash !== hash) {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${hash}`);
+  }
+  rememberCurrentRoute(session);
+  return screen;
+}
+
+function clearShopBrowserState() {
+  try {
+    const keys: string[] = [];
+    for (let index = 0; index < sessionStorage.length; index += 1) {
+      const key = sessionStorage.key(index);
+      if (key && (key.startsWith("allin:shop-sale-cart:") ||
+        key.startsWith("allin:shop-administration-unlock:") ||
+        key.startsWith("allin:opening-inventory:") || key === "allin:last_hash" ||
+        key === LAST_ROUTE_KEY || key === "allinfashion:vacations:view:v2")) keys.push(key);
+    }
+    keys.forEach(key => sessionStorage.removeItem(key));
+  } catch { /* A storage exception must never prevent logout. */ }
 }
 
 function useIsWarehouseMobile() {
@@ -403,6 +485,13 @@ function useIsWarehouseMobile() {
 export default function App() {
   const [screen, setScreen] = useState<Screen>(() => hashToScreen(window.location.hash));
   const [session, setSession] = useState<Session | null>(null);
+  // Synchronous identity guard: a delayed response cannot log out a later login.
+  const sessionRef = useRef<Session | null>(null);
+  const sessionCheckRef = useRef<{ session: Session; promise: Promise<void> } | null>(null);
+  const commitSession = useCallback((next: Session | null) => {
+    sessionRef.current = next;
+    setSession(next);
+  }, []);
   const [authReady, setAuthReady] = useState(false);
   // Hálózati probléma esetén nem írjuk felül az érvényes szerveres sessiont.
   const [authProblem, setAuthProblem] = useState("");
@@ -424,78 +513,72 @@ export default function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  useEffect(() => {
-    const nativeFetch = window.fetch.bind(window);
-    let lastForcedLoginAt = 0;
-    let sessionCheckPromise: Promise<boolean> | null = null;
+  const closeLocalSession = useCallback((expected: Session, problem = "") => {
+    if (sessionRef.current !== expected) return;
+    // Never send a logout request here. This path follows a verified missing/changed session.
+    clearShopBrowserState();
+    try {
+      window.localStorage.removeItem(activityStorageKey(expected));
+      if (window.localStorage.getItem(CURRENT_SCOPE_KEY) === sessionScope(expected)) {
+        window.localStorage.removeItem(CURRENT_SCOPE_KEY);
+      }
+    } catch { /* Storage may be disabled. */ }
+    commitSession(null);
+    setAuthProblem(problem);
+    setAuthReady(true);
+    setScreen({ name: "login" });
+    setLogoutOpen(false);
+    setLogoutBusy(false);
+    setLogoutError("");
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+  }, [commitSession]);
 
-    const forceLogin = () => {
-      const now = Date.now();
-      if (now - lastForcedLoginAt < 2000) return;
-      lastForcedLoginAt = now;
-
-      clearShopBrowserState();
-      setSession(null);
-      setAuthProblem("");
-      setAuthReady(true);
-      setScreen({ name: "login" });
-      setLogoutOpen(false);
-      setLogoutBusy(false);
-      setLogoutError("");
-      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
-    };
-
-    const sessionReallyMissing = async () => {
-      if (sessionCheckPromise) return sessionCheckPromise;
-
-      sessionCheckPromise = (async () => {
-        try {
-          const result = await checkExistingSession(
-            nativeFetch,
-            `${window.location.origin}/api/auth/me`,
-            AUTH_RECHECK_TIMEOUT_MS,
-          );
-          // Csak a kifejezett, érvényes {session:null} válasz jelent kijelentkezést.
-          // Timeout, 5xx és hibás válasz esetén soha nem dobunk ki senkit.
-          return result.status === "signed_out";
-        } finally {
-          window.setTimeout(() => { sessionCheckPromise = null; }, 250);
+  const recheckSession = useCallback((expected: Session): Promise<void> => {
+    if (sessionRef.current !== expected) return Promise.resolve();
+    if (sessionCheckRef.current?.session === expected) return sessionCheckRef.current.promise;
+    const promise = (async () => {
+      const result = await checkExistingSession(window.fetch.bind(window), `${api}/auth/me`, AUTH_RECHECK_TIMEOUT_MS);
+      if (sessionRef.current !== expected) return;
+      if (result.status === "signed_out") {
+        closeLocalSession(expected);
+      } else if (result.status === "valid") {
+        if (!sameSession(expected, result.session)) {
+          closeLocalSession(expected, "Ebben a böngészőben időközben másik belépés indult. Ellenőrizd a munkamenetet.");
+        } else if (!sessionScope(expected) && sessionScope(result.session)) {
+          commitSession(result.session);
+          publishSessionScope(result.session);
         }
-      })();
+      }
+      // Timeout / 5xx / hibás válasz: a munkamenet és az aktuális oldal marad.
+    })().finally(() => {
+      if (sessionCheckRef.current?.session === expected) sessionCheckRef.current = null;
+    });
+    sessionCheckRef.current = { session: expected, promise };
+    return promise;
+  }, [api, closeLocalSession, commitSession]);
 
-      return sessionCheckPromise;
-    };
-
+  useEffect(() => {
+    const originalFetch = window.fetch;
+    const nativeFetch = originalFetch.bind(window);
     const wrappedFetch: typeof window.fetch = async (input, init) => {
+      // Capture the owner BEFORE the request, not when the response arrives.
+      const expected = sessionRef.current;
       const response = await nativeFetch(input, init);
-
       try {
-        const rawUrl = typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
+        const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
         const url = new URL(rawUrl, window.location.href);
         const sameOriginApi = url.origin === window.location.origin && url.pathname.startsWith("/api/");
         const authEndpoint = url.pathname.startsWith("/api/auth/");
         const sessionRequired = response.headers.get(SESSION_REQUIRED_HEADER) === SESSION_REQUIRED_VALUE;
-
-        if (response.status === 401 && sameOriginApi && !authEndpoint && sessionRequired) {
-          const missing = await sessionReallyMissing();
-          if (missing) forceLogin();
+        if (expected && response.status === 401 && sameOriginApi && !authEndpoint && sessionRequired) {
+          void recheckSession(expected);
         }
-      } catch {
-        // A hálózati válasz ettől még visszamegy az eredeti hívónak.
-      }
-
+      } catch { /* Return the original response even if verification is unavailable. */ }
       return response;
     };
-
     window.fetch = wrappedFetch;
-    return () => {
-      if (window.fetch === wrappedFetch) window.fetch = nativeFetch;
-    };
-  }, []);
+    return () => { if (window.fetch === wrappedFetch) window.fetch = originalFetch; };
+  }, [recheckSession]);
 
   useEffect(() => {
     let cancelled = false;
@@ -520,7 +603,9 @@ export default function App() {
           return;
         }
         if (result.status === "signed_out") {
-          setSession(null);
+          // A tényleg lejárt belépést nem állítjuk vissza tárolt nézetből.
+          clearShopBrowserState();
+          commitSession(null);
           setAuthProblem("");
           return;
         }
@@ -531,17 +616,10 @@ export default function App() {
         setLogoutBusy(false);
         setLogoutError("");
         setAuthProblem("");
-        setSession(nextSession);
-        const current = hashToScreen(window.location.hash);
-
-        if (nextSession.role === "shop") {
-          const target = shopHomeScreen(nextSession.shopId);
-          if (!isShopScreenAllowed(nextSession.shopId, current.name)) go(target);
-          return;
-        }
-        if (current.name === "login" || isShopFacingScreen(current.name)) {
-          go("home");
-        }
+        // F5: first resolve a permitted route, then mount the page.
+        setScreen(restoreRoute(nextSession, wasReload()));
+        commitSession(nextSession);
+        publishSessionScope(nextSession);
       } catch {
         if (!cancelled) setAuthProblem("A munkamenet visszaállítása váratlan hiba miatt nem sikerült.");
       } finally {
@@ -553,13 +631,27 @@ export default function App() {
       cancelled = true;
       cancel.abort();
     };
-  }, [api, authRetry]);
+  }, [api, authRetry, commitSession]);
 
   useEffect(() => {
-    if (!session || session.role !== "shop") return;
-    const target = shopHomeScreen(session.shopId);
-    if (!isShopScreenAllowed(session.shopId, screen.name)) go(target);
-  }, [session, screen.name]);
+    if (!authReady || !session) return;
+    if (session.role === "shop" && !isShopScreenAllowed(session.shopId, screen.name)) {
+      setScreen(restoreRoute(session, false));
+      return;
+    }
+    rememberCurrentRoute(session);
+  }, [session, authReady, screen.name]);
+
+  useEffect(() => {
+    if (!session) return;
+    const onScopeChanged = (event: StorageEvent) => {
+      if (event.key === CURRENT_SCOPE_KEY && event.newValue !== sessionScope(session)) {
+        void recheckSession(session);
+      }
+    };
+    window.addEventListener("storage", onScopeChanged);
+    return () => window.removeEventListener("storage", onScopeChanged);
+  }, [session, recheckSession]);
 
   useEffect(() => {
     if (session) return;
@@ -574,155 +666,151 @@ export default function App() {
     setLogoutOpen(true);
   };
 
-  const performLogout = useCallback(async (automatic = false) => {
+  const performLogout = useCallback(async () => {
+    const expected = sessionRef.current;
+    if (!expected) return;
     setLogoutBusy(true);
     setLogoutError("");
-
     try {
       const response = await fetch(`${api}/auth/logout`, {
-        method: "POST",
-        credentials: "include",
-        cache: "no-store",
-        keepalive: automatic,
+        method: "POST", credentials: "include", cache: "no-store",
+        headers: scopedHeaders(expected),
       });
       const body = await response.json().catch(() => null);
-      if (!response.ok) {
+      if (response.status === 409) {
+        await recheckSession(expected);
+        throw new Error("A munkamenet közben megváltozott.");
+      }
+      if (!response.ok || body?.ok !== true) {
         throw new Error(String(body?.error || body?.message || `HTTP ${response.status}`));
       }
-
-      clearShopBrowserState();
-      setSession(null);
-      setScreen({ name: "login" });
-      setLogoutOpen(false);
-      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+      closeLocalSession(expected);
     } catch (error: any) {
-      if (automatic) {
-        // Inaktivitási kijelentkezésnél a felület akkor is lezár, ha a hálózat épp hibázik.
-        clearShopBrowserState();
-        setSession(null);
-        setScreen({ name: "login" });
-        setLogoutOpen(false);
-        window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
-      } else {
-        setLogoutError(String(error?.message || error || "A kijelentkezés nem sikerült."));
-      }
+      if (sessionRef.current === expected) setLogoutError(String(error?.message || error || "A kijelentkezés nem sikerült."));
     } finally {
-      setLogoutBusy(false);
+      if (sessionRef.current === expected) setLogoutBusy(false);
     }
-  }, [api]);
+  }, [api, closeLocalSession, recheckSession]);
 
   useEffect(() => {
-    // Shop belépésnél 10 perc VALÓDI felhasználói inaktivitás után jelentkezünk ki.
-    // A háttérben futó API-hívás önmagában nem aktivitás.
-    // Viszont ha az eladó ténylegesen dolgozik (kattint, gépel, olvas, görget),
-    // rendszeresen megérintjük a szerveres sessiont is, így nem tud a belépéstől
-    // számított fix idő után lejárni munka közben.
     if (!session || session.role !== "shop") return;
-
-    let lastActivityAt = Math.max(Date.now(), readSharedLastActivityAt());
+    const expected = session;
+    const controller = new AbortController();
+    let disposed = false;
+    // Egy valódi F5 nem veszti el az előző aktivitást. A régi verzióról történő
+    // első megnyitáskor még nincs scope-os időbélyeg; akkor most indul a mérés.
+    let lastActivityAt = readSharedLastActivityAt(expected) || Date.now();
     let lastStorageWriteAt = 0;
-    let lastHeartbeatAt = Date.now();
+    let lastHeartbeatAttemptAt = 0;
+    let heartbeatDelay = SESSION_ACTIVITY_HEARTBEAT_MS;
     let heartbeatInFlight = false;
-    let logoutStarted = false;
-    writeSharedLastActivityAt(lastActivityAt);
+    let idleInFlight = false;
+    writeSharedLastActivityAt(expected, lastActivityAt);
 
-    const keepServerSessionAlive = async (now = Date.now()) => {
-      if (logoutStarted || heartbeatInFlight) return;
-      if (document.visibilityState !== "visible") return;
-      if (now - lastHeartbeatAt < SESSION_ACTIVITY_HEARTBEAT_MS) return;
-
-      lastHeartbeatAt = now;
-      heartbeatInFlight = true;
-      const controller = new AbortController();
-      const timeout = window.setTimeout(() => controller.abort(), AUTH_ACTIVITY_TIMEOUT_MS);
+    const alive = () => !disposed && sessionRef.current === expected;
+    const postAuth = async (path: string) => {
+      const requestController = new AbortController();
+      const abort = () => requestController.abort();
+      if (controller.signal.aborted) abort();
+      else controller.signal.addEventListener("abort", abort, { once: true });
+      const timeout = window.setTimeout(abort, AUTH_ACTIVITY_TIMEOUT_MS);
       try {
-        const response = await fetch(`${api}/auth/activity`, {
-          method: "POST",
-          credentials: "include",
-          cache: "no-store",
-          signal: controller.signal,
+        return await fetch(`${api}/auth/${path}`, {
+          method: "POST", credentials: "include", cache: "no-store",
+          headers: scopedHeaders(expected), signal: requestController.signal,
         });
-
-        // Hálózati/5xx hiba miatt nem dobjuk ki az eladót.
-        // Csak a szerver által egyértelműen lejártnak jelzett session zárja le a felületet.
-        if (response.status === 401) {
-          logoutStarted = true;
-          void performLogout(true);
-        }
-      } catch {
-        // Ideiglenes hálózati hiba nem egyenlő kijelentkezéssel.
       } finally {
         window.clearTimeout(timeout);
-        heartbeatInFlight = false;
+        controller.signal.removeEventListener("abort", abort);
       }
     };
 
-    const markActivity = () => {
+    const heartbeat = async (now: number) => {
+      if (!alive() || heartbeatInFlight || document.visibilityState !== "visible" ||
+          now - lastHeartbeatAttemptAt < heartbeatDelay) return;
+      heartbeatInFlight = true;
+      lastHeartbeatAttemptAt = now;
+      try {
+        const response = await postAuth("activity");
+        if (!alive()) return;
+        heartbeatDelay = response.ok ? SESSION_ACTIVITY_HEARTBEAT_MS : SESSION_ACTIVITY_RETRY_MS;
+        if (response.status === 401 || response.status === 409) {
+          // Nincs automatikus /logout egy sikertelen heartbeat után.
+          await recheckSession(expected);
+        }
+      } catch {
+        heartbeatDelay = SESSION_ACTIVITY_RETRY_MS;
+      } finally { heartbeatInFlight = false; }
+    };
+
+    const markActivity = (event: Event) => {
+      if (!alive() || event.isTrusted === false || document.visibilityState !== "visible") return;
       const now = Date.now();
       lastActivityAt = now;
-
-      if (now - lastStorageWriteAt >= 3000) {
+      if (now - lastStorageWriteAt >= 1000 || now < lastStorageWriteAt) {
         lastStorageWriteAt = now;
-        writeSharedLastActivityAt(now);
+        writeSharedLastActivityAt(expected, now);
       }
-
-      // Csak valódi felhasználói esemény indíthat heartbeatet.
-      // Maga a heartbeat nem számít aktivitásnak.
-      void keepServerSessionAlive(now);
+      void heartbeat(now);
     };
 
-    const checkInactivity = () => {
-      if (logoutStarted) return;
-      const sharedActivityAt = readSharedLastActivityAt();
-      const effectiveLastActivityAt = Math.max(lastActivityAt, sharedActivityAt);
-      if (Date.now() - effectiveLastActivityAt < SHOP_INACTIVITY_LOGOUT_MS) return;
-
-      logoutStarted = true;
-      void performLogout(true);
+    const checkInactivity = async () => {
+      if (!alive() || idleInFlight || heartbeatInFlight) return;
+      if (!isIdleAt(Date.now(), effectiveActivityAt(expected, lastActivityAt))) return;
+      if (!sessionScope(expected)) {
+        // Régi backenddel nem indítunk feltétel nélküli szerveres logoutot.
+        await recheckSession(expected);
+        return;
+      }
+      idleInFlight = true;
+      try {
+        // Re-read right before sending. A másik fül friss eseménye is megszakítja a kilépést.
+        if (!alive() || !isIdleAt(Date.now(), effectiveActivityAt(expected, lastActivityAt))) return;
+        const response = await postAuth("idle-logout");
+        const body = await response.json().catch(() => null);
+        if (!alive()) return;
+        if (response.status === 401 || response.status === 409 ||
+            (response.ok && body?.ok === true && body?.status === "expired")) {
+          await recheckSession(expected);
+        }
+        // A szerver szerint még aktív, vagy átmeneti hiba történt: nem lépünk ki.
+      } catch { /* No forced logout on network errors; retry the idle check. */ }
+      finally { idleInFlight = false; }
     };
 
-    const activityEvents = [
-      "pointerdown",
-      "pointermove",
-      "mousedown",
-      "mousemove",
-      "keydown",
-      "input",
-      "change",
-      "scroll",
-      "wheel",
-      "touchstart",
-    ] as const;
-
-    activityEvents.forEach((eventName) => {
-      window.addEventListener(eventName, markActivity, { passive: true });
-    });
-
+    // Capture phase: a modális ablakok stopPropagation-je nem nyeli el a kattintást,
+    // billentyűzetet, vonalkódolvasót, érintést vagy a görgetést indító wheel eseményt.
+    // A programozott scroll és a háttérlekérések önmagukban nem számítanak aktivitásnak.
+    const activityEvents = ["pointerdown", "pointermove", "mousedown", "mousemove", "click",
+      "keydown", "keyup", "input", "change", "wheel", "touchstart", "touchmove"] as const;
+    const options = { capture: true, passive: true } as const;
+    activityEvents.forEach(name => window.addEventListener(name, markActivity, options));
     const onStorage = (event: StorageEvent) => {
-      if (event.key !== LAST_ACTIVITY_AT_KEY) return;
-      const value = Number(event.newValue || 0);
-      if (Number.isFinite(value) && value > lastActivityAt) lastActivityAt = value;
+      if (event.key === activityStorageKey(expected)) {
+        lastActivityAt = effectiveActivityAt(expected, lastActivityAt);
+      }
     };
-
-    const interval = window.setInterval(checkInactivity, INACTIVITY_CHECK_MS);
     const onVisibilityChange = () => {
-      if (document.visibilityState !== "visible") return;
-      checkInactivity();
-      if (!logoutStarted) void keepServerSessionAlive(Date.now());
+      if (document.visibilityState === "visible") void checkInactivity();
     };
-
+    const onPageHide = () => { if (alive()) writeSharedLastActivityAt(expected, lastActivityAt); };
     window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
     document.addEventListener("visibilitychange", onVisibilityChange);
-
+    const interval = window.setInterval(() => void checkInactivity(), INACTIVITY_CHECK_MS);
+    void checkInactivity();
     return () => {
+      disposed = true;
+      controller.abort();
       window.clearInterval(interval);
-      activityEvents.forEach((eventName) => {
-        window.removeEventListener(eventName, markActivity);
-      });
+      activityEvents.forEach(name => window.removeEventListener(name, markActivity, true));
       window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [api, performLogout, session]);
+  }, [api, recheckSession, session]);
 
   if (!authReady) {
     return (
@@ -757,6 +845,7 @@ export default function App() {
               onClick={() => {
                 // A szerveres munkamenetet NEM töröljük és NEM hívunk logoutot.
                 setAuthProblem("");
+                clearShopBrowserState();
                 go("login");
               }}
               className="rounded-xl border border-white/25 px-5 py-3 text-sm text-white transition hover:bg-white/10"
@@ -780,21 +869,22 @@ export default function App() {
           setLogoutError("");
           setAuthProblem("");
           rememberLoginMode(nextSession);
-          setSession(nextSession);
-
           if (nextSession.role === "shop") {
-            go(shopHomeScreen(nextSession.shopId));
-            return;
+            writeSharedLastActivityAt(nextSession);
+            window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${shopHomeScreen(nextSession.shopId)}`);
           }
-
-          const current = hashToScreen(window.location.hash);
-          if (current.name === "login" || isShopFacingScreen(current.name)) {
-            go("home");
-          }
+          setScreen(restoreRoute(nextSession, false));
+          commitSession(nextSession);
+          publishSessionScope(nextSession);
+          // Login may be an older component that returns only the known session fields.
+          if (!sessionScope(nextSession)) void recheckSession(nextSession);
         }}
       />
     );
   }
+
+  // No unauthorized child mounts while a hash redirect is being resolved.
+  if (session.role === "shop" && !isShopScreenAllowed(session.shopId, screen.name)) return <ScreenLoader />;
 
   const commonProps = {
     apiBase: api,
