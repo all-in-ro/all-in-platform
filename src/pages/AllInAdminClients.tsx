@@ -263,6 +263,31 @@ type AdminCustomerPurchasesResponse = {
 
 type RomaniaCountyOption = { code: string; name: string };
 type RomaniaLocalityOption = { sirutaCode: string; name: string; postalCode?: string | null };
+type RomaniaLocalityApiItem = {
+  code?: string | number | null;
+  sirutaCode?: string | number | null;
+  siruta_code?: string | number | null;
+  name?: string | null;
+  officialName?: string | null;
+  countyCode?: string | null;
+  postalCode?: string | null;
+};
+
+// A /romania/localities végpont jelenleg code néven adja a SIRUTA kódot.
+// Régebbi/változó API-válaszokkal is működjön, de soha ne a név legyen az azonosító.
+function normalizeAdminRomaniaLocalities(items: RomaniaLocalityApiItem[], countyCode: string): RomaniaLocalityOption[] {
+  const result = new Map<string, RomaniaLocalityOption>();
+  for (const row of items || []) {
+    const sirutaCode = [row.code, row.sirutaCode, row.siruta_code]
+      .map((value) => String(value ?? "").trim())
+      .find(Boolean) || "";
+    const name = String(row.name || row.officialName || "").trim();
+    const rowCounty = String(row.countyCode || "").trim().toUpperCase();
+    if (!sirutaCode || !name || (rowCounty && rowCounty !== countyCode.trim().toUpperCase())) continue;
+    if (!result.has(sirutaCode)) result.set(sirutaCode, { sirutaCode, name, postalCode: row.postalCode ?? null });
+  }
+  return Array.from(result.values());
+}
 
 type CustomerEditorForm = {
   fullName: string;
@@ -290,6 +315,61 @@ function customerEditorFromRecord(record?: AdminShopCustomerRecord | null): Cust
     notes: String(record?.notes || ""),
     creditLimit: String(numberValue(record?.creditLimit || 0)),
   };
+}
+
+// PATCH: csak a ténylegesen változtatott mezőket küldjük el.
+// A régi, esetleg már nem érvényes SIRUTA-adat nem akadályozhatja a név/telefon mentését.
+// Új megye/helység kiválasztása viszont továbbra is a betöltött törzsadatot igényli.
+function buildAdminCustomerPatch(
+  editor: CustomerEditorForm,
+  original: AdminShopCustomerRecord,
+  localities: RomaniaLocalityOption[],
+  localitiesCounty: string,
+): Record<string, unknown> {
+  const before = customerEditorFromRecord(original);
+  if (!editor.fullName.trim()) throw new Error("A kliens neve kötelező.");
+  const creditLimit = Number(String(editor.creditLimit || "0").replace(",", "."));
+  if (!Number.isFinite(creditLimit) || creditLimit < 0) {
+    throw new Error("A hitelkeret 0 vagy pozitív szám lehet.");
+  }
+
+  const payload: Record<string, unknown> = {};
+  const putText = (key: keyof CustomerEditorForm, nullable = true) => {
+    const value = editor[key].trim();
+    if (value !== before[key].trim()) payload[key] = nullable ? value || null : value;
+  };
+  putText("fullName", false);
+  putText("phone", false);
+  putText("email");
+  putText("address");
+  putText("notes");
+  putText("postalCode");
+  if (creditLimit !== numberValue(before.creditLimit)) payload.creditLimit = creditLimit;
+
+  const countyCode = editor.countyCode.trim();
+  const localityCode = editor.localityCode.trim();
+  const geoChanged = countyCode !== before.countyCode.trim() || localityCode !== before.localityCode.trim();
+  if (geoChanged) {
+    if (countyCode || localityCode) {
+      if (!countyCode || !localityCode) throw new Error("A megye módosításához érvényes helységet is válassz.");
+      if (localitiesCounty !== countyCode) throw new Error("A helységek törzsadata még nincs betöltve. Várd meg a betöltést, vagy válaszd ki újra a megyét.");
+      const locality = localities.find((row) => row.sirutaCode === localityCode);
+      if (!locality) throw new Error("A kiválasztott helység nem szerepel a megye törzsadataiban. Válassz a listából.");
+      payload.countryCode = "RO";
+      payload.countyCode = countyCode;
+      payload.localityCode = localityCode;
+      payload.city = locality.name;
+      // Új helyadatnál a régi irányítószámot nem küldjük vissza automatikusan.
+      // A mező tartalma a helységválasztáskor frissül, és kézzel is javítható.
+      payload.postalCode = editor.postalCode.trim() || null;
+    } else {
+      // A meglévő strukturált helyadat törlése nem része ennek a javításnak.
+      throw new Error("A mentett megye és helység törlése helyett válassz érvényes helyadatot, vagy hagyd változatlanul.");
+    }
+  } else if (!countyCode && !localityCode) {
+    putText("city");
+  }
+  return payload;
 }
 
 async function adminClientJson<T>(url: string, options?: RequestInit): Promise<T> {
@@ -392,7 +472,8 @@ async function apiAdminRomaniaCounties() {
 
 async function apiAdminRomaniaLocalities(countyCode: string) {
   const query = new URLSearchParams({ county: countyCode, limit: "1000" });
-  return adminClientJson<{ ok: true; items: RomaniaLocalityOption[] }>(`/api/aif/romania/localities?${query.toString()}`);
+  const response = await adminClientJson<{ ok: true; items: RomaniaLocalityApiItem[] }>(`/api/aif/romania/localities?${query.toString()}`);
+  return { ...response, items: normalizeAdminRomaniaLocalities(response.items || [], countyCode) };
 }
 
 function formatDate(value?: string | null) {
@@ -2120,9 +2201,15 @@ function CustomerDetailModal({
   const [recordBusy, setRecordBusy] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [editor, setEditor] = useState<CustomerEditorForm>(() => customerEditorFromRecord(null));
+  const editorOriginalRef = useRef<AdminShopCustomerRecord | null>(null);
   const [counties, setCounties] = useState<RomaniaCountyOption[]>([]);
   const [localities, setLocalities] = useState<RomaniaLocalityOption[]>([]);
+  const [localitiesCounty, setLocalitiesCounty] = useState("");
   const [geoBusy, setGeoBusy] = useState(false);
+  const [geoRetry, setGeoRetry] = useState(0);
+  const [geoError, setGeoError] = useState("");
+  const currentLocalities = localitiesCounty === editor.countyCode ? localities : [];
+  const geoReady = Boolean(editor.countyCode && localitiesCounty === editor.countyCode && !geoBusy);
   const [saveBusy, setSaveBusy] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
@@ -2175,6 +2262,7 @@ function CustomerDetailModal({
 
   useEffect(() => {
     setEditMode(false);
+    editorOriginalRef.current = null;
     setDeleteConfirmOpen(false);
     setPurchasesOpen(false);
     setPurchasesError("");
@@ -2193,21 +2281,26 @@ function CustomerDetailModal({
   }, [counties.length, editMode]);
 
   useEffect(() => {
+    setLocalities([]);
+    setLocalitiesCounty("");
+    setGeoError("");
     if (!editMode || !editor.countyCode) {
-      setLocalities([]);
+      setGeoBusy(false);
       return;
     }
     let cancelled = false;
+    const requestedCounty = editor.countyCode;
     setGeoBusy(true);
-    void apiAdminRomaniaLocalities(editor.countyCode)
+    void apiAdminRomaniaLocalities(requestedCounty)
       .then((response) => {
         if (cancelled) return;
         setLocalities(response.items || []);
+        setLocalitiesCounty(requestedCounty);
       })
-      .catch((caught) => { if (!cancelled) setActionError(caught instanceof Error ? caught.message : "A helységek nem tölthetők be."); })
+      .catch((caught) => { if (!cancelled) setGeoError(caught instanceof Error ? caught.message : "A helységek nem tölthetők be."); })
       .finally(() => { if (!cancelled) setGeoBusy(false); });
     return () => { cancelled = true; };
-  }, [editMode, editor.countyCode]);
+  }, [editMode, editor.countyCode, geoRetry]);
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -2286,57 +2379,48 @@ function CustomerDetailModal({
   }
 
   function startEditing() {
-    if (!canManage || recordBusy || !activeCustomerId) return;
-    if (!liveCustomer) {
-      void loadLiveCustomer().then((record) => {
-        if (!record) return;
-        setEditor(customerEditorFromRecord(record));
-        setEditMode(true);
-      });
+    if (!canManage || recordBusy || saveBusy || deleteBusy || editMode || !activeCustomerId) return;
+    const begin = (record: AdminShopCustomerRecord | null) => {
+      if (!record || String(record.id) !== activeCustomerId) return;
+      editorOriginalRef.current = record;
+      setEditor(customerEditorFromRecord(record));
+      setActionError("");
+      setEditMode(true);
+    };
+    if (!liveCustomer || String(liveCustomer.id) !== activeCustomerId) {
+      void loadLiveCustomer().then(begin);
       return;
     }
-    setEditor(customerEditorFromRecord(liveCustomer));
-    setActionError("");
-    setEditMode(true);
+    begin(liveCustomer);
   }
 
   async function saveCustomer() {
-    if (!activeCustomerId || !activeLocation) return;
-    if (!editor.fullName.trim()) {
-      setActionError("A kliens neve kötelező.");
+    if (!canManage || !editMode || saveBusy || recordBusy || !activeCustomerId || !activeLocation) return;
+    const original = editorOriginalRef.current;
+    if (!original || String(original.id) !== activeCustomerId) {
+      setActionError("A kliensrekord megváltozott. Nyisd meg újra a szerkesztést.");
       return;
     }
-    if (editor.countyCode && !editor.localityCode) {
-      setActionError("A kiválasztott megyéhez helységet is válassz.");
+    setActionError("");
+    let payload: Record<string, unknown>;
+    try {
+      payload = buildAdminCustomerPatch(editor, original, currentLocalities, geoReady ? localitiesCounty : "");
+    } catch (caught) {
+      setActionError(caught instanceof Error ? caught.message : "A megadott adatok nem menthetők.");
       return;
     }
-    const creditLimit = Number(String(editor.creditLimit || "0").replace(",", "."));
-    if (!Number.isFinite(creditLimit) || creditLimit < 0) {
-      setActionError("A hitelkeret 0 vagy pozitív szám lehet.");
+    if (!Object.keys(payload).length) {
+      setEditMode(false);
+      editorOriginalRef.current = null;
       return;
     }
 
     setSaveBusy(true);
-    setActionError("");
     try {
-      const payload: Record<string, unknown> = {
-        fullName: editor.fullName.trim(),
-        phone: editor.phone.trim(),
-        email: editor.email.trim() || null,
-        address: editor.address.trim() || null,
-        city: editor.city.trim() || null,
-        postalCode: editor.postalCode.trim() || null,
-        notes: editor.notes.trim() || null,
-        creditLimit,
-      };
-      if (editor.countyCode || editor.localityCode) {
-        payload.countryCode = "RO";
-        payload.countyCode = editor.countyCode;
-        payload.localityCode = editor.localityCode;
-      }
       const response = await apiAdminUpdateCustomerRecord(activeCustomerId, activeLocation, payload);
       setLiveCustomer(response.item);
       setEditor(customerEditorFromRecord(response.item));
+      editorOriginalRef.current = null;
       setEditMode(false);
       await onChanged(`Kliens módosítva: ${response.item.fullName} • ${activeStoreName}.`);
     } catch (caught) {
@@ -2459,25 +2543,48 @@ function CustomerDetailModal({
                     <input className={`${control} w-full`} inputMode="decimal" value={editor.creditLimit} onChange={(event) => setEditor((current) => ({ ...current, creditLimit: event.target.value }))} placeholder="0,00" />
                   </label>
                   <label className="grid gap-1 text-[10px] text-white/58">Megye
-                    <select className={`${control} w-full`} value={editor.countyCode} onChange={(event) => setEditor((current) => ({ ...current, countyCode: event.target.value, localityCode: "" }))}>
-                      <option value="">Nincs megadva / régi adat marad</option>
+                    <select className={`${control} w-full`} disabled={saveBusy} value={editor.countyCode} onChange={(event) => {
+                      const value = event.target.value;
+                      setEditor((current) => ({ ...current, countyCode: value, localityCode: "" }));
+                      setActionError("");
+                    }}>
+                      <option value="" disabled={Boolean(editorOriginalRef.current?.countyCode)}>Nincs megadva</option>
+                      {editor.countyCode && !counties.some((county) => county.code === editor.countyCode) ? (
+                        <option value={editor.countyCode}>{editorOriginalRef.current?.countyName || editor.countyCode} (mentett adat)</option>
+                      ) : null}
                       {counties.map((county) => <option key={county.code} value={county.code}>{county.name}</option>)}
                     </select>
                   </label>
                   <label className="grid gap-1 text-[10px] text-white/58">Helység
-                    <select className={`${control} w-full`} disabled={!editor.countyCode || geoBusy} value={editor.localityCode} onChange={(event) => {
-                      const locality = localities.find((row) => row.sirutaCode === event.target.value);
+                    <select className={`${control} w-full`} disabled={!geoReady || saveBusy} value={editor.localityCode} onChange={(event) => {
+                      const value = event.target.value;
+                      const locality = currentLocalities.find((row) => row.sirutaCode === value);
+                      if (value && !locality) return;
                       setEditor((current) => ({
                         ...current,
-                        localityCode: event.target.value,
+                        localityCode: value,
                         city: locality?.name || current.city,
-                        postalCode: current.postalCode || locality?.postalCode || "",
+                        postalCode: locality && value !== current.localityCode
+                          ? (current.countyCode === String(editorOriginalRef.current?.countyCode || "") && value === String(editorOriginalRef.current?.localityCode || "")
+                            ? String(editorOriginalRef.current?.postalCode || "") : String(locality.postalCode || ""))
+                          : current.postalCode,
                       }));
                     }}>
                       <option value="">{geoBusy ? "Betöltés…" : "Válassz helységet"}</option>
-                      {localities.map((locality) => <option key={locality.sirutaCode} value={locality.sirutaCode}>{locality.name}</option>)}
+                      {editor.localityCode && !currentLocalities.some((locality) => locality.sirutaCode === editor.localityCode) ? (
+                        <option value={editor.localityCode} disabled>{editor.city || editor.localityCode} (mentett adat)</option>
+                      ) : null}
+                      {currentLocalities.map((locality) => <option key={locality.sirutaCode} value={locality.sirutaCode}>{locality.name}</option>)}
                     </select>
                   </label>
+                  {geoError ? (
+                    <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200/20 bg-amber-400/8 px-3 py-2 text-[11px] text-amber-50/80">
+                      <span>A helységlista nem tölthető be. A változatlan helyadat mellett a többi mező menthető.</span>
+                      <button type="button" disabled={saveBusy || geoBusy} onClick={() => setGeoRetry((value) => value + 1)} className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 px-2.5 py-1.5 text-white hover:bg-white/10"><RefreshCw size={13} /> Újrapróbálás</button>
+                    </div>
+                  ) : geoReady && editor.localityCode && !currentLocalities.some((locality) => locality.sirutaCode === editor.localityCode) ? (
+                    <p className="sm:col-span-2 text-[11px] text-amber-100/80">A mentett helységkód nincs a törzsadatban. A többi adat menthető; a címet csak akkor javítsd, ha a megfelelő helységet ismered.</p>
+                  ) : null}
                   {!editor.countyCode ? (
                     <label className="grid gap-1 text-[10px] text-white/58">Város / helység (régi szöveges adat)
                       <input className={`${control} w-full`} value={editor.city} onChange={(event) => setEditor((current) => ({ ...current, city: event.target.value }))} />
