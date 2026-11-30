@@ -3755,7 +3755,47 @@ export type AifShopDailyPaymentItem = {
   customerPaymentTransactions?: number;
 };
 
+/** Read-only cross-seller credit/late-payment trace; never part of financial totals. */
+export type AifSettlementAttributionItem = {
+  id: string;
+  saleId: string;
+  saleNumber: string;
+  customerPaymentId: string | null;
+  originalActor: string | null;
+  receiptActor: string | null;
+  saleType: string;
+  paymentRowActors: string[];
+  soldAt: string;
+  paidAt: string;
+  issueDate: string;
+  paidDate: string;
+  method: string;
+  amount: number;
+  lines: Array<{ lineId: string; title: string; productCode?: string | null; size?: string | null; colorName?: string | null; qty: number; amount: number; dueAfter: number }>;
+  unallocatedAmount: number;
+  warnings: string[];
+};
+
+export type AifSettlementAttributionResponse = {
+  ok: true;
+  from: string;
+  to: string;
+  employee: string | null;
+  location: { id: string; code: string; name: string };
+  truncated: boolean;
+  items: AifSettlementAttributionItem[];
+};
+
+export function apiAifSettlementAttribution(input: { location: string; from: string; to: string; employee?: string; signal?: AbortSignal }) {
+  const q = new URLSearchParams({location: input.location, from: input.from, to: input.to});
+  if (input.employee?.trim()) q.set("employee", input.employee.trim());
+  return fetchAifJSON<AifSettlementAttributionResponse>(`/shop-operations/settlement-attribution?${q.toString()}`, { cache:"no-store", signal:input.signal });
+}
+
 export type AifShopDailyProductItem = {
+  settlementOriginalActor?: string | null;
+  settlementReceiptActor?: string | null;
+  settlementApproximate?: boolean;
   /** Credit-origin rows never become original-day cash sales after settlement. */
   dailyCategory?: "credit" | "sale" | "settlement" | "exchange";
   /** Snapshot at the end of the selected Europe/Bucharest day. */
@@ -5338,6 +5378,8 @@ export type AifAdminShopEmployeeItem = {
 };
 
 export type AifAdminShopRecentSale = {
+  settlementOriginalActor?: string | null;
+  settlementReceiptActor?: string | null;
   id: string;
   lineId: string;
   saleId: string;
