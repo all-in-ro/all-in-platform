@@ -743,6 +743,12 @@ export default function AllInVacations({ api }: { api?: string }) {
   const [note, setNote] = useState<string>("");
   const [saveErr, setSaveErr] = useState("");
   const [saveBusy, setSaveBusy] = useState(false);
+  const saveLockRef = useRef(false);
+  const [savedEntry, setSavedEntry] = useState<{
+    employee: string; kind: TimeEvent["kind"]; from: string; to: string;
+    count: number; note: string; grantId: string | null;
+  } | null>(null);
+  useEffect(() => { setSavedEntry(null); setSaveErr(""); }, [selected]);
 
   // Compensation (tartozas / kompenzacio)
   const [compDay, setCompDay] = useState<string>(new Date().toISOString().slice(0, 10));
@@ -1424,7 +1430,9 @@ export default function AllInVacations({ api }: { api?: string }) {
   }, [items, selected]);
 
   const save = async () => {
+    if (saveLockRef.current) return;
     setSaveErr("");
+    setSavedEntry(null);
     const emp = selected.trim();
     if (!emp) {
       setSaveErr("Válassz alkalmazottat.");
@@ -1459,6 +1467,11 @@ export default function AllInVacations({ api }: { api?: string }) {
       setSaveErr("A plusz szabadnap indoklása kötelező.");
       return;
     }
+    if (kind !== "short" && vacationPreview.workingDays <= 0) {
+      setSaveErr("A kiválasztott időszakban nincs elszámolható munkanap.");
+      return;
+    }
+    saveLockRef.current = true;
     setSaveBusy(true);
     try {
       const payload: any = {
@@ -1481,13 +1494,21 @@ export default function AllInVacations({ api }: { api?: string }) {
         body: JSON.stringify(payload),
       });
       const j = await r.json().catch(() => null);
-      if (!r.ok) throw new Error(String(j?.error || j?.message || `HTTP ${r.status}`));
-
+      if (!r.ok || j?.ok !== true) throw new Error(String(j?.error || j?.message || "A szerver nem igazolta a mentést. Ellenőrizd az előzményeket, mielőtt újra mentenél."));
+      const savedCount = kind === "short" ? Number(payload.hoursOff) : Number(j.savedDays);
+      if (!Number.isInteger(savedCount) || savedCount <= 0 || (kind === "granted" && !j.grantId)) {
+        throw new Error("Hiányos mentési visszaigazolás. Ellenőrizd az előzményeket, mielőtt újra mentenél.");
+      }
+      setSavedEntry({
+        employee: emp, kind, from: day, to: kind === "short" ? day : (dayTo || day),
+        count: savedCount, note: note.trim(), grantId: kind === "granted" ? String(j.grantId) : null,
+      });
       setNote("");
       if (kind !== "short") {
-        const savedDays = Number(j?.savedDays ?? vacationPreview.workingDays);
-        const skippedDays = Number(j?.skippedDays ?? vacationPreview.excludedDays);
-        setPageNotice(`${savedDays} ${kind === "granted" ? "plusz szabadnap megadva; a dolgozó saját felületén is látható" : "szabadságnap rögzítve"}${skippedDays > 0 ? `, ${skippedDays} pihenőnap kihagyva` : ""}.`);
+        const skippedDays = Number(j?.skippedDays ?? 0);
+        setPageNotice(`${emp}: ${savedCount} ${kind === "granted" ? "plusz szabadnap elmentve" : "szabadságnap rögzítve"}${skippedDays > 0 ? `, ${skippedDays} pihenőnap kihagyva` : ""}.`);
+      } else {
+        setPageNotice(`${emp}: ${savedCount} óra elkérés rögzítve.`);
       }
       if (kind === "granted" && (day.slice(0, 7) < monthFrom || (dayTo || day).slice(0, 7) > monthTo)) {
         rangeInitializedRef.current = true;
@@ -1501,6 +1522,7 @@ export default function AllInVacations({ api }: { api?: string }) {
     } catch (e: any) {
       setSaveErr(String(e?.message || e || "Hiba"));
     } finally {
+      saveLockRef.current = false;
       setSaveBusy(false);
     }
   };
@@ -1744,6 +1766,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                         : "border-[#b7f1ed]/18 bg-[#55717a] hover:border-[#b7f1ed]/34 hover:bg-[#607d84]")
                   }
                   onClick={() => {
+                    if (saveLockRef.current) return;
                     setSelected(e.name);
                     if (isMobile) setMobilePane("details");
                   }}
@@ -1844,7 +1867,7 @@ export default function AllInVacations({ api }: { api?: string }) {
             <div className="text-[8px] uppercase tracking-[0.14em] text-white/38">Kiválasztott dolgozó</div>
             <div className="mt-0.5 truncate text-[17px] text-white">{selected || "-"}</div>
           </div>
-          <button type="button" onClick={() => void fetchList()} disabled={listBusy} className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/14 bg-white/[0.05] text-white active:scale-[0.97] disabled:opacity-45" aria-label="Frissítés">
+          <button type="button" onClick={() => { void fetchList(); if (selected) void fetchActivityMonths(selected); }} disabled={listBusy || activityMonthsBusy} className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/14 bg-white/[0.05] text-white active:scale-[0.97] disabled:opacity-45" aria-label="Frissítés">
             <RefreshCw className={`h-4 w-4 ${listBusy ? "animate-spin" : ""}`} />
           </button>
         </div>
@@ -1992,15 +2015,25 @@ export default function AllInVacations({ api }: { api?: string }) {
         </div>
         <div className="p-4">
 
-        <div className="grid gap-2.5 sm:grid-cols-3">
-          <label className="grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46 sm:col-span-1">Típus
-            <AllInSelect
-              value={kind}
-              options={[{ value: "vacation", label: "Rendes szabadság" }, { value: "granted", label: "Adott plusz szabadnap" }, { value: "short", label: "Elkérezés" }]}
-              onChange={(next) => setKind(next as TimeEvent["kind"])}
-              ariaLabel="Távollét típusa"
-            />
-          </label>
+        <fieldset disabled={saveBusy} className="min-w-0 disabled:opacity-70">
+        <div className="mb-4">
+          <div className="mb-2 text-[10px] uppercase tracking-[0.10em] text-white/65">Mit szeretnél rögzíteni?</div>
+          <div className="grid gap-2 sm:grid-cols-3" role="group" aria-label="Távollét típusa">
+            {([
+              { value: "vacation", label: "Rendes szabadság", Icon: CalendarDays },
+              { value: "granted", label: "Adott plusz szabadnap", Icon: CalendarPlus },
+              { value: "short", label: "Elkérezés", Icon: Clock3 },
+            ] as const).map(({ value, label, Icon }) => (
+              <button key={value} type="button" aria-pressed={kind === value}
+                onClick={() => { setKind(value); setSaveErr(""); setSavedEntry(null); }}
+                className={`flex min-h-12 items-center justify-center gap-2 rounded-xl border px-3 py-2 text-sm transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9be9e5] ${kind === value ? (value === "granted" ? "border-amber-200/70 bg-[#70572f] text-white" : "border-[#9be9e5]/55 bg-[#2a8d8b] text-white") : "border-white/18 bg-[#293548] text-white/78 hover:bg-white/10"}`}>
+                <Icon className="h-4 w-4 shrink-0" />{label}
+                {kind === value ? <CheckCircle2 className="h-4 w-4 shrink-0" /> : null}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="grid gap-2.5 sm:grid-cols-2">
 
           {kind !== "short" ? (
             <>
@@ -2029,10 +2062,11 @@ export default function AllInVacations({ api }: { api?: string }) {
             </>
           )}
 
-          <label className="grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46 sm:col-span-3">{kind === "granted" ? "Vezetői megjegyzés *" : "Megjegyzés"}
-            <input className={input} value={note} onChange={(event) => setNote(event.target.value)} maxLength={kind === "granted" ? 1000 : undefined} placeholder={kind === "granted" ? "Kötelező indok, ezt a dolgozó is látni fogja" : "Opcionális"} />
+          <label className="grid min-w-0 gap-1 text-[10px] uppercase tracking-[0.09em] text-white/65 sm:col-span-2">{kind === "granted" ? "Vezetői megjegyzés *" : "Megjegyzés"}
+            <input className={`${input} ${kind === "granted" && !note.trim() ? "!border-amber-200/55" : ""}`} value={note} onChange={(event) => setNote(event.target.value)} maxLength={kind === "granted" ? 1000 : undefined} aria-required={kind === "granted"} placeholder={kind === "granted" ? "Kötelező indok, ezt a dolgozó is látni fogja" : "Opcionális"} />
           </label>
         </div>
+        </fieldset>
 
         {kind !== "short" ? (
           <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-2xl border border-[#7bd7d4]/18 bg-[#174c55]/42 p-2.5 text-center">
@@ -2043,19 +2077,42 @@ export default function AllInVacations({ api }: { api?: string }) {
         ) : null}
 
         {kind === "granted" ? <div className="mt-3 rounded-xl border border-amber-200/22 bg-amber-400/10 px-3 py-2.5 text-xs leading-relaxed text-amber-50/85">A vezető által adott nap nem dolgozói kérelem, nem növeli a rendes szabadság felhasználását és nem módosítja a kompenzációs egyenleget. A megjegyzés a dolgozóhoz is eljut. A külön PDF a mentett bejegyzésből nyomtatható.</div> : null}
-        {saveErr ? <div className="mt-3 rounded-xl border border-rose-200/25 bg-rose-500/12 px-3 py-2 text-sm text-rose-50 whitespace-pre-wrap">{saveErr}</div> : null}
-
-        <div className="mt-4 flex flex-col-reverse items-stretch justify-end gap-2 sm:flex-row sm:items-center">
+        <div className="mt-4 rounded-2xl border border-[#9be9e5]/35 bg-[#263548] p-3 sm:p-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0 text-xs leading-relaxed text-white/75">
+              <p className="text-sm text-white">{selected || "Válassz dolgozót"} • {fmtKind(kind)}</p>
+              <p className="mt-1">{kind === "short" ? `${formatRequestDate(day)} • ${shortHours} óra` : `${formatRequestDate(day)}${dayTo !== day ? ` – ${formatRequestDate(dayTo)}` : ""} • ${vacationPreview.workingDays} nap`}</p>
+              <p className="mt-1 text-amber-100">{saveBusy ? "Mentés folyamatban…" : savedEntry && empKey(savedEntry.employee) === empKey(selected) && !note.trim() ? "Az előző bejegyzés elmentve. Új bejegyzéshez töltsd ki az adatokat." : kind === "granted" && !note.trim() ? "A mentéshez add meg a vezetői megjegyzést." : "A bejegyzés csak a Mentés gombbal kerül a nyilvántartásba."}</p>
+            </div>
+            <button type="button" disabled={saveBusy || !selected} onClick={() => void save()}
+              className="inline-flex min-h-12 w-full shrink-0 items-center justify-center gap-2.5 rounded-xl border border-emerald-200/65 bg-[#108D8B] px-5 py-3 text-sm font-semibold text-white shadow-[0_6px_20px_rgba(16,141,139,0.32)] transition hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9be9e5] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+              style={{ backgroundColor: "#108D8B" }}>
+              {saveBusy ? <RefreshCw className="h-5 w-5 animate-spin" /> : <Save className="h-5 w-5" />}
+              {saveBusy ? "Mentés folyamatban…" : kind === "granted" ? "PLUSZ SZABADNAP MENTÉSE" : kind === "short" ? "ELKÉRÉS MENTÉSE" : "SZABADSÁG MENTÉSE"}
+            </button>
+          </div>
           {kind === "vacation" ? (
-            <Button type="button" className={`${btnSoft} w-full sm:w-auto`} disabled={!selected || vacationPreview.workingDays <= 0} onClick={openVacationRequestPdf}>
-              <PdfIcon className="h-5 w-5" />
-              Szabadságkérés PDF
-            </Button>
+            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
+              <button type="button" className={btnSoft} disabled={saveBusy || !selected || vacationPreview.workingDays <= 0} onClick={openVacationRequestPdf}>
+                <PdfIcon className="h-5 w-5" /> Szabadságkérés PDF
+              </button>
+              <span className="text-[11px] text-white/60">Csak dokumentumot készít, nem ment szabadságnapot.</span>
+            </div>
           ) : null}
-          <Button type="button" className={`${btnPrimary} w-full sm:w-auto`} disabled={saveBusy || !selected || (kind !== "short" && vacationPreview.workingDays <= 0) || (kind === "granted" && !note.trim())} onClick={save}>
-            <Save className="h-4 w-4" />
-            {saveBusy ? "Mentés…" : kind === "granted" ? "Plusz szabadnap megadása" : "Bejegyzés mentése"}
-          </Button>
+          {saveErr ? <div role="alert" className="mt-3 rounded-xl border border-rose-200/45 bg-[#793140] px-3 py-2.5 text-sm text-rose-50 whitespace-pre-wrap">{saveErr}</div> : null}
+          {savedEntry && empKey(savedEntry.employee) === empKey(selected) ? (
+            <div role="status" className="mt-3 rounded-xl border border-emerald-200/45 bg-[#1f635e] p-3 text-sm text-white">
+              <div className="flex items-start gap-2"><CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-100" />
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium">Sikeresen elmentve</p>
+                  <p className="mt-1 text-xs leading-relaxed">{savedEntry.employee} • {fmtKind(savedEntry.kind)} • {formatRequestDate(savedEntry.from)}{savedEntry.to !== savedEntry.from ? ` – ${formatRequestDate(savedEntry.to)}` : ""} • {savedEntry.count} {savedEntry.kind === "short" ? "óra" : "nap"}</p>
+                  {savedEntry.note ? <p className="mt-1 break-words text-xs text-white/85">Megjegyzés: {savedEntry.note}</p> : null}
+                  {savedEntry.grantId ? <a href={`${apiBase}/admin/vacations/grants/${encodeURIComponent(savedEntry.grantId)}/pdf`} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg border border-white/35 bg-black/10 px-3 py-1.5 text-xs hover:bg-white/10"><PdfIcon className="h-5 w-5" /> Elmentett plusz szabadnap PDF</a> : null}
+                </div>
+                <button type="button" onClick={() => setSavedEntry(null)} aria-label="Mentési visszaigazolás bezárása" className="p-1 text-white/80 hover:text-white"><X className="h-4 w-4" /></button>
+              </div>
+            </div>
+          ) : null}
         </div>
         </div>
       </section>
@@ -2420,6 +2477,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                         type="button"
                         className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-200/36 bg-rose-50 text-xs text-[#9f1730] transition hover:bg-white"
                         onClick={() => {
+                          if (saveLockRef.current) return;
                           setSelected(request.employeeName);
                           if (isMobile) setMobilePane("details");
                         }}
@@ -2434,7 +2492,8 @@ export default function AllInVacations({ api }: { api?: string }) {
                             type="button"
                             className="truncate text-left text-sm text-white transition hover:text-[#bdf8f5]"
                             onClick={() => {
-                              setSelected(request.employeeName);
+                              if (saveLockRef.current) return;
+                          setSelected(request.employeeName);
                               if (isMobile) setMobilePane("details");
                             }}
                           >
