@@ -44,7 +44,9 @@ type VacationRequestItem = {
 type ApprovedEvent = {
   id: string;
   day: string;
-  kind: VacationRequestKind;
+  kind: VacationRequestKind | "granted";
+  grantId?: string | null;
+  employeeSeenAt?: string | null;
   hoursOff?: number | null;
   note?: string | null;
   createdAt?: string | null;
@@ -57,6 +59,7 @@ type VacationOverview = {
   year: number;
   items: VacationRequestItem[];
   events: ApprovedEvent[];
+  grantAccessAvailable?: boolean;
   summary: {
     pending: number;
     approved: number;
@@ -64,6 +67,8 @@ type VacationOverview = {
     cancelled: number;
     unseen: number;
     vacationDays: number;
+    grantedDays?: number;
+    unseenGrantedDays?: number;
     shortDays: number;
     shortHours: number;
   };
@@ -477,6 +482,7 @@ export default function AllInShopVacations({ open, actor, locationName, apiBase,
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [cancelBusyId, setCancelBusyId] = useState("");
+  const [grantSeenBusy, setGrantSeenBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [kind, setKind] = useState<VacationRequestKind>("vacation");
@@ -617,6 +623,24 @@ export default function AllInShopVacations({ open, actor, locationName, apiBase,
     }
   }
 
+  async function markGrantsSeen(ids: string[]) {
+    if (!ids.length || grantSeenBusy) return;
+    setGrantSeenBusy(true);
+    setError("");
+    try {
+      await fetchJson(`/admin/vacations/my/grants/seen?employeeName=${encodeURIComponent(actor)}`, {
+        method: "POST",
+        headers: { "x-allin-employee": actor },
+        body: JSON.stringify({ ids }),
+      });
+      await loadOverview(year);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Az értesítés lezárása nem sikerült.");
+    } finally {
+      setGrantSeenBusy(false);
+    }
+  }
+
   if (!open || typeof document === "undefined") return null;
 
   const summary = overview?.summary || {
@@ -626,12 +650,17 @@ export default function AllInShopVacations({ open, actor, locationName, apiBase,
     cancelled: 0,
     unseen: 0,
     vacationDays: 0,
+    grantedDays: 0,
+    unseenGrantedDays: 0,
     shortDays: 0,
     shortHours: 0,
   };
   const unseenItems = (overview?.items || []).filter(
     (item) => ["approved", "rejected"].includes(item.status) && !item.employeeSeenAt,
   );
+  const grants = (overview?.events || []).filter(event => event.kind === "granted");
+  const unseenGrants = grants.filter(event => !event.employeeSeenAt);
+  const ordinaryEvents = (overview?.events || []).filter(event => event.kind !== "granted");
 
   return createPortal(
     <div className="fixed inset-0 z-[270] flex items-center justify-center bg-[#101827]/84 p-3 backdrop-blur-sm sm:p-5">
@@ -687,13 +716,33 @@ export default function AllInShopVacations({ open, actor, locationName, apiBase,
             </div>
           ) : null}
 
+          {overview?.grantAccessAvailable === false ? <div className="mb-4 rounded-2xl border border-amber-200/28 bg-amber-400/10 px-4 py-3 text-sm text-amber-50">A kapott plusz szabadnapok megtekintéséhez jelentkezz be újra a saját dolgozói fiókoddal.</div> : null}
+          {unseenGrants.length ? (
+            <section className="mb-4 rounded-[22px] border border-amber-200/35 bg-gradient-to-r from-[#62533b] to-[#3e4650] p-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex min-w-0 items-start gap-3">
+                  <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-amber-200/35 bg-amber-400/14 text-amber-100"><BellRing size={21} /></span>
+                  <div className="min-w-0">
+                    <p className="text-[10px] uppercase tracking-[0.14em] text-amber-100/70">Vezető által adott szabadnap</p>
+                    <h3 className="mt-1 text-lg text-white">{unseenGrants.length} plusz szabadnapot kaptál</h3>
+                    <div className="mt-2 space-y-1.5 text-sm text-white/85">
+                      {unseenGrants.map(event => <p key={event.id} className="whitespace-pre-wrap break-words">{formatDate(event.day)} • {event.note}{event.createdBy ? ` (${event.createdBy})` : ""}</p>)}
+                    </div>
+                  </div>
+                </div>
+                <button type="button" disabled={grantSeenBusy || loading} onClick={() => void markGrantsSeen(unseenGrants.map(event => event.id))} className="inline-flex h-10 items-center gap-2 rounded-xl border border-amber-200/35 bg-amber-400/15 px-4 text-xs text-amber-50 hover:bg-amber-400/25 disabled:opacity-50"><CheckCircle2 size={16} /> Elolvastam</button>
+              </div>
+            </section>
+          ) : null}
+
           {error ? <div className="mb-4 rounded-2xl border border-rose-300/35 bg-rose-500/16 px-4 py-3 text-sm text-rose-50">{error}</div> : null}
           {notice ? <div className="mb-4 rounded-2xl border border-[#9be9e5]/30 bg-[#208d8b]/16 px-4 py-3 text-sm text-[#e5fffd]">{notice}</div> : null}
 
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
             <div className="rounded-2xl border border-white/16 bg-white/[0.06] p-3"><p className="text-[9px] uppercase tracking-[0.11em] text-white/48">Elbírálás alatt</p><p className="mt-2 text-2xl text-white">{summary.pending}</p></div>
             <div className="rounded-2xl border border-[#9be9e5]/28 bg-[#208d8b]/16 p-3"><p className="text-[9px] uppercase tracking-[0.11em] text-[#d7fffd]/62">Elfogadott kérelmek</p><p className="mt-2 text-2xl text-white">{summary.approved}</p></div>
-            <div className="rounded-2xl border border-[#7bd7d4]/24 bg-[#2a8d8b]/12 p-3"><p className="text-[9px] uppercase tracking-[0.11em] text-[#d7fffd]/60">{year}. évi szabadság</p><p className="mt-2 text-2xl text-[#d7fffd]">{summary.vacationDays} nap</p></div>
+            <div className="rounded-2xl border border-[#7bd7d4]/24 bg-[#2a8d8b]/12 p-3"><p className="text-[9px] uppercase tracking-[0.11em] text-[#d7fffd]/60">{year}. évi rendes szabadság</p><p className="mt-2 text-2xl text-[#d7fffd]">{summary.vacationDays} nap</p></div>
+            <div className="rounded-2xl border border-amber-200/28 bg-amber-400/12 p-3"><p className="text-[9px] uppercase tracking-[0.11em] text-amber-100/70">Kapott plusz szabadnap</p><p className="mt-2 text-2xl text-amber-50">{overview?.grantAccessAvailable === false ? "–" : `${summary.grantedDays ?? grants.length} nap`}</p></div>
             <div className="rounded-2xl border border-sky-200/20 bg-sky-500/9 p-3"><p className="text-[9px] uppercase tracking-[0.11em] text-sky-100/60">Elkérések</p><p className="mt-2 text-2xl text-white">{summary.shortDays} nap</p></div>
             <div className="rounded-2xl border border-violet-200/20 bg-violet-500/9 p-3"><p className="text-[9px] uppercase tracking-[0.11em] text-violet-100/60">Elkért idő</p><p className="mt-2 text-2xl text-white">{summary.shortHours} óra</p></div>
           </div>
@@ -775,10 +824,24 @@ export default function AllInShopVacations({ open, actor, locationName, apiBase,
             <section className="rounded-[24px] border border-white/14 bg-[#374357] p-4 sm:p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3"><span className="inline-flex h-11 w-11 items-center justify-center rounded-xl border border-[#7bd7d4]/24 bg-[#2a8d8b]/14 text-[#d7fffd]"><History size={20} /></span><h3 className="text-lg">Saját előzmények</h3></div>
-                <span className="rounded-full border border-white/12 bg-black/10 px-2.5 py-1 text-[10px] text-white/55">{overview?.items.length || 0} kérés</span>
+                <span className="rounded-full border border-white/12 bg-black/10 px-2.5 py-1 text-[10px] text-white/55">{overview?.items.length || 0} kérés{grants.length ? ` • ${grants.length} kapott nap` : ""}</span>
               </div>
 
               <div className="mt-4 max-h-[520px] space-y-2 overflow-y-auto pr-1">
+                {!loading && grants.length ? (
+                  <div className="space-y-2 pb-3">
+                    <div className="text-[10px] uppercase tracking-[0.12em] text-amber-100/68">Vezetőtől kapott plusz szabadnapok</div>
+                    {grants.map(event => (
+                      <article key={event.id} className="rounded-2xl border border-amber-200/32 bg-amber-400/10 p-3">
+                        <div className="flex flex-wrap items-center gap-2"><span className="rounded-full border border-amber-200/45 bg-amber-400/20 px-2 py-1 text-[10px] text-amber-50">Kapott szabadnap</span><span className="text-[10px] text-white/50">Rögzítve: {formatDateTime(event.createdAt)}</span></div>
+                        <p className="mt-2 text-sm text-white">{formatDate(event.day)} • 1 plusz szabadnap</p>
+                        {event.note ? <p className="mt-2 whitespace-pre-wrap break-words rounded-xl border border-amber-200/20 bg-black/10 px-3 py-2 text-xs leading-relaxed text-amber-50"><MessageSquareText size={13} className="mr-1.5 inline" />Vezetői megjegyzés: {event.note}</p> : null}
+                        <p className="mt-2 text-[11px] text-white/58">Adta: {event.createdBy || "Vezető"} • Nem dolgozói kérelem</p>
+                      </article>
+                    ))}
+                    <div className="pt-1 text-[10px] uppercase tracking-[0.12em] text-white/45">Saját kérelmek</div>
+                  </div>
+                ) : null}
                 {loading ? <div className="flex min-h-[220px] items-center justify-center gap-2 text-white/50"><Loader2 className="animate-spin" size={18} /> Betöltés…</div> : overview?.items.length ? overview.items.map((item) => (
                   <article key={item.id} className={`rounded-2xl border p-3 transition ${statusCardClass(item.status)}`}>
                     <div className="flex items-start justify-between gap-3">
@@ -798,9 +861,9 @@ export default function AllInShopVacations({ open, actor, locationName, apiBase,
           </div>
 
           <section className="mt-4 rounded-[24px] border border-white/14 bg-[#374357] p-4">
-            <div className="flex items-center justify-between gap-3"><div><p className="text-[10px] uppercase tracking-[0.14em] text-white/42">Hivatalosan rögzített távollétek</p><h3 className="mt-1 text-lg">{year}. évi elfogadott napok</h3></div><span className="rounded-full border border-[#7bd7d4]/22 bg-[#2a8d8b]/12 px-2.5 py-1 text-[10px] text-[#d7fffd]">{overview?.events.length || 0} esemény</span></div>
+            <div className="flex items-center justify-between gap-3"><div><p className="text-[10px] uppercase tracking-[0.14em] text-white/42">Hivatalosan rögzített távollétek</p><h3 className="mt-1 text-lg">{year}. évi rendes szabadság és elkérések</h3></div><span className="rounded-full border border-[#7bd7d4]/22 bg-[#2a8d8b]/12 px-2.5 py-1 text-[10px] text-[#d7fffd]">{ordinaryEvents.length} esemény</span></div>
             <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-              {overview?.events.length ? overview.events.slice(0, 24).map((event) => (
+              {ordinaryEvents.length ? ordinaryEvents.slice(0, 24).map((event) => (
                 <div key={event.id} className="rounded-2xl border border-white/10 bg-[#293548] p-3">
                   <div className="flex items-center justify-between gap-2"><span className="text-sm text-white">{formatDate(event.day)}</span>{event.kind === "vacation" ? <CheckCircle2 size={16} className="text-[#7bd7d4]" /> : <Clock3 size={16} className="text-sky-300" />}</div>
                   <p className="mt-1 text-xs text-white/52">{event.kind === "vacation" ? "Szabadság" : `${event.hoursOff || 0} óra elkérés`}</p>

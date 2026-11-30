@@ -37,14 +37,15 @@ type TimeEvent = {
   id: string;
   employeeName: string;
   day: string; // YYYY-MM-DD
-  kind: "vacation" | "short";
+  kind: "vacation" | "short" | "granted";
+  grantId?: string | null;
   hoursOff: number | null;
   note: string | null;
   createdAt: string;
   createdBy: string | null;
 };
 
-type SummaryRow = { employeeName: string; vacationDays: number; shortDays: number; shortHours: number };
+type SummaryRow = { employeeName: string; vacationDays: number; grantedDays: number; shortDays: number; shortHours: number };
 
 type CompEvent = {
   id: string;
@@ -70,6 +71,7 @@ type CompSummaryRow = {
 type YearSummaryRow = {
   employeeName: string;
   vacationDays: number;
+  grantedDays?: number;
   shortDays: number;
   shortHours: number;
   compCreditDays?: number;
@@ -90,6 +92,7 @@ type VacationSettings = {
 type VacationActivityMonth = {
   month: string;
   vacationDays: number;
+  grantedDays?: number;
   firstDay?: string | null;
   lastDay?: string | null;
 };
@@ -160,7 +163,7 @@ function yyyymmNow() {
 }
 
 function fmtKind(k: TimeEvent["kind"]) {
-  return k === "vacation" ? "Szabadság" : "Elkérezés";
+  return k === "granted" ? "Adott plusz szabadnap" : k === "vacation" ? "Szabadság" : "Elkérezés";
 }
 
 function formatRequestDate(value?: string | null) {
@@ -248,7 +251,7 @@ function normalizeTimeEvents(rows: TimeEvent[], workingDays: number[]): TimeEven
     const employeeName = String(row?.employeeName || "").trim().replace(/\s+/g, " ");
     const day = String(row?.day || "").slice(0, 10);
     const kind = row?.kind;
-    if (!employeeName || !/^\d{4}-\d{2}-\d{2}$/.test(day) || (kind !== "vacation" && kind !== "short")) continue;
+    if (!employeeName || !/^\d{4}-\d{2}-\d{2}$/.test(day) || (kind !== "vacation" && kind !== "short" && kind !== "granted")) continue;
 
     // A szabadságkártyák ugyanazt a központi munkanap-beállítást kövessék,
     // mint a mentés. Régi vagy hibás hétvégi sor ne növelje a napok számát.
@@ -283,10 +286,12 @@ function summarizeTimeEvents(rows: TimeEvent[], workingDays: number[]): SummaryR
     const current = summary.get(key) || {
       employeeName: row.employeeName,
       vacationDays: 0,
+      grantedDays: 0,
       shortDays: 0,
       shortHours: 0,
     };
     if (row.kind === "vacation") current.vacationDays += 1;
+    if (row.kind === "granted") current.grantedDays += 1;
     if (row.kind === "short") {
       current.shortDays += 1;
       current.shortHours += Number(row.hoursOff || 0);
@@ -750,7 +755,7 @@ export default function AllInVacations({ api }: { api?: string }) {
 
   // Keep period end sane when switching types / changing start day.
   useEffect(() => {
-    if (kind !== "vacation") return;
+    if (kind === "short") return;
     if (!dayTo) setDayTo(day);
     // If start > end, align end to start.
     if (day && dayTo && day > dayTo) setDayTo(day);
@@ -762,7 +767,7 @@ export default function AllInVacations({ api }: { api?: string }) {
   const [confirmTitle, setConfirmTitle] = useState("");
   const [confirmMsg, setConfirmMsg] = useState("");
   const [confirmId, setConfirmId] = useState<string | null>(null);
-  const [confirmAction, setConfirmAction] = useState<"deleteTime" | "deleteComp" | "saveComp" | null>(null);
+  const [confirmAction, setConfirmAction] = useState<"deleteTime" | "deleteGrant" | "deleteComp" | "saveComp" | null>(null);
 
   // Year summary + PDF
   const [summaryOpen, setSummaryOpen] = useState(false);
@@ -775,6 +780,7 @@ export default function AllInVacations({ api }: { api?: string }) {
   const yearRowsNonZero = useMemo(() => {
     return (yearRows || []).filter((r) => {
       const v = Number(r.vacationDays ?? 0) || 0;
+      const g = Number(r.grantedDays ?? 0) || 0;
       const sd = Number(r.shortDays ?? 0) || 0;
       const sh = Number(r.shortHours ?? 0) || 0;
       const cbd = Number(r.compBalanceDays ?? 0) || 0;
@@ -783,7 +789,7 @@ export default function AllInVacations({ api }: { api?: string }) {
       const cch = Number(r.compCreditHours ?? 0) || 0;
       const cdd = Number(r.compDebitDays ?? 0) || 0;
       const cdh = Number(r.compDebitHours ?? 0) || 0;
-      return v !== 0 || sd !== 0 || sh !== 0 || cbd !== 0 || cbh !== 0 || ccd !== 0 || cch !== 0 || cdd !== 0 || cdh !== 0;
+      return v !== 0 || g !== 0 || sd !== 0 || sh !== 0 || cbd !== 0 || cbh !== 0 || ccd !== 0 || cch !== 0 || cdd !== 0 || cdh !== 0;
     });
   }, [yearRows]);
 
@@ -1380,7 +1386,7 @@ export default function AllInVacations({ api }: { api?: string }) {
   const selectedSummary = useMemo(() => {
     const s = summarizeTimeEvents(items, vacationSettings.workingDays)
       .find((row) => empKey(row.employeeName) === empKey(selected));
-    return s || { employeeName: selected, vacationDays: 0, shortDays: 0, shortHours: 0 };
+    return s || { employeeName: selected, vacationDays: 0, grantedDays: 0, shortDays: 0, shortHours: 0 };
   }, [items, selected, vacationSettings.workingDays]);
 
   const selectedComp = useMemo(() => {
@@ -1429,7 +1435,7 @@ export default function AllInVacations({ api }: { api?: string }) {
       return;
     }
 
-    if (kind === "vacation") {
+    if (kind !== "short") {
       const end = (dayTo || day).trim();
       if (!/\d{4}-\d{2}-\d{2}/.test(end)) {
         setSaveErr("A periódus vége dátum formátuma hibás.");
@@ -1449,6 +1455,10 @@ export default function AllInVacations({ api }: { api?: string }) {
       }
     }
 
+    if (kind === "granted" && !note.trim()) {
+      setSaveErr("A plusz szabadnap indoklása kötelező.");
+      return;
+    }
     setSaveBusy(true);
     try {
       const payload: any = {
@@ -1464,7 +1474,7 @@ export default function AllInVacations({ api }: { api?: string }) {
         payload.dayTo = (dayTo || day).trim();
       }
 
-      const r = await fetch(`${apiBase}/admin/vacations`, {
+      const r = await fetch(`${apiBase}/admin/vacations${kind === "granted" ? "/grants" : ""}`, {
         method: "POST",
         headers: { "content-type": "application/json", Accept: "application/json" },
         credentials: "include",
@@ -1474,13 +1484,20 @@ export default function AllInVacations({ api }: { api?: string }) {
       if (!r.ok) throw new Error(String(j?.error || j?.message || `HTTP ${r.status}`));
 
       setNote("");
-      if (kind === "vacation") {
+      if (kind !== "short") {
         const savedDays = Number(j?.savedDays ?? vacationPreview.workingDays);
         const skippedDays = Number(j?.skippedDays ?? vacationPreview.excludedDays);
-        setPageNotice(`${savedDays} szabadságnap rögzítve${skippedDays > 0 ? `, ${skippedDays} pihenőnap kihagyva` : ""}.`);
+        setPageNotice(`${savedDays} ${kind === "granted" ? "plusz szabadnap megadva; a dolgozó saját felületén is látható" : "szabadságnap rögzítve"}${skippedDays > 0 ? `, ${skippedDays} pihenőnap kihagyva` : ""}.`);
       }
-      await fetchList(emp);
+      if (kind === "granted" && (day.slice(0, 7) < monthFrom || (dayTo || day).slice(0, 7) > monthTo)) {
+        rangeInitializedRef.current = true;
+        setMonthFrom(day.slice(0, 7));
+        setMonthTo((dayTo || day).slice(0, 7));
+      } else {
+        await fetchList(emp);
+      }
       await fetchActivityMonths(emp);
+      if (summaryOpen) await fetchYearSummary(summaryYear);
     } catch (e: any) {
       setSaveErr(String(e?.message || e || "Hiba"));
     } finally {
@@ -1548,11 +1565,15 @@ export default function AllInVacations({ api }: { api?: string }) {
     }
   }
 
-  const openDeleteTime = (id: string) => {
-    setConfirmTitle("Törlés");
-    setConfirmMsg("Biztos törlöd? Ez csak a bejegyzést törli, nem a dolgozót.");
+  const openGrantPdf = (grantId: string) => {
+    window.open(`${apiBase}/admin/vacations/grants/${encodeURIComponent(grantId)}/pdf`, "_blank", "noopener,noreferrer");
+  };
+
+  const openDeleteTime = (id: string, isGrant = false) => {
+    setConfirmTitle(isGrant ? "Plusz szabadnap törlése" : "Törlés");
+    setConfirmMsg(isGrant ? "Biztos törlöd ezt a kapott szabadnapot? A dolgozó nyilvántartásából is kikerül." : "Biztos törlöd? Ez csak a bejegyzést törli, nem a dolgozót.");
     setConfirmId(id);
-    setConfirmAction("deleteTime");
+    setConfirmAction(isGrant ? "deleteGrant" : "deleteTime");
     setConfirmOpen(true);
   };
 
@@ -1581,11 +1602,11 @@ export default function AllInVacations({ api }: { api?: string }) {
 
     if (!action) return;
 
-    if (action === "deleteTime") {
+    if (action === "deleteTime" || action === "deleteGrant") {
       if (!id) return;
       setListErr("");
       try {
-        const r = await fetch(`${apiBase}/admin/vacations/${encodeURIComponent(id)}`, {
+        const r = await fetch(`${apiBase}/admin/vacations/${action === "deleteGrant" ? "grants/" : ""}${encodeURIComponent(id)}`, {
           method: "DELETE",
           credentials: "include",
         });
@@ -1701,6 +1722,7 @@ export default function AllInVacations({ api }: { api?: string }) {
               const employeeSummary = summary.find((x) => empKey(x.employeeName) === empKey(e.name));
               const employeeComp = compSummary.find((x) => empKey(x.employeeName) === empKey(e.name));
               const vacationDays = employeeSummary?.vacationDays ?? 0;
+              const grantedDays = employeeSummary?.grantedDays ?? 0;
               const shortDaysValue = employeeSummary?.shortDays ?? 0;
               const shortHoursValue = employeeSummary?.shortHours ?? 0;
               const balanceDays = employeeComp?.balanceDays ?? 0;
@@ -1787,10 +1809,14 @@ export default function AllInVacations({ api }: { api?: string }) {
                     </div>
                   ) : null}
 
-                  <div className="mt-2.5 grid grid-cols-3 gap-1.5 text-center">
+                  <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-center sm:grid-cols-4">
                     <span className="rounded-lg border border-white/12 bg-white/[0.14] px-1.5 py-1.5 text-[10px] text-white/80">
                       <strong className="block text-xs font-normal text-white">{vacationDays}</strong>
                       rögz. szab.
+                    </span>
+                    <span className="rounded-lg border border-amber-200/25 bg-amber-400/12 px-1.5 py-1.5 text-[10px] text-amber-50/82">
+                      <strong className="block text-xs font-normal text-amber-50">{grantedDays}</strong>
+                      plusz nap
                     </span>
                     <span className="rounded-lg border border-[#b7f1ed]/18 bg-[#174c55]/52 px-1.5 py-1.5 text-[10px] text-[#d7fffd]">
                       <strong className="block text-xs font-normal text-white">{shortDaysValue} / {shortHoursValue}</strong>
@@ -1879,16 +1905,20 @@ export default function AllInVacations({ api }: { api?: string }) {
               }}
             >
               <span className="min-w-0 truncate">{formatMonthLabel(item.month).replace(`${archiveYear}. `, "")}</span>
-              <span className="shrink-0 text-[8px] text-white/48">{item.vacationDays} nap</span>
+              <span className="shrink-0 text-[8px] text-white/48">{item.vacationDays} nap{Number(item.grantedDays || 0) > 0 ? ` + ${item.grantedDays}` : ""}</span>
             </button>
           )) : !activityMonthsBusy ? <span className="text-[10px] text-white/38">Nincs adat ebben az évben.</span> : null}
         </div>
       </section>
 
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
         <div className="rounded-2xl border border-sky-200/20 bg-sky-500/9 p-3">
           <div className="flex items-center gap-2 text-[10px] uppercase tracking-[0.1em] text-sky-100/60"><CalendarRange className="h-4 w-4" /> Szabadság</div>
           <div className="mt-2 text-xl text-white">{selectedSummary.vacationDays} nap</div>
+        </div>
+        <div className="rounded-2xl border border-amber-200/25 bg-amber-400/12 p-3">
+          <div className="flex items-center gap-2 text-[10px] uppercase tracking-[0.1em] text-amber-100/75"><CalendarPlus className="h-4 w-4" /> Adott plusz nap</div>
+          <div className="mt-2 text-xl text-white">{selectedSummary.grantedDays} nap</div>
         </div>
         <div className="rounded-2xl border border-amber-200/20 bg-amber-500/9 p-3">
           <div className="flex items-center gap-2 text-[10px] uppercase tracking-[0.1em] text-amber-100/60"><Clock3 className="h-4 w-4" /> Elkérezés</div>
@@ -1956,7 +1986,7 @@ export default function AllInVacations({ api }: { api?: string }) {
         <div className={panelHead}>
           <div>
             <div className="text-[10px] uppercase tracking-[0.17em] text-white/40">Új távollét</div>
-            <div className="mt-1 flex items-center gap-2 text-base"><CalendarPlus className="h-4 w-4" /> Szabadság vagy elkérezés rögzítése</div>
+            <div className="mt-1 flex items-center gap-2 text-base"><CalendarPlus className="h-4 w-4" /> Szabadság, plusz szabadnap vagy elkérés rögzítése</div>
           </div>
           <span className="rounded-full border border-white/12 bg-white/[0.06] px-2.5 py-1 text-[10px] text-white/55">{selected || "Nincs kiválasztva"}</span>
         </div>
@@ -1966,13 +1996,13 @@ export default function AllInVacations({ api }: { api?: string }) {
           <label className="grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46 sm:col-span-1">Típus
             <AllInSelect
               value={kind}
-              options={[{ value: "vacation", label: "Szabadság" }, { value: "short", label: "Elkérezés" }]}
+              options={[{ value: "vacation", label: "Rendes szabadság" }, { value: "granted", label: "Adott plusz szabadnap" }, { value: "short", label: "Elkérezés" }]}
               onChange={(next) => setKind(next as TimeEvent["kind"])}
               ariaLabel="Távollét típusa"
             />
           </label>
 
-          {kind === "vacation" ? (
+          {kind !== "short" ? (
             <>
               <label className="grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46">Kezdő nap
                 <VacationDatePicker
@@ -1999,19 +2029,20 @@ export default function AllInVacations({ api }: { api?: string }) {
             </>
           )}
 
-          <label className="grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46 sm:col-span-3">Megjegyzés
-            <input className={input} value={note} onChange={(event) => setNote(event.target.value)} placeholder="Opcionális" />
+          <label className="grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46 sm:col-span-3">{kind === "granted" ? "Vezetői megjegyzés *" : "Megjegyzés"}
+            <input className={input} value={note} onChange={(event) => setNote(event.target.value)} maxLength={kind === "granted" ? 1000 : undefined} placeholder={kind === "granted" ? "Kötelező indok, ezt a dolgozó is látni fogja" : "Opcionális"} />
           </label>
         </div>
 
-        {kind === "vacation" ? (
+        {kind !== "short" ? (
           <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-2xl border border-[#7bd7d4]/18 bg-[#174c55]/42 p-2.5 text-center">
             <div className="rounded-xl bg-black/10 px-2 py-2"><div className="text-[7px] uppercase tracking-[0.08em] text-white/38">Naptári</div><div className="mt-1 text-[15px] text-white">{vacationPreview.calendarDays}</div></div>
-            <div className="rounded-xl border border-[#7bd7d4]/18 bg-[#2a8d8b]/12 px-2 py-2"><div className="text-[7px] uppercase tracking-[0.08em] text-[#d7fffd]/52">Szabadság</div><div className="mt-1 text-[15px] text-[#d7fffd]">{vacationPreview.workingDays}</div></div>
+            <div className="rounded-xl border border-[#7bd7d4]/18 bg-[#2a8d8b]/12 px-2 py-2"><div className="text-[7px] uppercase tracking-[0.08em] text-[#d7fffd]/52">{kind === "granted" ? "Adott nap" : "Szabadság"}</div><div className="mt-1 text-[15px] text-[#d7fffd]">{vacationPreview.workingDays}</div></div>
             <div className="rounded-xl bg-black/10 px-2 py-2"><div className="text-[7px] uppercase tracking-[0.08em] text-white/38">Pihenőnap</div><div className="mt-1 text-[15px] text-white">{vacationPreview.excludedDays}</div></div>
           </div>
         ) : null}
 
+        {kind === "granted" ? <div className="mt-3 rounded-xl border border-amber-200/22 bg-amber-400/10 px-3 py-2.5 text-xs leading-relaxed text-amber-50/85">A vezető által adott nap nem dolgozói kérelem, nem növeli a rendes szabadság felhasználását és nem módosítja a kompenzációs egyenleget. A megjegyzés a dolgozóhoz is eljut. A külön PDF a mentett bejegyzésből nyomtatható.</div> : null}
         {saveErr ? <div className="mt-3 rounded-xl border border-rose-200/25 bg-rose-500/12 px-3 py-2 text-sm text-rose-50 whitespace-pre-wrap">{saveErr}</div> : null}
 
         <div className="mt-4 flex flex-col-reverse items-stretch justify-end gap-2 sm:flex-row sm:items-center">
@@ -2021,9 +2052,9 @@ export default function AllInVacations({ api }: { api?: string }) {
               Szabadságkérés PDF
             </Button>
           ) : null}
-          <Button type="button" className={`${btnPrimary} w-full sm:w-auto`} disabled={saveBusy || !selected || (kind === "vacation" && vacationPreview.workingDays <= 0)} onClick={save}>
+          <Button type="button" className={`${btnPrimary} w-full sm:w-auto`} disabled={saveBusy || !selected || (kind !== "short" && vacationPreview.workingDays <= 0) || (kind === "granted" && !note.trim())} onClick={save}>
             <Save className="h-4 w-4" />
-            {saveBusy ? "Mentés…" : "Bejegyzés mentése"}
+            {saveBusy ? "Mentés…" : kind === "granted" ? "Plusz szabadnap megadása" : "Bejegyzés mentése"}
           </Button>
         </div>
         </div>
@@ -2230,14 +2261,15 @@ export default function AllInVacations({ api }: { api?: string }) {
                           {fmtKind(it.kind)}
                           {it.kind === "short" ? <span className="text-white/50"> ({it.hoursOff ?? 4} óra)</span> : null}
                         </div>
-                        {it.note ? <div className="mt-1 line-clamp-2 text-[9px] leading-snug text-white/48">{it.note}</div> : null}
-                      </div>
-                      <button
+                          {it.note ? <div className="mt-1 whitespace-pre-wrap break-words text-[9px] leading-snug text-white/65">{it.note}</div> : null}
+                          {it.kind === "granted" ? <div className="mt-1 text-[10px] text-amber-100">Adta: {it.createdBy || "Vezető"}{it.grantId ? <button type="button" className="ml-2 inline-flex items-center gap-1 rounded-lg border border-white/20 px-2 py-1 text-white" onClick={() => openGrantPdf(it.grantId!)}><PdfIcon className="h-4 w-4" /> PDF</button> : null}</div> : null}
+                        </div>
+                        <button
                         type="button"
                         aria-label="Törlés"
                         title="Törlés"
                         className={dangerIconBtn}
-                        onClick={() => openDeleteTime(it.id)}
+                        onClick={() => openDeleteTime(it.id, it.kind === "granted")}
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>
@@ -2248,6 +2280,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                       <div className="col-span-4 text-white/80 text-sm">
                         {fmtKind(it.kind)}
                         {it.kind === "short" ? <span className="text-white/50"> ({it.hoursOff ?? 4} óra)</span> : null}
+                        {it.kind === "granted" ? <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-amber-100">Adta: {it.createdBy || "Vezető"}{it.grantId ? <button type="button" onClick={() => openGrantPdf(it.grantId!)} className="inline-flex items-center gap-1 rounded-lg border border-white/20 px-2 py-1 text-white"><PdfIcon className="h-4 w-4" /> PDF</button> : null}</div> : null}
                       </div>
                       <div className="col-span-3 text-white/70 text-sm break-words">{it.note || "-"}</div>
                       <div className="col-span-1 text-right">
@@ -2256,7 +2289,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                           aria-label="Törlés"
                           title="Törlés"
                           className={dangerIconBtn}
-                          onClick={() => openDeleteTime(it.id)}
+                          onClick={() => openDeleteTime(it.id, it.kind === "granted")}
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
@@ -2699,7 +2732,7 @@ export default function AllInVacations({ api }: { api?: string }) {
             <div className="flex items-center justify-between gap-3 flex-wrap">
               <div>
                 <div className="text-white font-medium">Összesítés ({summaryYear})</div>
-                <div className="text-white/70 text-sm mt-1">Alkalmazottak éves szabadság napok + elkérezés órák.</div>
+                <div className="text-white/70 text-sm mt-1">Éves rendes szabadság, kapott plusz szabadnapok és elkérések külön.</div>
               </div>
 
               <div className="flex items-center gap-2">
@@ -2733,16 +2766,18 @@ export default function AllInVacations({ api }: { api?: string }) {
 
             <div className="mt-4 rounded-xl border border-white/30 overflow-hidden">
               {isMobile ? (
-                <div className="grid grid-cols-10 gap-0 bg-white/5 text-white/70 text-[11px] px-3 py-2">
+                <div className="grid grid-cols-12 gap-0 bg-white/5 text-white/70 text-[11px] px-3 py-2">
                   <div className="col-span-4">Név</div>
                   <div className="col-span-2 text-right">Szab. (nap)</div>
+                  <div className="col-span-2 text-right">Plusz nap</div>
                   <div className="col-span-2 text-right">Elk. (nap)</div>
                   <div className="col-span-2 text-right">Elk. (óra)</div>
                 </div>
               ) : (
                 <div className="grid grid-cols-12 gap-0 bg-white/5 text-white/70 text-xs px-3 py-2">
-                  <div className="col-span-6">Név</div>
+                  <div className="col-span-4">Név</div>
                   <div className="col-span-2 text-right">Szabadság (nap)</div>
+                  <div className="col-span-2 text-right">Plusz nap</div>
                   <div className="col-span-2 text-right">Elkérezés (nap)</div>
                   <div className="col-span-2 text-right">Elkérezés (óra)</div>
                 </div>
@@ -2755,10 +2790,11 @@ export default function AllInVacations({ api }: { api?: string }) {
                   isMobile ? (
                     <div
                       key={r.employeeName}
-                      className="grid grid-cols-10 gap-0 px-3 py-3 items-center border-t border-white/10"
+                      className="grid grid-cols-12 gap-0 px-3 py-3 items-center border-t border-white/10"
                     >
                       <div className="col-span-4 text-white text-sm truncate">{r.employeeName}</div>
                       <div className="col-span-2 text-right text-white/80 text-sm">{r.vacationDays}</div>
+                      <div className="col-span-2 text-right text-amber-100 text-sm">{r.grantedDays || 0}</div>
                       <div className="col-span-2 text-right text-white/80 text-sm">{r.shortDays}</div>
                       <div className="col-span-2 text-right text-white/80 text-sm">{r.shortHours}</div>
                     </div>
@@ -2767,8 +2803,9 @@ export default function AllInVacations({ api }: { api?: string }) {
                       key={r.employeeName}
                       className="grid grid-cols-12 gap-0 px-3 py-3 items-center border-t border-white/10"
                     >
-                      <div className="col-span-6 text-white text-sm">{r.employeeName}</div>
+                      <div className="col-span-4 text-white text-sm">{r.employeeName}</div>
                       <div className="col-span-2 text-right text-white/80 text-sm">{r.vacationDays}</div>
+                      <div className="col-span-2 text-right text-amber-100 text-sm">{r.grantedDays || 0}</div>
                       <div className="col-span-2 text-right text-white/80 text-sm">{r.shortDays}</div>
                       <div className="col-span-2 text-right text-white/80 text-sm">{r.shortHours}</div>
                     </div>
