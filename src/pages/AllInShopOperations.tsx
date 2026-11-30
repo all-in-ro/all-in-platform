@@ -88,6 +88,8 @@ import {
   type AifLocationDetail,
 } from "../lib/aif/api";
 
+import AllInSettlementAttribution, { SettlementActors } from "../components/AllInSettlementAttribution";
+
 export type AllInShopOperationMode = "search" | "stock" | "summary";
 
 
@@ -1992,6 +1994,7 @@ function EmployeeDaySalesModal({
                       <p className="truncate text-[15px] text-white">{item.title}</p>
                       <p className="mt-1 truncate text-[11px] text-white/52">{[item.brandName, item.subcategoryName, item.colorName, item.size].filter(Boolean).join(" • ")}</p>
                       <p className="mt-2 text-[10px] text-white/38">{item.saleNumber || "–"} • {item.soldAt ? formatExactDateTime(item.soldAt) : "–"}{item.recordType === "payment_settlement" ? " • Tartozásrendezés" : ""}</p>
+                      {item.recordType === "payment_settlement" ? <SettlementActors originalActor={item.settlementOriginalActor} receiptActor={item.settlementReceiptActor} reportActor={data?.employee} originalSoldAt={item.originalSoldAt} paidAt={item.soldAt} approximate={item.settlementApproximate} /> : null}
                     </div>
                     <div className="grid grid-cols-3 gap-2 text-right sm:grid-cols-1 sm:gap-1">
                       <p className="text-[11px] text-white/54">{item.qty} db</p>
@@ -4552,6 +4555,8 @@ export default function AllInShopOperations({
                 </div>
               </section>
 
+              {!summaryLoading || datedSummaryData ? <AllInSettlementAttribution locationCode={locationCode} from={summaryDate} to={summaryDate} employee={actor} refreshKey={datedSummaryData?.generatedAt} /> : null}
+
               <div className={`mt-3 grid gap-2.5 ${salesPanelOpen ? "xl:grid-cols-[minmax(0,1fr)_minmax(360px,0.48fr)]" : "xl:grid-cols-[minmax(0,1fr)_52px]"}`}>
                 <section className="rounded-[22px] bg-[#344055]/72 p-3 shadow-[0_10px_30px_rgba(15,23,42,0.16)]">
                   <div className="flex flex-wrap items-end justify-between gap-3 border-b border-white/8 px-1 pb-2.5">
@@ -4715,11 +4720,9 @@ export default function AllInShopOperations({
                                 {item.moneyTransferDecidedAt ? ` · ${formatExactDateTime(item.moneyTransferDecidedAt)}` : ""}
                               </p>
                             ) : null}
-                            {settlement && item.originalSoldAt ? (
-                              <p className="mt-1 text-[10px] text-[#cfe5ff]/82">
-                                Eredeti eladás: {formatExactDateTime(item.originalSoldAt)}
-                              </p>
-                            ) : null}
+                            {settlement ? <SettlementActors originalActor={item.settlementOriginalActor}
+                              receiptActor={item.settlementReceiptActor} reportActor={datedSummaryData?.employee}
+                              originalSoldAt={item.originalSoldAt} paidAt={item.soldAt} approximate={item.settlementApproximate} /> : null}
 
                             {/* Eladói műveletek fix oszlopa: a változó hosszúságú kliensadatok nem mozdíthatják el a gombokat. */}
                             <div className="mt-2.5 grid min-w-0 grid-cols-1 items-center gap-x-3 gap-y-2 border-t border-white/[0.08] pt-2.5 lg:grid-cols-[minmax(0,1fr)_210px]">

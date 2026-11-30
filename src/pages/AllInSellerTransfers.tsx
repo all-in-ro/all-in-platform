@@ -809,7 +809,7 @@ export default function AllInSellerTransfers({ locationCode, actor, role = "shop
                 </button>
               </div>
               <p className="text-sm text-white/70">{sendKind === "money"
-                ? "Válaszd ki a pénzt jelenleg elszámoló eladót és a termékeket. Egyetlen jóváhagyással az összes kijelölt összeg az elszámolásodhoz kerül. Az eredeti fizetés, bizonylat és készlet változatlan."
+                ? "Csak teljesen kifizetett, normál, aznap rendezett eladás pénzügyi elszámolásának korrekciója. A későbbi hitelbefizetés nem téves elszámolás: a Napi összesítés Eladók közötti befizetések részében látható, ki adta ki a terméket és ki vette át a pénzt. Az eredeti fizetés, bizonylat és készlet változatlan."
                 : "Válaszd ki a napot és a saját eladott terméksort. A másik eladó külön felugró ablakban hagyja jóvá. A jóváhagyás utólagos elszámolás, nem új pénz- vagy készletmozgás."}</p>
               <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-[#9be9e5]/30 bg-[#244854]/70 px-4 py-3">
                 <div className="flex min-w-0 flex-1 flex-col gap-1.5 text-[11px] text-[#d7fffd]">
