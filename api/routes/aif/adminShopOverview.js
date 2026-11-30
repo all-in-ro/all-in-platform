@@ -1445,6 +1445,9 @@ export default function createAifAdminShopOverviewRouter(deps) {
              p.paid_at AS sold_at,
              s.sold_at AS original_sold_at,
              COALESCE(NULLIF(p.actor,''), s.actor) AS actor,
+             -- Separate original issuer and actual receipt actor from the existing report actor.
+             s.actor AS settlement_original_actor,
+             cp.actor AS settlement_receipt_actor,
              s.customer_name,
              s.customer_phone,
              'completed'::text AS status,
@@ -1525,6 +1528,7 @@ export default function createAifAdminShopOverviewRouter(deps) {
              0::numeric AS stock_effect
            FROM aif_shop_sale_payments p
            JOIN aif_shop_sales s ON s.id=p.sale_id
+           LEFT JOIN aif_shop_customer_payments cp ON cp.id=p.customer_payment_id AND cp.location_id=s.location_id
            JOIN aif_shop_sale_lines sl ON sl.sale_id=s.id
            LEFT JOIN aif_product_variants v ON v.id=sl.variant_id
            LEFT JOIN aif_product_models m ON m.id=v.model_id
@@ -2302,7 +2306,9 @@ export default function createAifAdminShopOverviewRouter(deps) {
         soldAt: row.sold_at ? new Date(row.sold_at).toISOString() : null,
         originalSoldAt: row.original_sold_at ? new Date(row.original_sold_at).toISOString() : null,
         actor: row.actor,
-        originalActor: row.original_actor || row.actor,
+        originalActor: row.record_type === "payment_settlement" ? row.settlement_original_actor || null : row.original_actor || row.actor,
+        settlementOriginalActor: row.settlement_original_actor || null,
+        settlementReceiptActor: row.settlement_receipt_actor || null,
         transferredFrom: row.transferred_from || null,
         transferredTo: row.transferred_to || null,
         transferId: row.transfer_id ? String(row.transfer_id) : null,
