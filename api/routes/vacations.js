@@ -199,6 +199,21 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
       CREATE INDEX IF NOT EXISTS allin_time_events_employee
         ON allin_time_events (employee_name);
 
+      CREATE TABLE IF NOT EXISTS allin_granted_days (
+        id uuid PRIMARY KEY,
+        grant_id uuid NOT NULL,
+        employee_name text NOT NULL,
+        day date NOT NULL,
+        note text NOT NULL CHECK (btrim(note) <> ''),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        created_by text NOT NULL,
+        employee_seen_at timestamptz NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS allin_granted_days_employee_day_uq
+        ON allin_granted_days (lower(btrim(employee_name)), day);
+      CREATE INDEX IF NOT EXISTS allin_granted_days_grant_idx ON allin_granted_days (grant_id);
+      CREATE INDEX IF NOT EXISTS allin_granted_days_day_idx ON allin_granted_days (day);
+
       CREATE TABLE IF NOT EXISTS allin_comp_events (
         id uuid PRIMARY KEY,
         employee_name text NOT NULL,
@@ -331,6 +346,36 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
   }
 
   const norm = (v) => String(v ?? "").trim();
+  // A read-only union for display/reporting. Never write granted days to the
+  // request table or to the ordinary leave / compensation ledgers.
+  const attendanceSql = `(
+    SELECT id, employee_name, day, kind, hours_off, note, created_at, created_by,
+           source_request_id, NULL::uuid AS grant_id, NULL::timestamptz AS employee_seen_at
+    FROM allin_time_events
+    UNION ALL
+    SELECT id, employee_name, day, 'granted'::text AS kind, NULL::integer, note,
+           created_at, created_by, NULL::uuid, grant_id, employee_seen_at
+    FROM allin_granted_days
+  ) AS attendance`;
+
+  async function lockEmployeeAttendance(client, employeeName) {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('allin-vacation:' || lower(btrim($1))))", [employeeName]);
+  }
+
+  async function overlappingGrant(client, employeeName, days) {
+    if (!days.length) return null;
+    const result = await client.query(
+      `SELECT day::text AS day FROM allin_granted_days
+       WHERE lower(btrim(employee_name))=lower(btrim($1)) AND day=ANY($2::date[])
+       ORDER BY day LIMIT 1`, [employeeName, days]
+    );
+    return result.rows[0]?.day || null;
+  }
+
+  function grantedConflictMessage(day) {
+    return `Erre a napra (${day}) már van vezető által adott plusz szabadnap. A két távollétet nem számoljuk el kétszer.`;
+  }
+
 
   const requireEmployeeSession = typeof requireAuthed === "function"
     ? requireAuthed
@@ -710,7 +755,13 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
       const decidedBy = String(req.session?.actor || req.session?.role || "ADMIN");
       const createdEventIds = [];
       if (decision === "approved") {
+        await lockEmployeeAttendance(client, request.employee_name);
         if (request.kind === "short") {
+          const conflict = await overlappingGrant(client, request.employee_name, [dateOnly(request.day_from)]);
+          if (conflict) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({ error: grantedConflictMessage(conflict) });
+          }
           const eventId = crypto.randomUUID();
           const inserted = await client.query(
             `INSERT INTO allin_time_events (
@@ -738,6 +789,11 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
           if (period.workingDays <= 0) {
             await client.query("ROLLBACK");
             return res.status(400).json({ error: "A kérés időszakában nincs elszámolható munkanap." });
+          }
+          const conflict = await overlappingGrant(client, request.employee_name, period.dates.filter(item => item.working).map(item => item.day));
+          if (conflict) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({ error: grantedConflictMessage(conflict) });
           }
           for (const item of period.dates) {
             if (!item.working) continue;
@@ -794,6 +850,11 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
     try {
       await ensureTables();
       const employeeName = req.vacationEmployeeName;
+      // New personnel notes must be bound to the authenticated employee, not a
+      // client-supplied name fallback from an older session.
+      const sessionName = sessionEmployeeName(req);
+      const employeeKey = value => norm(value).replace(/\s+/g, " ").toLowerCase();
+      const grantAccessAvailable = Boolean(sessionName) && employeeKey(sessionName) === employeeKey(employeeName);
       const yearRaw = Number(req.query.year || bucharestYear());
       const year = Number.isFinite(yearRaw) && yearRaw >= 2000 && yearRaw <= 2100 ? Math.trunc(yearRaw) : bucharestYear();
       const from = `${year}-01-01`;
@@ -818,13 +879,15 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         pool.query(
           `SELECT id, employee_name AS "employeeName", day::text AS day, kind,
                   hours_off AS "hoursOff", note, created_at AS "createdAt",
-                  created_by AS "createdBy", source_request_id AS "sourceRequestId"
-           FROM allin_time_events
+                   created_by AS "createdBy", source_request_id AS "sourceRequestId",
+                   grant_id AS "grantId", employee_seen_at AS "employeeSeenAt"
+            FROM ${attendanceSql}
            WHERE lower(btrim(employee_name))=lower(btrim($1))
              AND day >= $2::date AND day < $3::date
+             AND (kind <> 'granted' OR $4::boolean)
            ORDER BY day DESC, kind ASC
            LIMIT 1000`,
-          [employeeName, from, to]
+          [employeeName, from, to, grantAccessAvailable]
         ),
         pool.query(
           `SELECT
@@ -839,19 +902,24 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         ),
       ]);
       const eventSummary = eventsResult.rows.reduce((acc, item) => {
-        if (item.kind === "vacation") acc.vacationDays += 1;
+         if (item.kind === "vacation") acc.vacationDays += 1;
+         if (item.kind === "granted") {
+           acc.grantedDays += 1;
+           if (!item.employeeSeenAt) acc.unseenGrantedDays += 1;
+         }
         if (item.kind === "short") {
           acc.shortDays += 1;
           acc.shortHours += Number(item.hoursOff || 0);
         }
         return acc;
-      }, { vacationDays: 0, shortDays: 0, shortHours: 0 });
+       }, { vacationDays: 0, shortDays: 0, shortHours: 0, grantedDays: 0, unseenGrantedDays: 0 });
       res.json({
         ok: true,
         employeeName,
         year,
         items: requestsResult.rows.map(requestRow),
         events: eventsResult.rows,
+        grantAccessAvailable,
         summary: { ...summaryResult.rows[0], ...eventSummary },
       });
     } catch (error) {
@@ -867,14 +935,18 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
       const employeeName = req.vacationEmployeeName;
       const parsed = validateTimeOffRequestBody(req.body || {});
       if (parsed.error) return res.status(400).json({ error: parsed.error });
-      if (parsed.kind === "vacation") {
-        const settings = await loadVacationSettings();
-        const period = periodInfo(parsed.dayFrom, parsed.dayTo, settings.workingDays);
-        if (period.workingDays <= 0) {
-          return res.status(400).json({ error: "A kiválasztott időszakban nincs elszámolható munkanap." });
-        }
-      }
-      const existing = await pool.query(
+       let requestedDays = [parsed.dayFrom];
+       if (parsed.kind === "vacation") {
+         const settings = await loadVacationSettings();
+         const period = periodInfo(parsed.dayFrom, parsed.dayTo, settings.workingDays);
+         if (period.workingDays <= 0) {
+           return res.status(400).json({ error: "A kiválasztott időszakban nincs elszámolható munkanap." });
+         }
+         requestedDays = period.dates.filter(item => item.working).map(item => item.day);
+       }
+       const conflict = await overlappingGrant(pool, employeeName, requestedDays);
+       if (conflict) return res.status(409).json({ error: grantedConflictMessage(conflict) });
+       const existing = await pool.query(
         `SELECT id, employee_name AS "employeeName", shop_id AS "shopId", kind,
                 day_from::text AS "dayFrom", day_to::text AS "dayTo",
                 hours_off AS "hoursOff", note, status,
@@ -957,6 +1029,30 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
     }
   });
 
+  router.post("/my/grants/seen", requireEmployeeSession, requireVacationEmployee, express.json(), async (req, res) => {
+    try {
+      await ensureTables();
+      const sessionName = sessionEmployeeName(req);
+      const employeeKey = value => norm(value).replace(/\s+/g, " ").toLowerCase();
+      if (!sessionName || employeeKey(sessionName) !== employeeKey(req.vacationEmployeeName)) {
+        return res.status(403).json({ error: "A kapott szabadnapokhoz jelentkezz be a saját dolgozói fiókoddal." });
+      }
+      const ids = Array.isArray(req.body?.ids) ? [...new Set(req.body.ids.map(norm))] : [];
+      if (!ids.length || ids.length > 1000 || ids.some(id => !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id))) {
+        return res.status(400).json({ error: "Érvénytelen szabadnap-azonosító." });
+      }
+      const result = await pool.query(
+        `UPDATE allin_granted_days SET employee_seen_at=now()
+         WHERE id=ANY($1::uuid[]) AND lower(btrim(employee_name))=lower(btrim($2))
+           AND employee_seen_at IS NULL`, [ids, req.vacationEmployeeName]
+      );
+      res.json({ ok: true, updated: result.rowCount });
+    } catch (error) {
+      console.error("vacation grant seen failed", error);
+      res.status(500).json({ error: "A szabadnap értesítésének lezárása nem sikerült." });
+    }
+  });
+
   // GET /api/admin/vacations/activity-months?employee=...
   router.get("/activity-months", requireAdminOrSecret, async (req, res) => {
     try {
@@ -965,11 +1061,12 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
       if (!employee) return res.status(400).json({ error: "employee required" });
       const result = await pool.query(
         `SELECT to_char(day, 'YYYY-MM') AS month,
-                COUNT(*)::int AS "vacationDays",
-                MIN(day)::text AS "firstDay",
-                MAX(day)::text AS "lastDay"
-         FROM allin_time_events
-         WHERE employee_name = $1 AND kind = 'vacation'
+                 COUNT(*) FILTER (WHERE kind='vacation')::int AS "vacationDays",
+                 COUNT(*) FILTER (WHERE kind='granted')::int AS "grantedDays",
+                 MIN(day)::text AS "firstDay",
+                 MAX(day)::text AS "lastDay"
+          FROM ${attendanceSql}
+          WHERE lower(btrim(employee_name))=lower(btrim($1)) AND kind IN ('vacation','granted')
          GROUP BY to_char(day, 'YYYY-MM')
          ORDER BY month DESC
          LIMIT 120`,
@@ -998,8 +1095,10 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
       if (!info.calendarDays || info.workingDays <= 0) {
         return res.status(400).json({ error: "The selected period contains no working days" });
       }
-      const createdBy = String(req.session?.actor || req.session?.role || "ADMIN");
-      const registration = await ensureVacationRequestRegistration({ employee, dayFrom, dayTo, createdBy });
+       const conflict = await overlappingGrant(pool, employee, info.dates.filter(item => item.working).map(item => item.day));
+       if (conflict) return res.status(409).json({ error: "A vezető által adott plusz szabadnaphoz a külön szabadnap-bizonylatot használd." });
+       const createdBy = String(req.session?.actor || req.session?.role || "ADMIN");
+       const registration = await ensureVacationRequestRegistration({ employee, dayFrom, dayTo, createdBy });
 
       let PDFDocument;
       try {
@@ -1241,9 +1340,10 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
       const events = await pool.query(
         `
         SELECT id, employee_name AS "employeeName", day::text AS day, kind, hours_off AS "hoursOff", note,
-               created_at AS "createdAt", created_by AS "createdBy"
-        FROM allin_time_events
-        ${w}
+                created_at AS "createdAt", created_by AS "createdBy", source_request_id AS "sourceRequestId",
+                grant_id AS "grantId", employee_seen_at AS "employeeSeenAt"
+         FROM ${attendanceSql}
+         ${w}
         ORDER BY day DESC, employee_name ASC, kind ASC
         LIMIT 2000
         `,
@@ -1254,10 +1354,11 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         `
         SELECT employee_name AS "employeeName",
                SUM(CASE WHEN kind='vacation' THEN 1 ELSE 0 END)::int AS "vacationDays",
+                SUM(CASE WHEN kind='granted' THEN 1 ELSE 0 END)::int AS "grantedDays",
                SUM(CASE WHEN kind='short' THEN 1 ELSE 0 END)::int AS "shortDays",
                SUM(CASE WHEN kind='short' THEN COALESCE(hours_off,0) ELSE 0 END)::int AS "shortHours"
-        FROM allin_time_events
-        ${w}
+         FROM ${attendanceSql}
+         ${w}
         GROUP BY employee_name
         ORDER BY employee_name ASC
         `,
@@ -1327,10 +1428,11 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         `
         SELECT employee_name AS "employeeName",
                SUM(CASE WHEN kind='vacation' THEN 1 ELSE 0 END)::int AS "vacationDays",
+                SUM(CASE WHEN kind='granted' THEN 1 ELSE 0 END)::int AS "grantedDays",
                SUM(CASE WHEN kind='short' THEN 1 ELSE 0 END)::int AS "shortDays",
                SUM(CASE WHEN kind='short' THEN COALESCE(hours_off,0) ELSE 0 END)::int AS "shortHours"
-        FROM allin_time_events
-        WHERE day >= $1::date AND day < $2::date
+         FROM ${attendanceSql}
+         WHERE day >= $1::date AND day < $2::date
         GROUP BY employee_name
         ORDER BY employee_name ASC
         `,
@@ -1373,8 +1475,9 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         if (merged.some((m) => m.employeeName === cc.employeeName)) continue;
         merged.push({
           employeeName: cc.employeeName,
-          vacationDays: 0,
-          shortDays: 0,
+           vacationDays: 0,
+           grantedDays: 0,
+           shortDays: 0,
           shortHours: 0,
           ...cc,
         });
@@ -1452,10 +1555,11 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
           `
           SELECT
             SUM(CASE WHEN kind='vacation' THEN 1 ELSE 0 END)::int AS "vacationDays",
+                SUM(CASE WHEN kind='granted' THEN 1 ELSE 0 END)::int AS "grantedDays",
             SUM(CASE WHEN kind='short' THEN 1 ELSE 0 END)::int AS "shortDays",
             SUM(CASE WHEN kind='short' THEN COALESCE(hours_off,0) ELSE 0 END)::int AS "shortHours"
-          FROM allin_time_events
-          WHERE employee_name = $1 AND day >= $2::date AND day < $3::date
+           FROM ${attendanceSql}
+           WHERE employee_name = $1 AND day >= $2::date AND day < $3::date
           `,
           [employee, from, to]
         );
@@ -1480,8 +1584,8 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         const timeItems = await pool.query(
           `
           SELECT day::text AS day, kind, COALESCE(hours_off,0)::int AS hours, COALESCE(note,'') AS note
-          FROM allin_time_events
-          WHERE employee_name = $1 AND day >= $2::date AND day < $3::date
+           FROM ${attendanceSql}
+           WHERE employee_name = $1 AND day >= $2::date AND day < $3::date
           ORDER BY day ASC, kind ASC
           LIMIT 4000
           `,
@@ -1515,7 +1619,7 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         doc.fontSize(10)
           .fillColor("#000000")
           .text(
-            `Concediu: ${totalsT.vacationDays ?? 0} zile   |   Invoire: ${totalsT.shortDays ?? 0} zile / ${totalsT.shortHours ?? 0} ore`,
+            `Concediu: ${totalsT.vacationDays ?? 0} zile   |   Zile libere suplimentare: ${totalsT.grantedDays ?? 0}   |   Invoire: ${totalsT.shortDays ?? 0} zile / ${totalsT.shortHours ?? 0} ore`,
             { align: "left" }
           );
         doc.moveDown(0.2);
@@ -1535,7 +1639,7 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         doc.moveDown(0.3);
         const x0 = doc.x;
         const rowH = 18;
-        const col1 = { day: 90, kind: 110, hours: 80, note: 255 };
+        const col1 = { day: 90, kind: 155, hours: 60, note: 230 };
         const w1 = col1.day + col1.kind + col1.hours + col1.note;
         const header1 = doc.y;
         doc.save();
@@ -1554,13 +1658,13 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
             doc.addPage();
             y = doc.y;
           }
-          const kindLabel = row.kind === "vacation" ? "Concediu" : "Invoire";
+          const kindLabel = row.kind === "granted" ? "Zi libera acordata" : row.kind === "vacation" ? "Concediu" : "Invoire";
           const hoursVal = row.kind === "short" ? String(row.hours || 0) : "-";
           doc.fontSize(10).fillColor("#000000");
           doc.text(String(row.day || ""), x0 + 4, y + 3, { width: col1.day - 8 });
           doc.text(kindLabel, x0 + col1.day, y + 3, { width: col1.kind - 8 });
           doc.text(hoursVal, x0 + col1.day + col1.kind, y + 3, { width: col1.hours - 8, align: "right" });
-          doc.text(String(row.note || ""), x0 + col1.day + col1.kind + col1.hours, y + 3, { width: col1.note - 8 });
+          doc.text(String(row.note || ""), x0 + col1.day + col1.kind + col1.hours, y + 3, { width: col1.note - 8, height: rowH - 4, ellipsis: true });
           doc.moveTo(x0, y + rowH).lineTo(x0 + w1, y + rowH).strokeColor("#E0E0E0").stroke();
           y += rowH;
         }
@@ -1635,10 +1739,11 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         `
         SELECT employee_name AS "employeeName",
                SUM(CASE WHEN kind='vacation' THEN 1 ELSE 0 END)::int AS "vacationDays",
+                SUM(CASE WHEN kind='granted' THEN 1 ELSE 0 END)::int AS "grantedDays",
                SUM(CASE WHEN kind='short' THEN 1 ELSE 0 END)::int AS "shortDays",
                SUM(CASE WHEN kind='short' THEN COALESCE(hours_off,0) ELSE 0 END)::int AS "shortHours"
-        FROM allin_time_events
-        WHERE day >= $1::date AND day < $2::date
+         FROM ${attendanceSql}
+         WHERE day >= $1::date AND day < $2::date
         GROUP BY employee_name
         ORDER BY employee_name ASC
         `,
@@ -1666,8 +1771,8 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
 
       const x0 = doc.x;
       const rowH = 18;
-      const col = { name: 215, vac: 80, sday: 80, sh: 80, cbd: 80, cbh: 80 };
-      const tableW = col.name + col.vac + col.sday + col.sh + col.cbd + col.cbh;
+      const col = { name: 200, vac: 75, granted: 95, sday: 65, sh: 65, cbd: 65, cbh: 65 };
+      const tableW = col.name + col.vac + col.granted + col.sday + col.sh + col.cbd + col.cbh;
 
       const yHeader = doc.y;
       doc.save();
@@ -1677,10 +1782,11 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
       doc.fontSize(9).fillColor("#000000");
       doc.text("Nume", x0 + 4, yHeader + 3, { width: col.name - 8 });
       doc.text("Concediu", x0 + col.name, yHeader + 3, { width: col.vac, align: "right" });
-      doc.text("Invoire(z)", x0 + col.name + col.vac, yHeader + 3, { width: col.sday, align: "right" });
-      doc.text("Invoire(o)", x0 + col.name + col.vac + col.sday, yHeader + 3, { width: col.sh, align: "right" });
-      doc.text("Sold(z)", x0 + col.name + col.vac + col.sday + col.sh, yHeader + 3, { width: col.cbd, align: "right" });
-      doc.text("Sold(o)", x0 + col.name + col.vac + col.sday + col.sh + col.cbd, yHeader + 3, { width: col.cbh, align: "right" });
+       doc.text("Libere acordate", x0 + col.name + col.vac, yHeader + 3, { width: col.granted, align: "right" });
+       doc.text("Invoire(z)", x0 + col.name + col.vac + col.granted, yHeader + 3, { width: col.sday, align: "right" });
+      doc.text("Invoire(o)", x0 + col.name + col.vac + col.granted + col.sday, yHeader + 3, { width: col.sh, align: "right" });
+      doc.text("Sold(z)", x0 + col.name + col.vac + col.granted + col.sday + col.sh, yHeader + 3, { width: col.cbd, align: "right" });
+      doc.text("Sold(o)", x0 + col.name + col.vac + col.granted + col.sday + col.sh + col.cbd, yHeader + 3, { width: col.cbh, align: "right" });
 
       doc.moveTo(x0, yHeader + rowH).lineTo(x0 + tableW, yHeader + rowH).strokeColor("#999999").stroke();
 
@@ -1693,10 +1799,11 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         doc.fontSize(10).fillColor("#000000");
         doc.text(String(row.employeeName || ""), x0 + 4, y + 3, { width: col.name - 8 });
         doc.text(String(row.vacationDays ?? 0), x0 + col.name, y + 3, { width: col.vac, align: "right" });
-        doc.text(String(row.shortDays ?? 0), x0 + col.name + col.vac, y + 3, { width: col.sday, align: "right" });
-        doc.text(String(row.shortHours ?? 0), x0 + col.name + col.vac + col.sday, y + 3, { width: col.sh, align: "right" });
-        doc.text(String(row.compBalanceDays ?? 0), x0 + col.name + col.vac + col.sday + col.sh, y + 3, { width: col.cbd, align: "right" });
-        doc.text(String(row.compBalanceHours ?? 0), x0 + col.name + col.vac + col.sday + col.sh + col.cbd, y + 3, { width: col.cbh, align: "right" });
+         doc.text(String(row.grantedDays ?? 0), x0 + col.name + col.vac, y + 3, { width: col.granted, align: "right" });
+         doc.text(String(row.shortDays ?? 0), x0 + col.name + col.vac + col.granted, y + 3, { width: col.sday, align: "right" });
+        doc.text(String(row.shortHours ?? 0), x0 + col.name + col.vac + col.granted + col.sday, y + 3, { width: col.sh, align: "right" });
+        doc.text(String(row.compBalanceDays ?? 0), x0 + col.name + col.vac + col.granted + col.sday + col.sh, y + 3, { width: col.cbd, align: "right" });
+        doc.text(String(row.compBalanceHours ?? 0), x0 + col.name + col.vac + col.granted + col.sday + col.sh + col.cbd, y + 3, { width: col.cbh, align: "right" });
         doc.moveTo(x0, y + rowH).lineTo(x0 + tableW, y + rowH).strokeColor("#E0E0E0").stroke();
         y += rowH;
       }
@@ -1788,6 +1895,149 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
     }
   });
 
+  // POST /api/admin/vacations/grants: a management-awarded day off, not a request.
+  router.post("/grants", requireAdminOrSecret, express.json(), async (req, res) => {
+    let client;
+    try {
+      await ensureTables();
+      const body = req.body || {};
+      const employeeName = norm(body.employeeName);
+      const dayFrom = norm(body.dayFrom || body.day);
+      const dayTo = norm(body.dayTo || dayFrom);
+      const note = norm(body.note);
+      if (!employeeName || !note || note.length > 1000) {
+        return res.status(400).json({ error: "Válassz dolgozót és adj meg indoklást (legfeljebb 1000 karakter)." });
+      }
+      const validDay = day => /^\d{4}-\d{2}-\d{2}$/.test(day) &&
+        Number.isFinite(Date.parse(`${day}T00:00:00Z`)) &&
+        new Date(`${day}T00:00:00Z`).toISOString().slice(0, 10) === day;
+      if (!validDay(dayFrom) || !validDay(dayTo) || dayTo < dayFrom ||
+          (Date.parse(dayTo) - Date.parse(dayFrom)) / 86400000 >= 62) {
+        return res.status(400).json({ error: "A szabadnap időszaka érvényes dátum legyen, legfeljebb 62 naptári nap." });
+      }
+      const employee = await pool.query("SELECT DISTINCT btrim(name) AS name FROM login_codes WHERE btrim(name)=$1", [employeeName]);
+      if (employee.rowCount !== 1) return res.status(400).json({ error: "A kiválasztott dolgozó nem található." });
+      client = await pool.connect();
+      await client.query("BEGIN");
+      await lockEmployeeAttendance(client, employeeName);
+      const settingsResult = await client.query(`SELECT working_days AS "workingDays" FROM allin_vacation_settings WHERE id=1`);
+      const period = periodInfo(dayFrom, dayTo, normalizeWorkingDays(settingsResult.rows[0]?.workingDays));
+      const days = period.dates.filter(item => item.working).map(item => item.day);
+      if (!days.length) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: "A kiválasztott időszakban nincs munkanap." });
+      }
+      const existingGrant = await overlappingGrant(client, employeeName, days);
+      const existingAttendance = await client.query(
+        `SELECT day::text AS day FROM allin_time_events
+         WHERE lower(btrim(employee_name))=lower(btrim($1)) AND day=ANY($2::date[])
+         ORDER BY day LIMIT 1`, [employeeName, days]
+      );
+      // Do not turn an outstanding employee request into a management grant silently.
+      const pending = await client.query(
+        `SELECT id FROM allin_time_off_requests
+         WHERE lower(btrim(employee_name))=lower(btrim($1)) AND status='pending'
+           AND EXISTS (SELECT 1 FROM unnest($2::date[]) AS d(day) WHERE d.day BETWEEN day_from AND day_to)
+         LIMIT 1`, [employeeName, days]
+      );
+      if (existingGrant || existingAttendance.rowCount || pending.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: existingGrant ? grantedConflictMessage(existingGrant) : existingAttendance.rowCount
+          ? `Erre a napra (${existingAttendance.rows[0].day}) már van távolléti bejegyzés. Előbb ellenőrizd azt.`
+          : "Erre az időszakra függő dolgozói kérelem van. Előbb kezeld a kérelmet." });
+      }
+      const grantId = crypto.randomUUID();
+      const createdBy = String(req.session?.actor || req.session?.role || "ADMIN");
+      for (const day of days) {
+        await client.query(
+          `INSERT INTO allin_granted_days (id, grant_id, employee_name, day, note, created_by)
+           VALUES ($1,$2,$3,$4::date,$5,$6)`, [crypto.randomUUID(), grantId, employeeName, day, note, createdBy]
+        );
+      }
+      await client.query("COMMIT");
+      res.json({ ok: true, grantId, savedDays: days.length, skippedDays: period.excludedDays });
+    } catch (error) {
+      if (client) await client.query("ROLLBACK").catch(() => {});
+      console.error("vacation grant save failed", error);
+      if (error?.code === "23505") return res.status(409).json({ error: "Erre a napra már van plusz szabadnap." });
+      res.status(500).json({ error: "A plusz szabadnap mentése nem sikerült." });
+    } finally {
+      if (client) client.release();
+    }
+  });
+
+  router.delete("/grants/:id", requireAdminOrSecret, async (req, res) => {
+    try {
+      await ensureTables();
+      const id = norm(req.params.id);
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return res.status(400).json({ error: "Érvénytelen azonosító." });
+      const result = await pool.query("DELETE FROM allin_granted_days WHERE id=$1::uuid", [id]);
+      if (!result.rowCount) return res.status(404).json({ error: "A plusz szabadnap nem található." });
+      res.json({ ok: true });
+    } catch (error) {
+      console.error("vacation grant delete failed", error);
+      res.status(500).json({ error: "A plusz szabadnap törlése nem sikerült." });
+    }
+  });
+
+  // A saved management grant has its own internal document, never a CO request number.
+  router.get("/grants/:id/pdf", requireAdminOrSecret, async (req, res) => {
+    try {
+      await ensureTables();
+      const id = norm(req.params.id);
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return res.status(400).json({ error: "Érvénytelen azonosító." });
+      const result = await pool.query(
+        `SELECT employee_name, day::text AS day, note, created_at, created_by
+         FROM allin_granted_days WHERE grant_id=$1::uuid ORDER BY day`, [id]
+      );
+      if (!result.rowCount) return res.status(404).json({ error: "A plusz szabadnap nem található." });
+      const rows = result.rows;
+      const first = rows[0];
+      const mod = await import("pdfkit");
+      const PDFDocument = mod.default || mod;
+      const doc = new PDFDocument({ size: "A4", margin: 48 });
+      const regular = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+      const bold = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
+      if (fs.existsSync(regular)) doc.registerFont("GrantRegular", regular);
+      if (fs.existsSync(bold)) doc.registerFont("GrantBold", bold);
+      const fr = fs.existsSync(regular) ? "GrantRegular" : "Helvetica";
+      const fb = fs.existsSync(bold) ? "GrantBold" : "Helvetica-Bold";
+      const date = value => new Intl.DateTimeFormat("ro-RO", { timeZone: "UTC", day: "2-digit", month: "2-digit", year: "numeric" }).format(new Date(`${value}T12:00:00Z`));
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader("Content-Disposition", `inline; filename=zi-libera-acordata-${id}.pdf`);
+      doc.pipe(res);
+      doc.font(fb).fontSize(14).fillColor("#173f3d").text("TITAN EURO-COM SRL");
+      doc.font(fr).fontSize(9).fillColor("#64748b").text("CUI: RO17495362 | Nr. Reg. Com.: J19/420/2005");
+      doc.text("Str. Mihail Sadoveanu nr. 33, Miercurea-Ciuc, jud. Harghita");
+      doc.moveDown(0.8);
+      doc.moveTo(48, doc.y).lineTo(doc.page.width - 48, doc.y).strokeColor("#2a8d8b").lineWidth(1.3).stroke();
+      doc.moveDown(1.4);
+      doc.font(fb).fontSize(14).fillColor("#172033").text("ZILE LIBERE SUPLIMENTARE ACORDATE", { align: "center" });
+      doc.moveDown(0.5);
+      doc.font(fr).fontSize(9).fillColor("#64748b").text(`Referinta interna: ${id}`, { align: "center" });
+      doc.moveDown(1.4);
+      doc.font(fr).fontSize(11).fillColor("#172033").text(`Conducerea acorda angajatului ${first.employee_name} ${rows.length} ${rows.length === 1 ? "zi libera suplimentara" : "zile libere suplimentare"}.`);
+      doc.moveDown(0.7);
+      doc.font(fb).fontSize(10).text("Zile acordate:");
+      doc.font(fr).fontSize(10).text(rows.map(row => date(row.day)).join(", "), { lineGap: 3 });
+      doc.moveDown(0.8);
+      doc.font(fb).text("Motiv / observatii:");
+      doc.font(fr).text(String(first.note || ""), { lineGap: 3 });
+      doc.moveDown(0.8);
+      doc.text("Zilele sunt evidentiate separat de concediul de odihna in sistemul AllInFashion. Document intern, nu cerere a angajatului.");
+      doc.moveDown(0.6);
+      doc.text(`Acordat de: ${first.created_by} | Data: ${new Intl.DateTimeFormat("ro-RO", {timeZone:"Europe/Bucharest"}).format(new Date(first.created_at))}`);
+      if (doc.y + 100 > doc.page.height - 48) doc.addPage();
+      doc.moveDown(2);
+      doc.font(fb).fontSize(10).text("Administrator", { align: "left" });
+      doc.moveDown(2).font(fr).text("Semnatura: __________________________");
+      doc.end();
+    } catch (error) {
+      console.error("vacation grant pdf failed", error);
+      if (!res.headersSent) res.status(500).json({ error: "A plusz szabadnap PDF nem készíthető el." });
+    }
+  });
+
 // POST /api/admin/vacations
   // Body:
   // Vacation can be a single day or a period:
@@ -1847,57 +2097,41 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
 
       const createdBy = String(req.session?.actor || req.session?.role || "ADMIN");
 
-      // Save:
-      // - short: exactly one day
-      // - vacation: one or many days (period)
-      if (kind === "short") {
-        const id = crypto.randomUUID();
-        await pool.query(
-          `
-          INSERT INTO allin_time_events (id, employee_name, day, kind, hours_off, note, created_by)
-          VALUES ($1,$2,$3::date,$4,$5,$6,$7)
-          ON CONFLICT (employee_name, day, kind)
-          DO UPDATE SET hours_off = EXCLUDED.hours_off,
-                        note = EXCLUDED.note
-          `,
-          [id, employeeName, startDay, kind, hours, note, createdBy]
-        );
-      } else {
-        const settings = await loadVacationSettings();
-        const period = periodInfo(startDay, endDay, settings.workingDays);
-        if (period.workingDays <= 0) {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        await lockEmployeeAttendance(client, employeeName);
+        const settingsResult = kind === "vacation"
+          ? await client.query(`SELECT working_days AS "workingDays" FROM allin_vacation_settings WHERE id=1`) : null;
+        const workingDays = normalizeWorkingDays(settingsResult?.rows[0]?.workingDays);
+        const period = kind === "vacation" ? periodInfo(startDay, endDay, workingDays) : null;
+        const days = period ? period.dates.filter(item => item.working).map(item => item.day) : [startDay];
+        if (!days.length) {
+          await client.query("ROLLBACK");
           return res.status(400).json({ error: "The selected period contains no working days" });
         }
-        await pool.query("BEGIN");
-        try {
-          for (const item of period.dates) {
-            if (!item.working) continue;
-            const id = crypto.randomUUID();
-            await pool.query(
-              `
-              INSERT INTO allin_time_events (id, employee_name, day, kind, hours_off, note, created_by)
-              VALUES ($1,$2,$3::date,'vacation',NULL,$4,$5)
-              ON CONFLICT (employee_name, day, kind)
-              DO UPDATE SET note = EXCLUDED.note
-              `,
-              [id, employeeName, item.day, note, createdBy]
-            );
-          }
-          await pool.query("COMMIT");
-          return res.json({
-            ok: true,
-            savedDays: period.workingDays,
-            skippedDays: period.excludedDays,
-            calendarDays: period.calendarDays,
-            workingDays: settings.workingDays,
-          });
-        } catch (e) {
-          await pool.query("ROLLBACK");
-          throw e;
+        const conflict = await overlappingGrant(client, employeeName, days);
+        if (conflict) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({ error: grantedConflictMessage(conflict) });
         }
+        for (const date of days) {
+          await client.query(
+            `INSERT INTO allin_time_events (id, employee_name, day, kind, hours_off, note, created_by)
+             VALUES ($1,$2,$3::date,$4,$5,$6,$7)
+             ON CONFLICT (employee_name, day, kind)
+             DO UPDATE SET hours_off=EXCLUDED.hours_off, note=EXCLUDED.note`,
+            [crypto.randomUUID(), employeeName, date, kind, hours, note, createdBy]
+          );
+        }
+        await client.query("COMMIT");
+        return res.json(period ? { ok: true, savedDays: period.workingDays, skippedDays: period.excludedDays, calendarDays: period.calendarDays, workingDays } : { ok: true });
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => {});
+        throw error;
+      } finally {
+        client.release();
       }
-
-      res.json({ ok: true });
     } catch (e) {
       console.error("vacations create failed", e);
       res.status(500).json({ error: "Failed to save" });
