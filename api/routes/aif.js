@@ -35196,6 +35196,135 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     }
   });
 
+  // AIF_SETTLEMENT_ATTRIBUTION_20261130: read-only, independent of shifts.
+  // Never feed these informational rows into revenue, stock, or cash calculations.
+  router.get("/shop-operations/settlement-attribution", requireAuthed, async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "private, no-store");
+      const role = normCode(req.session?.role);
+      if (role !== "admin" && role !== "shop") return res.status(403).json({ error: "Nincs jogosultság." });
+      const employee = role === "shop" ? text(req.session?.actor) : text(req.query.employee);
+      if (role === "shop" && (!employee || /^(SHOP USER|SYSTEM|ADMIN)$/i.test(employee))) {
+        return res.status(403).json({ error: "Személyes eladói belépés szükséges." });
+      }
+      const validDate = (value) => {
+        if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+        const d = new Date(`${value}T00:00:00Z`);
+        return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === value;
+      };
+      const from = req.query.from;
+      const to = req.query.to;
+      if (!validDate(from) || !validDate(to) || from > to || to > aifBucharestIsoDate() || aifInclusiveDayCount(from, to) > 366) {
+        return res.status(400).json({ error: "Érvényes, legfeljebb 366 napos, nem jövőbeli időszakot válassz." });
+      }
+      // Shop location is derived exclusively from the authenticated session.
+      const location = await aifResolveShopLocation(req, pool, req.query.location);
+      const nameKey = (expr) => `NULLIF(lower(regexp_replace(btrim(COALESCE(${expr},'')), '[[:space:]]+', ' ', 'g')), '')`;
+      const originalKey = nameKey("s.actor");
+      const receiptExpr = "CASE WHEN cp.id IS NOT NULL THEN cp.actor ELSE p.actor END";
+      const receiptKey = nameKey(receiptExpr);
+      // A customer payment can pay multiple sales: one row per payment + sale,
+      // never repeat the full customer-payment amount for each sale/line.
+      const result = await pool.query(`WITH selected AS (
+        SELECT s.id AS sale_id, s.sale_number, s.actor AS original_actor, s.sold_at,
+          s.sale_type, cp.id AS customer_payment_id, COALESCE(cp.id,p.id) AS event_id,
+          p.id AS sale_payment_id, p.amount, p.actor AS payment_row_actor,
+          ${receiptExpr} AS receipt_actor,
+          COALESCE(cp.paid_at,p.paid_at) AS paid_at, COALESCE(cp.method,p.method) AS method,
+          cp.amount AS customer_payment_total,
+          (${nameKey("p.actor")} IS NOT DISTINCT FROM ${receiptKey}
+            AND p.method=COALESCE(cp.method,p.method)
+            AND (p.paid_at AT TIME ZONE 'Europe/Bucharest')::date =
+                (COALESCE(cp.paid_at,p.paid_at) AT TIME ZONE 'Europe/Bucharest')::date) AS consistent_payment_row
+        FROM aif_shop_sale_payments p
+        JOIN aif_shop_sales s ON s.id=p.sale_id
+        LEFT JOIN aif_shop_customer_payments cp ON cp.id=p.customer_payment_id
+        WHERE s.location_id=$1 AND s.status='completed'
+          AND (p.customer_payment_id IS NULL OR cp.location_id=$1)
+          AND p.method IN ('cash','card','bank_transfer') AND p.amount>0
+          AND (s.sale_type='credit' OR (s.sold_at AT TIME ZONE 'Europe/Bucharest')::date <
+                (COALESCE(cp.paid_at,p.paid_at) AT TIME ZONE 'Europe/Bucharest')::date)
+          AND ((s.sold_at >= ($2::date::timestamp AT TIME ZONE 'Europe/Bucharest')
+                AND s.sold_at < (($3::date+1)::timestamp AT TIME ZONE 'Europe/Bucharest'))
+             OR (COALESCE(cp.paid_at,p.paid_at) >= ($2::date::timestamp AT TIME ZONE 'Europe/Bucharest')
+                AND COALESCE(cp.paid_at,p.paid_at) < (($3::date+1)::timestamp AT TIME ZONE 'Europe/Bucharest')))
+          AND ($4='' OR ${originalKey}=$4 OR ${receiptKey}=$4)
+      ), grouped AS (
+        SELECT sale_id,sale_number,original_actor,sold_at,sale_type,customer_payment_id,event_id,
+          receipt_actor,paid_at,method,customer_payment_total,
+          sum(amount)::numeric AS amount,
+          array_agg(DISTINCT payment_row_actor) AS payment_row_actors,
+          bool_and(consistent_payment_row) AS consistent_payment_rows
+        FROM selected
+        GROUP BY sale_id,sale_number,original_actor,sold_at,sale_type,customer_payment_id,event_id,
+          receipt_actor,paid_at,method,customer_payment_total
+        HAVING ${nameKey("original_actor")} IS DISTINCT FROM ${nameKey("receipt_actor")}
+          OR ${nameKey("original_actor")} IS NULL OR ${nameKey("receipt_actor")} IS NULL
+          OR bool_and(consistent_payment_row) IS NOT TRUE
+        ORDER BY paid_at DESC, sale_number DESC, event_id
+        LIMIT 1001
+      )
+      SELECT g.*, (g.sold_at AT TIME ZONE 'Europe/Bucharest')::date::text AS issue_date,
+        (g.paid_at AT TIME ZONE 'Europe/Bucharest')::date::text AS paid_date,
+        a.amount AS sale_allocation_amount, all_a.amount AS payment_allocations_total,
+        all_p.amount AS payment_rows_total,
+        COALESCE(lines.items,'[]'::jsonb) AS lines, COALESCE(lines.amount,0)::numeric AS line_total
+      FROM grouped g
+      LEFT JOIN aif_shop_customer_payment_allocations a
+        ON a.customer_payment_id=g.customer_payment_id AND a.sale_id=g.sale_id
+      LEFT JOIN LATERAL (SELECT sum(x.amount) AS amount FROM aif_shop_customer_payment_allocations x
+        WHERE x.customer_payment_id=g.customer_payment_id) all_a ON true
+      LEFT JOIN LATERAL (SELECT sum(x.amount) AS amount FROM aif_shop_sale_payments x
+        WHERE x.customer_payment_id=g.customer_payment_id AND x.method<>'credit') all_p ON true
+      LEFT JOIN LATERAL (
+        SELECT sum(la.amount) AS amount,
+          jsonb_agg(jsonb_build_object('lineId', sl.id, 'title', COALESCE(NULLIF(sl.product_title,''),sl.product_code,'Termék'),
+            'productCode',sl.product_code,'size',sl.size,'colorName',sl.color_name,
+            'qty',la.quantity,'amount',la.amount,'dueAfter',la.line_due_after)
+            ORDER BY sl.line_no,sl.id) AS items
+        FROM aif_shop_customer_payment_line_allocations la
+        JOIN aif_shop_sale_lines sl ON sl.id=la.sale_line_id AND sl.sale_id=g.sale_id
+        WHERE la.customer_payment_id=g.customer_payment_id AND la.sale_id=g.sale_id
+      ) lines ON true
+      ORDER BY g.paid_at DESC,g.sale_number DESC,g.event_id`, [location.id, from, to, aifEmployeeKey(employee)]);
+      const closeMoney = (a,b) => a != null && b != null && Math.abs(Number(a)-Number(b))<0.005;
+      const items = result.rows.slice(0,1000).map(row => {
+        const originalActor = text(row.original_actor) || null;
+        const receiptActor = text(row.receipt_actor) || null;
+        const warnings = [];
+        const exactLines = Array.isArray(row.lines) ? row.lines : [];
+        const amount = aifRoundMoney(aifNumber(row.amount));
+        if (!originalActor || !receiptActor) warnings.push("Hiányzó eredeti eladó vagy pénzátvevő a naplóban.");
+        if (row.consistent_payment_rows !== true) warnings.push("A fizetési naplók eladója, dátuma vagy fizetési módja eltér. Ellenőrzendő.");
+        if (row.customer_payment_id && (!closeMoney(row.amount,row.sale_allocation_amount)
+            || !closeMoney(row.customer_payment_total,row.payment_allocations_total)
+            || !closeMoney(row.customer_payment_total,row.payment_rows_total))) {
+          warnings.push("A befizetés és bizonylat-allokáció összege nem egyezik. Ellenőrzendő.");
+        }
+        if (Number(row.line_total)>amount+0.005) warnings.push("A terméksori felosztás meghaladja a könyvelt összeget. Ellenőrzendő.");
+        return {
+          id: `${row.customer_payment_id ? 'customer' : 'sale'}:${row.event_id}:${row.sale_id}`,
+          saleId: String(row.sale_id), saleNumber: row.sale_number,
+          customerPaymentId: row.customer_payment_id ? String(row.customer_payment_id) : null,
+          originalActor, receiptActor, saleType: row.sale_type,
+          paymentRowActors: Array.from(new Set((row.payment_row_actors||[]).map(x=>text(x)).filter(Boolean))),
+          soldAt: new Date(row.sold_at).toISOString(), paidAt: new Date(row.paid_at).toISOString(),
+          issueDate: row.issue_date, paidDate: row.paid_date, method: row.method, amount,
+          lines: exactLines.map(line=>({...line,qty:aifNumber(line.qty),amount:aifNumber(line.amount),dueAfter:aifNumber(line.dueAfter)})),
+          unallocatedAmount: Math.max(0,aifRoundMoney(amount-aifNumber(row.line_total))),
+          warnings,
+        };
+      });
+      return res.json({ ok:true, from, to, employee: employee || null,
+        location: { id:String(location.id),code:location.code,name:location.name },
+        truncated: result.rows.length>1000, items });
+    } catch (error) {
+      console.error("AIF settlement attribution read failed", error);
+      const status = Number(error?.statusCode || 500);
+      return res.status(status>=400 && status<600 ? status : 500).json({error: status>=400 && status<500 ? error.message : "Az eladói befizetéskövetés nem tölthető be."});
+    }
+  });
+
   router.get("/shop-operations/daily-summary", requireAuthed, async (req, res) => {
     try {
       await ensureAifShopSalesSchema();
@@ -35621,6 +35750,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
                la.customer_payment_id,
                (la.line_due_after > 0.005) AS settlement_partial,
                cp.paid_at,
+               cp.actor AS receipt_actor,
                la.amount::numeric AS paid_amount,
                CASE
                  WHEN cp.method='cash' THEN 'Készpénz'
@@ -35687,6 +35817,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
              SELECT
                p.sale_id AS payment_sale_id,
                max(p.paid_at) AS paid_at,
+               CASE WHEN count(DISTINCT lower(regexp_replace(btrim(COALESCE(CASE WHEN p.customer_payment_id IS NOT NULL THEN cp.actor ELSE p.actor END,'')), '[[:space:]]+', ' ', 'g')))=1
+                 AND bool_and(NULLIF(btrim(CASE WHEN p.customer_payment_id IS NOT NULL THEN cp.actor ELSE p.actor END),'') IS NOT NULL)
+                 THEN min(btrim(CASE WHEN p.customer_payment_id IS NOT NULL THEN cp.actor ELSE p.actor END)) ELSE NULL END AS receipt_actor,
                COALESCE(sum(p.amount),0)::numeric AS paid_amount,
                string_agg(
                  DISTINCT CASE
@@ -35705,6 +35838,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
                ) AS payment_label
              FROM aif_shop_sale_payments p
              JOIN aif_shop_sales ps ON ps.id=p.sale_id
+             LEFT JOIN aif_shop_customer_payments cp ON cp.id=p.customer_payment_id AND cp.location_id=ps.location_id
              WHERE ps.location_id=$1
                AND ps.status='completed'
                AND p.paid_at >= ($2::date::timestamp AT TIME ZONE 'Europe/Bucharest')
@@ -35723,6 +35857,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
              SELECT
                pe.payment_sale_id,
                pe.paid_at,
+               pe.receipt_actor,
                pe.paid_amount,
                pe.payment_label,
                sl.id AS sale_line_id,
@@ -35790,6 +35925,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
                s.sale_number,
                el.paid_at AS sold_at,
                s.sold_at AS original_sold_at,
+               s.actor AS settlement_original_actor,
+               el.receipt_actor AS settlement_receipt_actor,
+               false AS settlement_approximate,
                s.customer_id::text AS customer_id,
                s.customer_name,
                s.customer_phone,
@@ -35830,6 +35968,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
                s.sale_number,
                vl.paid_at AS sold_at,
                s.sold_at AS original_sold_at,
+               s.actor AS settlement_original_actor,
+               vl.receipt_actor AS settlement_receipt_actor,
+               true AS settlement_approximate,
                s.customer_id::text AS customer_id,
                s.customer_name,
                s.customer_phone,
@@ -36202,6 +36343,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           saleNumber: row.sale_number || null,
           soldAt: row.sold_at ? new Date(row.sold_at).toISOString() : null,
           originalSoldAt: row.original_sold_at ? new Date(row.original_sold_at).toISOString() : null,
+          settlementOriginalActor: row.settlement_original_actor || null,
+          settlementReceiptActor: row.settlement_receipt_actor || null,
+          settlementApproximate: row.settlement_approximate === true,
           customerId: row.customer_id ? String(row.customer_id) : null,
           customerName: row.customer_name || null,
           customerPhone: row.customer_phone || null,
