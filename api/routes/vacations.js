@@ -204,11 +204,17 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         grant_id uuid NOT NULL,
         employee_name text NOT NULL,
         day date NOT NULL,
-        note text NOT NULL CHECK (btrim(note) <> ''),
+        note text NOT NULL DEFAULT '',
         created_at timestamptz NOT NULL DEFAULT now(),
         created_by text NOT NULL,
         employee_seen_at timestamptz NULL
       );
+      -- V2: a vezetoi megjegyzes opcionális. A régi, automatikusan elnevezett
+      -- CHECK-et megszüntetjük, a NOT NULL és az egyedi napvédelem megmarad.
+      ALTER TABLE allin_granted_days DROP CONSTRAINT IF EXISTS allin_granted_days_note_check;
+      ALTER TABLE allin_granted_days ALTER COLUMN note SET DEFAULT '';
+      ALTER TABLE allin_granted_days ADD COLUMN IF NOT EXISTS note_updated_at timestamptz NULL;
+      ALTER TABLE allin_granted_days ADD COLUMN IF NOT EXISTS note_updated_by text NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS allin_granted_days_employee_day_uq
         ON allin_granted_days (lower(btrim(employee_name)), day);
       CREATE INDEX IF NOT EXISTS allin_granted_days_grant_idx ON allin_granted_days (grant_id);
@@ -350,11 +356,12 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
   // request table or to the ordinary leave / compensation ledgers.
   const attendanceSql = `(
     SELECT id, employee_name, day, kind, hours_off, note, created_at, created_by,
-           source_request_id, NULL::uuid AS grant_id, NULL::timestamptz AS employee_seen_at
+           source_request_id, NULL::uuid AS grant_id, NULL::timestamptz AS employee_seen_at,
+           NULL::timestamptz AS note_updated_at, NULL::text AS note_updated_by
     FROM allin_time_events
     UNION ALL
     SELECT id, employee_name, day, 'granted'::text AS kind, NULL::integer, note,
-           created_at, created_by, NULL::uuid, grant_id, employee_seen_at
+           created_at, created_by, NULL::uuid, grant_id, employee_seen_at, note_updated_at, note_updated_by
     FROM allin_granted_days
   ) AS attendance`;
 
@@ -379,57 +386,38 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
 
   const requireEmployeeSession = typeof requireAuthed === "function"
     ? requireAuthed
-    : (_req, _res, next) => next();
+    : (_req, res) => res.status(503).json({ error: "A dolgozói munkamenet ellenőrzése nincs bekötve." });
 
   function sessionEmployeeName(req) {
-    const session = req.session || {};
-    const requestUser = req.user && typeof req.user === "object" ? req.user : {};
-    const sessionUser = session.user && typeof session.user === "object" ? session.user : {};
-    const candidates = [
-      session.actor,
-      session.employeeName,
-      session.employee_name,
-      session.name,
-      requestUser.name,
-      requestUser.fullName,
-      requestUser.full_name,
-      sessionUser.name,
-      sessionUser.fullName,
-      sessionUser.full_name,
-    ];
-    for (const candidate of candidates) {
-      const value = norm(candidate);
-      if (value && !["admin", "administrator", "system"].includes(value.toLowerCase())) return value;
-    }
-    return "";
+    if (req.session?.role !== "shop") return "";
+    const name = norm(req.session.actor);
+    return name && !["admin", "administrator", "system", "shop user"].includes(name.toLowerCase()) ? name : "";
   }
 
   async function requireVacationEmployee(req, res, next) {
     try {
-      const requestedName = norm(
-        req.vacationEmployeeName ||
-        sessionEmployeeName(req) ||
-        req.query?.employeeName ||
-        req.query?.employee ||
-        req.body?.employeeName ||
-        req.get?.("x-allin-employee")
-      );
-      if (!requestedName) {
-        return res.status(401).json({ error: "A dolgozó nem azonosítható." });
+      const requestedName = sessionEmployeeName(req);
+      const shopId = norm(req.session?.shopId);
+      if (!requestedName || !shopId) {
+        return res.status(403).json({ error: "Saját névre szóló dolgozói belépés szükséges." });
       }
-
+      const codeId = norm(req.session?.codeId);
+      // A név az ellenőrzött munkamenetből jön. Query/body/header névvel
+      // nem lehet másik dolgozó adatait kiválasztani.
       const employee = await pool.query(
         `SELECT trim(name) AS name
          FROM login_codes
-         WHERE lower(regexp_replace(trim(name), '\s+', ' ', 'g')) =
-               lower(regexp_replace(trim($1), '\s+', ' ', 'g'))
-         LIMIT 1`,
-        [requestedName]
+         WHERE shop_id=$2 AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > now())
+           AND ($3::text='' OR id::text=$3)
+           AND lower(regexp_replace(btrim(name), '[[:space:]]+', ' ', 'g')) =
+               lower(regexp_replace(btrim($1), '[[:space:]]+', ' ', 'g'))
+         ORDER BY id LIMIT 1`,
+        [requestedName, shopId, codeId]
       );
       if (!employee.rowCount) {
-        return res.status(403).json({ error: "A dolgozó nem található a felhasználók között." });
+        return res.status(403).json({ error: "A saját dolgozói belépőkód nem azonosítható vagy már inaktív." });
       }
-
       req.vacationEmployeeName = employee.rows[0].name;
       next();
     } catch (error) {
@@ -880,7 +868,8 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
           `SELECT id, employee_name AS "employeeName", day::text AS day, kind,
                   hours_off AS "hoursOff", note, created_at AS "createdAt",
                    created_by AS "createdBy", source_request_id AS "sourceRequestId",
-                   grant_id AS "grantId", employee_seen_at AS "employeeSeenAt"
+                   grant_id AS "grantId", employee_seen_at AS "employeeSeenAt",
+                   note_updated_at AS "noteUpdatedAt", note_updated_by AS "noteUpdatedBy"
             FROM ${attendanceSql}
            WHERE lower(btrim(employee_name))=lower(btrim($1))
              AND day >= $2::date AND day < $3::date
@@ -1341,7 +1330,8 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
         `
         SELECT id, employee_name AS "employeeName", day::text AS day, kind, hours_off AS "hoursOff", note,
                 created_at AS "createdAt", created_by AS "createdBy", source_request_id AS "sourceRequestId",
-                grant_id AS "grantId", employee_seen_at AS "employeeSeenAt"
+                grant_id AS "grantId", employee_seen_at AS "employeeSeenAt",
+                   note_updated_at AS "noteUpdatedAt", note_updated_by AS "noteUpdatedBy"
          FROM ${attendanceSql}
          ${w}
         ORDER BY day DESC, employee_name ASC, kind ASC
@@ -1905,8 +1895,8 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
       const dayFrom = norm(body.dayFrom || body.day);
       const dayTo = norm(body.dayTo || dayFrom);
       const note = norm(body.note);
-      if (!employeeName || !note || note.length > 1000) {
-        return res.status(400).json({ error: "Válassz dolgozót és adj meg indoklást (legfeljebb 1000 karakter)." });
+      if (!employeeName || note.length > 1000 || (body.note != null && typeof body.note !== "string")) {
+        return res.status(400).json({ error: "Válassz dolgozót. A megjegyzés opcionális, legfeljebb 1000 karakter lehet." });
       }
       const validDay = day => /^\d{4}-\d{2}-\d{2}$/.test(day) &&
         Number.isFinite(Date.parse(`${day}T00:00:00Z`)) &&
@@ -1961,6 +1951,55 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
       console.error("vacation grant save failed", error);
       if (error?.code === "23505") return res.status(409).json({ error: "Erre a napra már van plusz szabadnap." });
       res.status(500).json({ error: "A plusz szabadnap mentése nem sikerült." });
+    } finally {
+      if (client) client.release();
+    }
+  });
+
+  // PATCH /grants/:id/note: only the note of an existing grant (whole saved group).
+  router.patch("/grants/:id/note", requireAdminOrSecret, express.json(), async (req, res) => {
+    let client;
+    try {
+      const id = norm(req.params.id);
+      const body = req.body || {};
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
+        return res.status(400).json({ error: "Érvénytelen szabadnap-azonosító." });
+      }
+      if (typeof body.note !== "string" || typeof body.expectedNote !== "string" || body.note.trim().length > 1000 || body.expectedNote.length > 1000) {
+        return res.status(400).json({ error: "A megjegyzés legfeljebb 1000 karakter lehet. Üresen is menthető." });
+      }
+      await ensureTables();
+      const note = body.note.trim();
+      const editedBy = String(req.session?.actor || req.session?.role || "ADMIN");
+      client = await pool.connect();
+      await client.query("BEGIN");
+      const current = await client.query(
+        `SELECT id, employee_name, note FROM allin_granted_days WHERE grant_id=$1::uuid ORDER BY id FOR UPDATE`, [id]
+      );
+      if (!current.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "A plusz szabadnap már nem található." });
+      }
+      if (current.rows.some(row => String(row.note ?? "") !== body.expectedNote || row.employee_name !== current.rows[0].employee_name)) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ error: "A bejegyzés időközben megváltozott. Frissítsd az előzményeket, majd nyisd meg újra." });
+      }
+      if (note === body.expectedNote) {
+        await client.query("COMMIT");
+        return res.json({ ok: true, grantId: id, note, updatedDays: 0, unchanged: true });
+      }
+      const updated = await client.query(
+        `UPDATE allin_granted_days
+         SET note=$2, note_updated_at=now(), note_updated_by=$3, employee_seen_at=NULL
+         WHERE grant_id=$1::uuid`, [id, note, editedBy]
+      );
+      if (updated.rowCount !== current.rowCount) throw new Error("Grant row count changed");
+      await client.query("COMMIT");
+      return res.json({ ok: true, grantId: id, note, updatedDays: updated.rowCount });
+    } catch (error) {
+      if (client) await client.query("ROLLBACK").catch(() => {});
+      console.error("vacation grant note update failed", error);
+      return res.status(500).json({ error: "A megjegyzés mentése nem sikerült." });
     } finally {
       if (client) client.release();
     }
@@ -2021,9 +2060,11 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
       doc.font(fb).fontSize(10).text("Zile acordate:");
       doc.font(fr).fontSize(10).text(rows.map(row => date(row.day)).join(", "), { lineGap: 3 });
       doc.moveDown(0.8);
-      doc.font(fb).text("Motiv / observatii:");
-      doc.font(fr).text(String(first.note || ""), { lineGap: 3 });
-      doc.moveDown(0.8);
+      if (norm(first.note)) {
+        doc.font(fb).text("Motiv / observatii:");
+        doc.font(fr).text(String(first.note), { lineGap: 3 });
+        doc.moveDown(0.8);
+      }
       doc.text("Zilele sunt evidentiate separat de concediul de odihna in sistemul AllInFashion. Document intern, nu cerere a angajatului.");
       doc.moveDown(0.6);
       doc.text(`Acordat de: ${first.created_by} | Data: ${new Intl.DateTimeFormat("ro-RO", {timeZone:"Europe/Bucharest"}).format(new Date(first.created_at))}`);
