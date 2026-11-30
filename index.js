@@ -166,6 +166,24 @@ const SESSION_TTL_HOURS = Number.isFinite(rawSessionTtlHours) && rawSessionTtlHo
   : 24;
 const SESSION_TTL_MS = Math.round(SESSION_TTL_HOURS * 60 * 60 * 1000);
 const SESSION_CACHE_MS = 60 * 1000;
+const SHOP_IDLE_MS = 10 * 60 * 1000;
+// A scope csak a belépés generációját azonosítja. NEM belépési token:
+// a szerver továbbra is kizárólag a hitelesített HttpOnly sid alapján enged hozzáférést.
+const SESSION_SCOPE_HEADER = "x-allin-session-scope";
+function browserSessionScope(sid) {
+  return crypto.createHmac("sha256", String(SESSION_SECRET))
+    .update("allin-browser-session-scope:v1\0").update(String(sid || "")).digest("hex");
+}
+function browserSession(session, sid) {
+  return session ? { ...session, sessionScope: browserSessionScope(sid) } : null;
+}
+function scopeMatches(req, sid) {
+  return Boolean(sid && req.get(SESSION_SCOPE_HEADER) === browserSessionScope(sid));
+}
+function rejectChangedSession(res) {
+  res.setHeader("X-AllIn-Auth", "session-changed");
+  return res.status(409).json({ code: "session_changed", error: "A böngészőben időközben másik munkamenet indult." });
+}
 const sessionCache = new Map();
 let sessionStoreReadyPromise = null;
 
@@ -188,6 +206,8 @@ async function ensureSessionStore() {
           expires_at timestamptz NOT NULL
         )
       `);
+      // Külön időbélyeg: háttérlekérés / auth-me nem számít dolgozói aktivitásnak.
+      await sessionPool.query(`ALTER TABLE app_sessions ADD COLUMN IF NOT EXISTS last_user_activity_at timestamptz NULL`);
       await sessionPool.query(`
         CREATE INDEX IF NOT EXISTS app_sessions_expires_at_idx
         ON app_sessions (expires_at)
@@ -216,11 +236,12 @@ async function saveSession(sid, session) {
   const key = sessionStorageKey(sid);
   const result = await sessionPool.query(
     `INSERT INTO app_sessions
-       (session_key, session_data, created_at, last_seen_at, expires_at)
+       (session_key, session_data, created_at, last_seen_at, expires_at, last_user_activity_at)
      VALUES
-       ($1, $2::jsonb, now(), now(), now() + ($3::bigint * interval '1 millisecond'))
+       ($1, $2::jsonb, now(), now(), now() + ($3::bigint * interval '1 millisecond'), now())
      ON CONFLICT (session_key) DO UPDATE SET
        session_data=EXCLUDED.session_data,
+       last_user_activity_at=now(),
        last_seen_at=now(),
        expires_at=now() + ($3::bigint * interval '1 millisecond')
      RETURNING expires_at`,
@@ -230,12 +251,12 @@ async function saveSession(sid, session) {
   return session;
 }
 
-async function loadSession(sid) {
+async function loadSession(sid, { fresh = false } = {}) {
   if (!sid) return null;
   const key = sessionStorageKey(sid);
   const cached = sessionCache.get(key);
   const now = Date.now();
-  if (cached && cached.cacheUntil > now && cached.expiresAt > now) {
+  if (!fresh && cached && cached.cacheUntil > now && cached.expiresAt > now) {
     return cached.session;
   }
   if (cached) sessionCache.delete(key);
@@ -329,7 +350,8 @@ function getSid(req) {
 }
 
 function rejectExpiredSession(res) {
-  clearCookie(res);
+  // Késve befutó 401 nem törölheti egy újabb, közben létrejött belépés cookie-ját.
+  // A lejárt sid önmagában már nem jogosít hozzáférésre.
   res.setHeader("X-AllIn-Auth", "session-required");
   return res.status(401).send("Not authorized");
 }
@@ -399,7 +421,7 @@ app.use("/api/cars", createCarsRouter({ pool, requireAuthed, requireAdminOrSecre
 app.use("/api/car-expenses", createCarExpensesRouter({ pool, requireAuthed, requireAdminOrSecret }));
 
 // --- Vacations / time-off (ALL IN) ---
-app.use("/api/admin/vacations", createVacationsRouter({ pool, requireAdminOrSecret }));
+app.use("/api/admin/vacations", createVacationsRouter({ pool, requireAuthed, requireAdminOrSecret }));
 
 // --- AllInFashion clean product system (AIF) ---
 // Az utalvanyok fizikai keszlete kulon router. Penzugyi eladas/bevaltas itt meg tiltva.
@@ -606,7 +628,7 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
     const session = { role: "admin", actor: "ADMIN" };
     await saveSession(sid, session);
     setCookie(res, sid);
-    return res.json({ session });
+    return res.json({ session: browserSession(session, sid) });
   }
 
   if (body.kind === "shop") {
@@ -678,7 +700,7 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
     };
     await saveSession(sid, session);
     setCookie(res, sid);
-    return res.json({ session });
+    return res.json({ session: browserSession(session, sid) });
   }
 
   return res.status(400).send("Bad request");
@@ -688,9 +710,8 @@ app.get("/api/auth/me", asyncRoute(async (req, res) => {
   try {
     res.setHeader("Cache-Control", "no-store");
     const sid = getSid(req);
-    const s = sid ? await loadSession(sid) : null;
-    if (!s && sid) clearCookie(res);
-    return res.json({ session: s || null });
+    const s = sid ? await loadSession(sid, { fresh: true }) : null;
+    return res.json({ session: browserSession(s, sid) });
   } catch (error) {
     console.error("Auth session lookup failed", {
       message: String(error?.message || error),
@@ -701,36 +722,84 @@ app.get("/api/auth/me", asyncRoute(async (req, res) => {
   }
 }));
 
-// Valódi kliensoldali aktivitás heartbeatje.
-// A frontend ezt csak tényleges shop-felhasználói esemény után hívja,
-// ezért háttérpolling nem tudja mesterségesen életben tartani az inaktív belépést.
+// Csak a valódi felhasználói eseményből indított heartbeat írja az aktivitás idejét.
 app.post("/api/auth/activity", asyncRoute(async (req, res) => {
-  try {
-    res.setHeader("Cache-Control", "no-store");
-    const sid = getSid(req);
-    const s = sid ? await loadSession(sid) : null;
-
+  res.setHeader("Cache-Control", "no-store");
+  const sid = getSid(req);
+  if (!sid) return rejectExpiredSession(res);
+  // A régi frontend még nem küld scope-ot. A régi heartbeat marad kompatibilis,
+  // de az új, scope-os klienshez tartozó tétlenségi órát nem állítjuk át vele.
+  if (!req.get(SESSION_SCOPE_HEADER)) {
+    const s = await loadSession(sid);
     if (!s) return rejectExpiredSession(res);
-
-    return res.json({
-      ok: true,
-      role: s.role,
-    });
-  } catch (error) {
-    console.error("Auth activity heartbeat failed", error);
-    return res.status(500).json({ error: "A munkamenet aktivitása nem frissíthető." });
+    return res.json({ ok: true, role: s.role });
   }
+  if (!scopeMatches(req, sid)) return rejectChangedSession(res);
+  await ensureSessionStore();
+  const key = sessionStorageKey(sid);
+  // Közvetlen, atomi DB frissítés, nem a percenkénti session-cache találat.
+  const result = await sessionPool.query(
+    `UPDATE app_sessions
+     SET last_user_activity_at=now(), last_seen_at=now(),
+         expires_at=now() + ($2::bigint * interval '1 millisecond')
+     WHERE session_key=$1 AND expires_at>now() AND session_data->>'role'='shop'
+     RETURNING session_data, expires_at`, [key, SESSION_TTL_MS]
+  );
+  if (!result.rowCount) {
+    sessionCache.delete(key);
+    const s = await loadSession(sid, { fresh: true });
+    if (!s) return rejectExpiredSession(res);
+    return rejectForbidden(res);
+  }
+  cacheSession(key, result.rows[0].session_data, result.rows[0].expires_at);
+  return res.json({ ok: true, role: "shop" });
+}));
+
+// Automatikus kilépés: a frontend ÉS a szerver ugyanazt a tétlenséget ellenőrzi.
+// Ha egy másik fül közben aktivitást jelzett, a DELETE feltétele nem teljesül.
+app.post("/api/auth/idle-logout", asyncRoute(async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const sid = getSid(req);
+  if (!sid) return rejectExpiredSession(res);
+  if (!scopeMatches(req, sid)) return rejectChangedSession(res);
+  await ensureSessionStore();
+  const key = sessionStorageKey(sid);
+  const deleted = await sessionPool.query(
+    `DELETE FROM app_sessions
+     WHERE session_key=$1 AND expires_at>now() AND session_data->>'role'='shop'
+       AND COALESCE(last_user_activity_at, created_at) <= now() - ($2::bigint * interval '1 millisecond')
+     RETURNING session_key`, [key, SHOP_IDLE_MS]
+  );
+  if (deleted.rowCount) {
+    sessionCache.delete(key);
+    // Szándékosan nincs Set-Cookie: régi HTTP-válasz nem törölhet újabb sid-et.
+    return res.json({ ok: true, status: "expired" });
+  }
+  const current = await sessionPool.query(
+    `SELECT session_data->>'role' AS role
+     FROM app_sessions WHERE session_key=$1 AND expires_at>now()`, [key]
+  );
+  if (!current.rowCount) {
+    sessionCache.delete(key);
+    return res.json({ ok: true, status: "expired" });
+  }
+  if (current.rows[0].role !== "shop") return rejectForbidden(res);
+  return res.json({ ok: true, status: "active" });
 }));
 
 app.post("/api/auth/logout", asyncRoute(async (req, res) => {
   try {
+    res.setHeader("Cache-Control", "no-store");
     const sid = getSid(req);
+    const scope = req.get(SESSION_SCOPE_HEADER);
+    if (scope && sid && !scopeMatches(req, sid)) return rejectChangedSession(res);
     if (sid) await deleteSession(sid);
-    clearCookie(res);
+    // Az új kliensnél a szerveres visszavonás a döntő, nem egy késői cookie-törlés.
+    // A korábbi klienssel kompatibilis marad a kézi kijelentkezés.
+    if (!scope) clearCookie(res);
     return res.json({ ok: true });
   } catch (error) {
     console.error("Logout session delete failed", error);
-    clearCookie(res);
     return res.status(500).json({ error: "A kijelentkezés szerveroldali lezárása nem sikerült." });
   }
 }));
