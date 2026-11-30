@@ -92,7 +92,6 @@ import AllInSettlementAttribution, { SettlementActors } from "../components/AllI
 
 export type AllInShopOperationMode = "search" | "stock" | "summary";
 
-
 type AifDayClosePreview = {
   canClose: boolean;
   reasonCode?: string | null;
