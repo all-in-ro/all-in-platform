@@ -39,6 +39,8 @@ type TimeEvent = {
   day: string; // YYYY-MM-DD
   kind: "vacation" | "short" | "granted";
   grantId?: string | null;
+  noteUpdatedAt?: string | null;
+  noteUpdatedBy?: string | null;
   hoursOff: number | null;
   note: string | null;
   createdAt: string;
@@ -672,6 +674,23 @@ function VacationDatePicker({
   );
 }
 
+// Restore the same employee and period on a browser reload in this tab.
+// No personnel notes, credentials or unsaved form data are persisted here.
+const VACATION_VIEW_KEY = "allinfashion:vacations:view:v2";
+type VacationViewState = { selected: string; monthFrom: string; monthTo: string; mobilePane: "employees" | "details"; scrollY: number };
+function readVacationView(): VacationViewState | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const value = JSON.parse(window.sessionStorage.getItem(VACATION_VIEW_KEY) || "null");
+    const monthOk = (month: unknown) => typeof month === "string" && /^(20\d{2}|2100)-(0[1-9]|1[0-2])$/.test(month);
+    if (!value || typeof value.selected !== "string" || !value.selected.trim() || !monthOk(value.monthFrom) || !monthOk(value.monthTo) || value.monthFrom > value.monthTo) return null;
+    if (monthValuesBetween(value.monthFrom, value.monthTo).length >= 120 && value.monthFrom.slice(0,4) !== value.monthTo.slice(0,4)) return null;
+    return { selected: value.selected, monthFrom: value.monthFrom, monthTo: value.monthTo,
+      mobilePane: value.mobilePane === "employees" ? "employees" : "details",
+      scrollY: Number.isFinite(value.scrollY) ? Math.max(0, value.scrollY) : 0 };
+  } catch { return null; }
+}
+
 export default function AllInVacations({ api }: { api?: string }) {
   const apiBase = useMemo(() => {
     const fromProp = typeof api === "string" && api.trim() ? api.trim() : "";
@@ -710,10 +729,11 @@ export default function AllInVacations({ api }: { api?: string }) {
     return employees.filter((e) => e.name.toLowerCase().includes(s));
   }, [employees, q]);
 
-  const [selected, setSelected] = useState<string>("");
+  const [restoredView] = useState(readVacationView);
+  const [selected, setSelected] = useState<string>(restoredView?.selected || "");
 
-  const [monthFrom, setMonthFrom] = useState<string>(yyyymmNow());
-  const [monthTo, setMonthTo] = useState<string>(yyyymmNow());
+  const [monthFrom, setMonthFrom] = useState<string>(restoredView?.monthFrom || yyyymmNow());
+  const [monthTo, setMonthTo] = useState<string>(restoredView?.monthTo || yyyymmNow());
   const [items, setItems] = useState<TimeEvent[]>([]);
   const [summary, setSummary] = useState<SummaryRow[]>([]);
   const [compItems, setCompItems] = useState<CompEvent[]>([]);
@@ -724,16 +744,34 @@ export default function AllInVacations({ api }: { api?: string }) {
   const activityMonthsRequestIdRef = useRef(0);
   // A közös időszakot csak az első sikeres betöltés állíthatja be automatikusan.
   // Dolgozóváltáskor tilos odébb húzni a teljes lista mérési időszakát.
-  const rangeInitializedRef = useRef(false);
+  const rangeInitializedRef = useRef(Boolean(restoredView));
 
   // Mobile UI state
-  const [mobilePane, setMobilePane] = useState<"employees" | "details">("employees");
+  const [mobilePane, setMobilePane] = useState<"employees" | "details">(restoredView?.mobilePane || "employees");
+  const initialMobileEffect = useRef(true);
+  const restoreScrollRef = useRef(Boolean(restoredView));
   useEffect(() => {
+    if (initialMobileEffect.current) {
+      initialMobileEffect.current = false;
+      if (restoredView) return;
+    }
     if (!isMobile) return;
-    // If we already have a selected employee, land on details; otherwise employees list.
     setMobilePane(selected ? "details" : "employees");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isMobile]);
+
+  useEffect(() => {
+    if (!selected || typeof window === "undefined") return;
+    const persist = () => {
+      try {
+        window.sessionStorage.setItem(VACATION_VIEW_KEY, JSON.stringify({ selected, monthFrom, monthTo, mobilePane,
+          scrollY: restoreScrollRef.current ? restoredView?.scrollY || 0 : window.scrollY }));
+      } catch { /* Private browsing may disable storage. */ }
+    };
+    persist();
+    window.addEventListener("pagehide", persist);
+    return () => window.removeEventListener("pagehide", persist);
+  }, [selected, monthFrom, monthTo, mobilePane, restoredView]);
 
   // Create
   const [day, setDay] = useState<string>(new Date().toISOString().slice(0, 10));
@@ -743,6 +781,11 @@ export default function AllInVacations({ api }: { api?: string }) {
   const [note, setNote] = useState<string>("");
   const [saveErr, setSaveErr] = useState("");
   const [saveBusy, setSaveBusy] = useState(false);
+  const [grantNoteTarget, setGrantNoteTarget] = useState<{ grantId: string; employee: string; note: string } | null>(null);
+  const [grantNoteDraft, setGrantNoteDraft] = useState("");
+  const [grantNoteError, setGrantNoteError] = useState("");
+  const [grantNoteBusy, setGrantNoteBusy] = useState(false);
+  const grantNoteLockRef = useRef(false);
   const saveLockRef = useRef(false);
   const [savedEntry, setSavedEntry] = useState<{
     employee: string; kind: TimeEvent["kind"]; from: string; to: string;
@@ -863,8 +906,8 @@ export default function AllInVacations({ api }: { api?: string }) {
           .filter((year) => Number.isFinite(year) && year >= 2000 && year <= 2100)
       )
     ).sort((a, b) => b - a);
-    return years.length ? years : [new Date().getFullYear()];
-  }, [activityMonths]);
+    return Array.from(new Set([...years, archiveYear, new Date().getFullYear()])).sort((a,b) => b-a);
+  }, [activityMonths, archiveYear]);
   const activityMonthsForYear = useMemo(
     () => activityMonths
       .filter((item) => String(item.month || "").startsWith(`${archiveYear}-`))
@@ -872,6 +915,11 @@ export default function AllInVacations({ api }: { api?: string }) {
       .sort((a, b) => String(a.month || "").localeCompare(String(b.month || ""))),
     [activityMonths, archiveYear]
   );
+  const archiveMonthOptions = useMemo(() => Array.from(new Set([
+    ...activityMonthsForYear.map(item => item.month),
+    ...[monthFrom, monthTo].filter(month => month.startsWith(`${archiveYear}-`)),
+    ...(yyyymmNow().startsWith(`${archiveYear}-`) ? [yyyymmNow()] : []),
+  ])).sort().map(month => ({ value: month, label: formatMonthLabel(month).replace(`${archiveYear}. `, "") })), [activityMonthsForYear, archiveYear, monthFrom, monthTo]);
   const pdfYearOptions = useMemo(() => {
     const currentYear = new Date().getFullYear();
     const years = new Set<number>([currentYear, pdfYear, summaryYear]);
@@ -893,6 +941,10 @@ export default function AllInVacations({ api }: { api?: string }) {
     if (months.length) {
       setMonthFrom(months[0].month);
       setMonthTo(months[months.length - 1].month);
+    } else {
+      const month = nextYear === new Date().getFullYear() ? yyyymmNow() : `${nextYear}-01`;
+      setMonthFrom(month);
+      setMonthTo(month);
     }
   };
 
@@ -1078,10 +1130,8 @@ export default function AllInVacations({ api }: { api?: string }) {
       if (!r.ok) throw new Error(String(j?.error || j?.message || `HTTP ${r.status}`));
       const list: Employee[] = Array.isArray(j?.items) ? j.items : [];
       setEmployees(list);
-      if (!selected && list.length) {
-        setSelected(list[0].name);
-        if (isMobile) setMobilePane("details");
-      }
+      setSelected(current => list.some(employee => empKey(employee.name) === empKey(current)) ? current : list[0]?.name || "");
+      if (!selected && list.length && isMobile) setMobilePane("details");
     } catch (e: any) {
       setEmpErr(String(e?.message || e || "Hiba"));
       setEmployees([]);
@@ -1389,6 +1439,21 @@ export default function AllInVacations({ api }: { api?: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [monthFrom, monthTo, selected, apiBase, vacationSettings.workingDays.join(",")]);
 
+  useEffect(() => {
+    if (!restoreScrollRef.current || empBusy || listBusy || activityMonthsBusy || !employees.length) return;
+    const frame = window.requestAnimationFrame(() => {
+      restoreScrollRef.current = false;
+      window.scrollTo(0, restoredView?.scrollY || 0);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [empBusy, listBusy, activityMonthsBusy, employees.length, restoredView]);
+
+  const refreshCurrentView = async () => {
+    // Keep the chosen employee/range and do not reload the app or change the hash.
+    await Promise.all([fetchEmployees(), fetchList(), fetchPendingRequests(), fetchVacationSettings(),
+      selected ? fetchActivityMonths(selected) : Promise.resolve()]);
+  };
+
   const selectedSummary = useMemo(() => {
     const s = summarizeTimeEvents(items, vacationSettings.workingDays)
       .find((row) => empKey(row.employeeName) === empKey(selected));
@@ -1463,8 +1528,8 @@ export default function AllInVacations({ api }: { api?: string }) {
       }
     }
 
-    if (kind === "granted" && !note.trim()) {
-      setSaveErr("A plusz szabadnap indoklása kötelező.");
+    if (kind === "granted" && note.trim().length > 1000) {
+      setSaveErr("A megjegyzés legfeljebb 1000 karakter lehet.");
       return;
     }
     if (kind !== "short" && vacationPreview.workingDays <= 0) {
@@ -1586,6 +1651,53 @@ export default function AllInVacations({ api }: { api?: string }) {
       setCompBusy(false);
     }
   }
+
+  const openGrantNoteEditor = (grantId: string, employee: string, original: string | null) => {
+    if (grantNoteLockRef.current) return;
+    setGrantNoteTarget({ grantId, employee, note: String(original ?? "") });
+    setGrantNoteDraft(String(original ?? ""));
+    setGrantNoteError("");
+  };
+
+  const saveGrantNote = async () => {
+    if (!grantNoteTarget || grantNoteLockRef.current) return;
+    const target = grantNoteTarget;
+    const nextNote = grantNoteDraft.trim();
+    if (nextNote.length > 1000) { setGrantNoteError("A megjegyzés legfeljebb 1000 karakter lehet."); return; }
+    grantNoteLockRef.current = true;
+    setGrantNoteBusy(true);
+    setGrantNoteError("");
+    try {
+      const r = await fetch(`${apiBase}/admin/vacations/grants/${encodeURIComponent(target.grantId)}/note`, {
+        method: "PATCH", credentials: "include", headers: { "content-type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ note: nextNote, expectedNote: target.note }),
+      });
+      const j = await r.json().catch(() => null);
+      if (!r.ok || j?.ok !== true || j.grantId !== target.grantId || j.note !== nextNote) throw new Error(String(j?.error || "A szerver nem igazolta a megjegyzés mentését."));
+      setItems(current => current.map(item => item.grantId === target.grantId ? { ...item, note: nextNote } : item));
+      setSavedEntry(current => current?.grantId === target.grantId ? { ...current, note: nextNote } : current);
+      setGrantNoteTarget(null);
+      setPageNotice(j.unchanged ? "A megjegyzés változatlan." : "A plusz szabadnap megjegyzése elmentve. A dátum és a napok száma nem változott.");
+      await fetchList();
+    } catch (error: any) {
+      setGrantNoteError(String(error?.message || error || "A megjegyzés mentése nem sikerült."));
+    } finally {
+      grantNoteLockRef.current = false;
+      setGrantNoteBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!grantNoteTarget) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !grantNoteLockRef.current) {
+        event.preventDefault();
+        setGrantNoteTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [grantNoteTarget]);
 
   const openGrantPdf = (grantId: string) => {
     window.open(`${apiBase}/admin/vacations/grants/${encodeURIComponent(grantId)}/pdf`, "_blank", "noopener,noreferrer");
@@ -1885,7 +1997,7 @@ export default function AllInVacations({ api }: { api?: string }) {
             <label className="grid min-w-0 gap-1 text-[8px] uppercase tracking-[0.08em] text-white/42">Mettől
               <AllInSelect
                 value={monthFrom}
-                options={activityMonthsForYear.map((item) => ({ value: item.month, label: formatMonthLabel(item.month).replace(`${archiveYear}. `, "") }))}
+                options={archiveMonthOptions}
                 onChange={changeArchiveMonthFrom}
                 placeholder="Hónap"
                 ariaLabel="Kezdő hónap"
@@ -1895,7 +2007,7 @@ export default function AllInVacations({ api }: { api?: string }) {
             <label className="grid min-w-0 gap-1 text-[8px] uppercase tracking-[0.08em] text-white/42">Meddig
               <AllInSelect
                 value={monthTo}
-                options={activityMonthsForYear.map((item) => ({ value: item.month, label: formatMonthLabel(item.month).replace(`${archiveYear}. `, "") }))}
+                options={archiveMonthOptions}
                 onChange={changeArchiveMonthTo}
                 placeholder="Hónap"
                 ariaLabel="Záró hónap"
@@ -2062,8 +2174,8 @@ export default function AllInVacations({ api }: { api?: string }) {
             </>
           )}
 
-          <label className="grid min-w-0 gap-1 text-[10px] uppercase tracking-[0.09em] text-white/65 sm:col-span-2">{kind === "granted" ? "Vezetői megjegyzés *" : "Megjegyzés"}
-            <input className={`${input} ${kind === "granted" && !note.trim() ? "!border-amber-200/55" : ""}`} value={note} onChange={(event) => setNote(event.target.value)} maxLength={kind === "granted" ? 1000 : undefined} aria-required={kind === "granted"} placeholder={kind === "granted" ? "Kötelező indok, ezt a dolgozó is látni fogja" : "Opcionális"} />
+          <label className="grid min-w-0 gap-1 text-[10px] uppercase tracking-[0.09em] text-white/65 sm:col-span-2">{kind === "granted" ? "Vezetői megjegyzés (opcionális)" : "Megjegyzés"}
+            <input className={input} value={note} onChange={(event) => setNote(event.target.value)} maxLength={kind === "granted" ? 1000 : undefined} placeholder={kind === "granted" ? "Opcionális – később is módosítható" : "Opcionális"} />
           </label>
         </div>
         </fieldset>
@@ -2076,13 +2188,13 @@ export default function AllInVacations({ api }: { api?: string }) {
           </div>
         ) : null}
 
-        {kind === "granted" ? <div className="mt-3 rounded-xl border border-amber-200/22 bg-amber-400/10 px-3 py-2.5 text-xs leading-relaxed text-amber-50/85">A vezető által adott nap nem dolgozói kérelem, nem növeli a rendes szabadság felhasználását és nem módosítja a kompenzációs egyenleget. A megjegyzés a dolgozóhoz is eljut. A külön PDF a mentett bejegyzésből nyomtatható.</div> : null}
+        {kind === "granted" ? <div className="mt-3 rounded-xl border border-amber-200/22 bg-amber-400/10 px-3 py-2.5 text-xs leading-relaxed text-amber-50/85">A vezető által adott nap nem dolgozói kérelem, nem növeli a rendes szabadság felhasználását és nem módosítja a kompenzációs egyenleget. A megjegyzés opcionális, később is szerkeszthető, és a dolgozóhoz is eljut. A külön PDF a mentett bejegyzésből nyomtatható.</div> : null}
         <div className="mt-4 rounded-2xl border border-[#9be9e5]/35 bg-[#263548] p-3 sm:p-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 text-xs leading-relaxed text-white/75">
               <p className="text-sm text-white">{selected || "Válassz dolgozót"} • {fmtKind(kind)}</p>
               <p className="mt-1">{kind === "short" ? `${formatRequestDate(day)} • ${shortHours} óra` : `${formatRequestDate(day)}${dayTo !== day ? ` – ${formatRequestDate(dayTo)}` : ""} • ${vacationPreview.workingDays} nap`}</p>
-              <p className="mt-1 text-amber-100">{saveBusy ? "Mentés folyamatban…" : savedEntry && empKey(savedEntry.employee) === empKey(selected) && !note.trim() ? "Az előző bejegyzés elmentve. Új bejegyzéshez töltsd ki az adatokat." : kind === "granted" && !note.trim() ? "A mentéshez add meg a vezetői megjegyzést." : "A bejegyzés csak a Mentés gombbal kerül a nyilvántartásba."}</p>
+              <p className="mt-1 text-amber-100">{saveBusy ? "Mentés folyamatban…" : savedEntry && empKey(savedEntry.employee) === empKey(selected) ? "Az előző bejegyzés elmentve. Új bejegyzéshez válassz másik időszakot." : "A bejegyzés csak a Mentés gombbal kerül a nyilvántartásba."}</p>
             </div>
             <button type="button" disabled={saveBusy || !selected} onClick={() => void save()}
               className="inline-flex min-h-12 w-full shrink-0 items-center justify-center gap-2.5 rounded-xl border border-emerald-200/65 bg-[#108D8B] px-5 py-3 text-sm font-semibold text-white shadow-[0_6px_20px_rgba(16,141,139,0.32)] transition hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9be9e5] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
@@ -2108,6 +2220,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                   <p className="mt-1 text-xs leading-relaxed">{savedEntry.employee} • {fmtKind(savedEntry.kind)} • {formatRequestDate(savedEntry.from)}{savedEntry.to !== savedEntry.from ? ` – ${formatRequestDate(savedEntry.to)}` : ""} • {savedEntry.count} {savedEntry.kind === "short" ? "óra" : "nap"}</p>
                   {savedEntry.note ? <p className="mt-1 break-words text-xs text-white/85">Megjegyzés: {savedEntry.note}</p> : null}
                   {savedEntry.grantId ? <a href={`${apiBase}/admin/vacations/grants/${encodeURIComponent(savedEntry.grantId)}/pdf`} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg border border-white/35 bg-black/10 px-3 py-1.5 text-xs hover:bg-white/10"><PdfIcon className="h-5 w-5" /> Elmentett plusz szabadnap PDF</a> : null}
+                  {savedEntry.grantId ? <button type="button" onClick={() => openGrantNoteEditor(savedEntry.grantId!, savedEntry.employee, savedEntry.note)} className="ml-2 mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg border border-white/35 bg-black/10 px-3 py-1.5 text-xs hover:bg-white/10"><Pencil className="h-4 w-4" /> {savedEntry.note ? "Megjegyzés szerkesztése" : "Megjegyzés hozzáadása"}</button> : null}
                 </div>
                 <button type="button" onClick={() => setSavedEntry(null)} aria-label="Mentési visszaigazolás bezárása" className="p-1 text-white/80 hover:text-white"><X className="h-4 w-4" /></button>
               </div>
@@ -2319,7 +2432,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                           {it.kind === "short" ? <span className="text-white/50"> ({it.hoursOff ?? 4} óra)</span> : null}
                         </div>
                           {it.note ? <div className="mt-1 whitespace-pre-wrap break-words text-[9px] leading-snug text-white/65">{it.note}</div> : null}
-                          {it.kind === "granted" ? <div className="mt-1 text-[10px] text-amber-100">Adta: {it.createdBy || "Vezető"}{it.grantId ? <button type="button" className="ml-2 inline-flex items-center gap-1 rounded-lg border border-white/20 px-2 py-1 text-white" onClick={() => openGrantPdf(it.grantId!)}><PdfIcon className="h-4 w-4" /> PDF</button> : null}</div> : null}
+                          {it.kind === "granted" ? <div className="mt-1 text-[10px] text-amber-100">Adta: {it.createdBy || "Vezető"}{it.grantId ? <button type="button" className="ml-2 inline-flex items-center gap-1 rounded-lg border border-white/20 px-2 py-1 text-white" onClick={() => openGrantPdf(it.grantId!)}><PdfIcon className="h-4 w-4" /> PDF</button> : null}{it.grantId ? <button type="button" onClick={() => openGrantNoteEditor(it.grantId!, it.employeeName, it.note)} className="ml-1 inline-flex min-h-8 items-center gap-1 rounded-lg border border-[#7bd7d4]/40 bg-[#2a8d8b]/15 px-2 py-1 text-white hover:bg-[#2a8d8b]/40" title="Megjegyzés szerkesztése"><Pencil className="h-3.5 w-3.5" /> {it.note ? "Szerkesztés" : "Megjegyzés hozzáadása"}</button> : null}</div> : null}
                         </div>
                         <button
                         type="button"
@@ -2337,7 +2450,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                       <div className="col-span-4 text-white/80 text-sm">
                         {fmtKind(it.kind)}
                         {it.kind === "short" ? <span className="text-white/50"> ({it.hoursOff ?? 4} óra)</span> : null}
-                        {it.kind === "granted" ? <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-amber-100">Adta: {it.createdBy || "Vezető"}{it.grantId ? <button type="button" onClick={() => openGrantPdf(it.grantId!)} className="inline-flex items-center gap-1 rounded-lg border border-white/20 px-2 py-1 text-white"><PdfIcon className="h-4 w-4" /> PDF</button> : null}</div> : null}
+                        {it.kind === "granted" ? <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-amber-100">Adta: {it.createdBy || "Vezető"}{it.grantId ? <button type="button" onClick={() => openGrantPdf(it.grantId!)} className="inline-flex items-center gap-1 rounded-lg border border-white/20 px-2 py-1 text-white"><PdfIcon className="h-4 w-4" /> PDF</button> : null}{it.grantId ? <button type="button" onClick={() => openGrantNoteEditor(it.grantId!, it.employeeName, it.note)} className="ml-1 inline-flex min-h-8 items-center gap-1 rounded-lg border border-[#7bd7d4]/40 bg-[#2a8d8b]/15 px-2 py-1 text-white hover:bg-[#2a8d8b]/40" title="Megjegyzés szerkesztése"><Pencil className="h-3.5 w-3.5" /> {it.note ? "Szerkesztés" : "Megjegyzés hozzáadása"}</button> : null}</div> : null}
                       </div>
                       <div className="col-span-3 text-white/70 text-sm break-words">{it.note || "-"}</div>
                       <div className="col-span-1 text-right">
@@ -2384,7 +2497,7 @@ export default function AllInVacations({ api }: { api?: string }) {
               <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => { void fetchEmployees(); void fetchList(); void fetchPendingRequests(); }}
+                  onClick={() => void refreshCurrentView()}
                   disabled={empBusy || listBusy}
                   className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/14 bg-white/[0.055] text-white active:scale-[0.97] disabled:opacity-45"
                   aria-label="Frissítés"
@@ -2415,7 +2528,7 @@ export default function AllInVacations({ api }: { api?: string }) {
               <Button className={btnSoft} type="button" onClick={openYearSummary} disabled={yearBusy}><BarChart3 className="h-4 w-4" /> Éves összesítés</Button>
               <Button className={btnSoft} type="button" onClick={openPdf} disabled={yearBusy}><PdfIcon className="h-5 w-5" /> PDF</Button>
               <Button className={btnSoft} type="button" onClick={() => { setSettingsDraft(vacationSettings.workingDays); setSettingsOpen(true); }}><Settings2 className="h-4 w-4" /> Munkanapok</Button>
-              <Button className={btnSoft} type="button" onClick={() => { void fetchEmployees(); void fetchList(); void fetchPendingRequests(); }} disabled={empBusy || listBusy}><RefreshCw className={`h-4 w-4 ${empBusy || listBusy ? "animate-spin" : ""}`} /> Frissítés</Button>
+              <Button className={btnSoft} type="button" onClick={() => void refreshCurrentView()} disabled={empBusy || listBusy}><RefreshCw className={`h-4 w-4 ${empBusy || listBusy ? "animate-spin" : ""}`} /> Frissítés</Button>
               <Button className={btn} onClick={() => (window.location.hash = "#allin")} type="button"><Home className="h-4 w-4" /> Kezdőlap</Button>
             </div>
           </div>
@@ -2623,6 +2736,29 @@ export default function AllInVacations({ api }: { api?: string }) {
           </div>
         </main>
       </div>
+
+      {grantNoteTarget && (
+        <div className="fixed inset-0 z-[160] grid place-items-center bg-slate-950/82 px-3 backdrop-blur-sm" onMouseDown={event => { if (event.currentTarget === event.target && !grantNoteBusy) setGrantNoteTarget(null); }}>
+          <section role="dialog" aria-modal="true" aria-label="Plusz szabadnap megjegyzése" className="w-full max-w-[580px] overflow-hidden rounded-[24px] border border-[#9be9e5]/36 bg-[#303a4c] text-white shadow-2xl">
+            <header className="flex items-start justify-between gap-3 border-b border-white/12 bg-gradient-to-r from-[#28545b] to-[#2a8d8b] px-4 py-4">
+              <div><div className="text-[10px] uppercase tracking-widest text-white/65">{grantNoteTarget.employee} • Adott plusz szabadnap</div><h3 className="mt-1 text-lg">Megjegyzés szerkesztése</h3></div>
+              <button type="button" aria-label="Bezárás" disabled={grantNoteBusy} className={iconBtn} onClick={() => setGrantNoteTarget(null)}><X className="h-4 w-4" /></button>
+            </header>
+            <div className="space-y-3 p-4">
+              <p className="text-xs leading-relaxed text-white/65">A teljes elmentett bejegyzés megjegyzését módosítod. Üresen is hagyható; a dátum és a napok száma változatlan marad.</p>
+              <label className="grid gap-1 text-xs text-white/65">Vezetői megjegyzés (opcionális)
+                <textarea autoFocus rows={4} maxLength={1000} value={grantNoteDraft} disabled={grantNoteBusy} onChange={event => setGrantNoteDraft(event.target.value)} placeholder="Megjegyzés az alkalmazottnak…" className="w-full resize-y rounded-xl border border-white/18 bg-[#293548] px-3 py-3 text-sm text-white outline-none focus:border-[#7bd7d4]/55" />
+              </label>
+              <p className="text-right text-[10px] text-white/45">{grantNoteDraft.length} / 1000</p>
+              {grantNoteError ? <div role="alert" className="rounded-xl border border-rose-200/35 bg-rose-500/15 p-3 text-sm text-rose-50">{grantNoteError}</div> : null}
+            </div>
+            <footer className="flex justify-end gap-2 border-t border-white/12 px-4 py-3">
+              <button type="button" className={btnSoft} disabled={grantNoteBusy} onClick={() => setGrantNoteTarget(null)}>Mégse</button>
+              <button type="button" className={btnPrimary} disabled={grantNoteBusy} onClick={() => void saveGrantNote()}>{grantNoteBusy ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}{grantNoteBusy ? "Mentés…" : "Megjegyzés mentése"}</button>
+            </footer>
+          </section>
+        </div>
+      )}
 
       {decisionTarget && (
         <div className="fixed inset-0 z-[136] grid place-items-center bg-slate-950/80 px-3 backdrop-blur-sm" onMouseDown={(event) => { if (event.currentTarget === event.target && !decisionBusy) setDecisionTarget(null); }}>

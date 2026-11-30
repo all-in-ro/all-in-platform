@@ -15,6 +15,7 @@ import {
   MessageSquareText,
   Minus,
   Plus,
+  RefreshCw,
   Send,
   Trash2,
   X,
@@ -46,6 +47,8 @@ type ApprovedEvent = {
   day: string;
   kind: VacationRequestKind | "granted";
   grantId?: string | null;
+  noteUpdatedAt?: string | null;
+  noteUpdatedBy?: string | null;
   employeeSeenAt?: string | null;
   hoursOff?: number | null;
   note?: string | null;
@@ -677,6 +680,7 @@ export default function AllInShopVacations({ open, actor, locationName, apiBase,
             </div>
           </div>
           <div className="flex items-center gap-2">
+            <button type="button" title="Frissítés" aria-label="Frissítés" disabled={loading || saving || grantSeenBusy} onClick={() => void loadOverview(year)} className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-white/22 bg-black/10 text-white hover:bg-white/12 disabled:opacity-45"><RefreshCw size={17} className={loading ? "animate-spin" : ""} /></button>
             <TouchYearControl
               value={year}
               currentYear={currentYear}
@@ -724,9 +728,9 @@ export default function AllInShopVacations({ open, actor, locationName, apiBase,
                   <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-amber-200/35 bg-amber-400/14 text-amber-100"><BellRing size={21} /></span>
                   <div className="min-w-0">
                     <p className="text-[10px] uppercase tracking-[0.14em] text-amber-100/70">Vezető által adott szabadnap</p>
-                    <h3 className="mt-1 text-lg text-white">{unseenGrants.length} plusz szabadnapot kaptál</h3>
+                    <h3 className="mt-1 text-lg text-white">{unseenGrants.some(event => event.noteUpdatedAt) ? "Új vagy frissített plusz szabadnap-bejegyzés" : `${unseenGrants.length} plusz szabadnapot kaptál`}</h3>
                     <div className="mt-2 space-y-1.5 text-sm text-white/85">
-                      {unseenGrants.map(event => <p key={event.id} className="whitespace-pre-wrap break-words">{formatDate(event.day)} • {event.note}{event.createdBy ? ` (${event.createdBy})` : ""}</p>)}
+                      {unseenGrants.map(event => <p key={event.id} className="whitespace-pre-wrap break-words">{formatDate(event.day)}{event.noteUpdatedAt ? " • Megjegyzés frissítve" : ""}{event.note ? ` • ${event.note}` : ""}{event.createdBy ? ` (${event.createdBy})` : ""}</p>)}
                     </div>
                   </div>
                 </div>
@@ -837,6 +841,7 @@ export default function AllInShopVacations({ open, actor, locationName, apiBase,
                         <p className="mt-2 text-sm text-white">{formatDate(event.day)} • 1 plusz szabadnap</p>
                         {event.note ? <p className="mt-2 whitespace-pre-wrap break-words rounded-xl border border-amber-200/20 bg-black/10 px-3 py-2 text-xs leading-relaxed text-amber-50"><MessageSquareText size={13} className="mr-1.5 inline" />Vezetői megjegyzés: {event.note}</p> : null}
                         <p className="mt-2 text-[11px] text-white/58">Adta: {event.createdBy || "Vezető"} • Nem dolgozói kérelem</p>
+                        {event.noteUpdatedAt ? <p className="mt-1 text-[10px] text-white/48">Megjegyzés frissítve: {formatDateTime(event.noteUpdatedAt)}</p> : null}
                       </article>
                     ))}
                     <div className="pt-1 text-[10px] uppercase tracking-[0.12em] text-white/45">Saját kérelmek</div>
