@@ -37,6 +37,7 @@ import {
   type AifShopDailyProductItem,
 } from "../lib/aif/api";
 
+
 type Props = { locationCode: string; actor: string; role?: "shop" | "admin"; onChanged?: () => void };
 const money = (v: number) => `${new Intl.NumberFormat("hu-HU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(v || 0)} RON`;
 const dateTime = (v: string) => new Date(v).toLocaleString("hu-HU", { timeZone: "Europe/Bucharest", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
