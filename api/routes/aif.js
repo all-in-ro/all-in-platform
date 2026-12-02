@@ -3,6 +3,7 @@ import { registerAifHourlySales } from "../lib/aifHourlySales.js";
 import { receptionDateKey, validateReceptionChronology } from "../lib/aifReceptionChronology.js";
 import { requireAifImagePermission } from "../lib/aifImagePermissions.js";
 import express from "express";
+import { aifValidateCashCardPayment, aifReadCashCardPayment, aifCashCardAggregateSql } from "./aif/cashCardPayment.js";
 import createAifSmsModule from "./aif/sms/index.js";
 import { ensureAifVoucherFinanceSchema, voucherFinanceEnabled, lockAifVoucherForSale, commitAifVoucherRedemption } from "./vouchers.js";
 import createAifAdminShopsRouter from "./aif/adminShops.js";
@@ -26031,6 +26032,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       cash: "Készpénz",
       card: "Bankkártya",
       bank_transfer: "Banki átutalás",
+      cash_card: "Készpénz + Kártya",
       credit: "Hitel",
       voucher: "Utalvány",
       other: "Egyéb",
@@ -28407,6 +28409,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       balanceDue: aifNumber(row.balance_due),
       lineCount: aifNumber(row.line_count),
       itemCount: aifNumber(row.item_count),
+      ...(row.cash_card_payment ? { cashCardPayment: { cash: aifNumber(row.cash_card_payment.cash), card: aifNumber(row.cash_card_payment.card) } } : {}),
       soldAt: row.sold_at ? new Date(row.sold_at).toISOString() : new Date().toISOString(),
     };
   }
@@ -28452,6 +28455,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
   async function aifLoadShopSaleResult(client, saleId) {
     const result = await client.query(
       `SELECT s.*,
+              CASE WHEN s.raw->>'paymentMethod'='cash_card' THEN (
+                SELECT ${aifCashCardAggregateSql("p")} FROM aif_shop_sale_payments p WHERE p.sale_id=s.id
+              ) ELSE NULL END AS cash_card_payment,
               count(sl.id)::int AS line_count,
               COALESCE(sum(sl.quantity),0)::int AS item_count
        FROM aif_shop_sales s
@@ -34487,6 +34493,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         throw aifSellerTransferError("A bizonylat nem található ebben az üzletben.", 404, "shop_payment_sale_not_found");
       }
       const sale = saleResult.rows[0];
+      if (sale.raw?.paymentMethod === "cash_card") {
+        throw aifSellerTransferError("Ez készpénz + kártya megosztott fizetés. A teljes terméksor egyetlen fizetési módra átírása nem biztonságos.", 409, "cash_card_payment_correction_requires_review");
+      }
       const actor = actorFrom(req);
       if (!isAdmin && aifEmployeeKey(sale.actor) !== aifEmployeeKey(actor)) {
         throw aifSellerTransferError("Csak a saját eladásod fizetési módját javíthatod.", 403, "shop_payment_other_seller");
@@ -34520,6 +34529,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
          WHERE p.sale_id=$1::uuid ORDER BY p.paid_at, p.id FOR UPDATE`, [saleId]
       );
       const payments = paymentResult.rows;
+      if (payments.some(p => p.raw?.cashCardPayment === true)) {
+        throw aifSellerTransferError("Ez készpénz + kártya megosztott fizetés. A fizetési bontást nem írjuk át egyetlen módra.", 409, "cash_card_payment_correction_requires_review");
+      }
       const paymentTotal = aifRoundMoney(payments.reduce((sum,p) => sum + aifNumber(p.amount), 0));
       if (!payments.length || Math.abs(paymentTotal - aifNumber(sale.total)) > 0.005 ||
           payments.some(p => !["cash", "card"].includes(p.method) || p.customer_payment_id ||
@@ -35092,7 +35104,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           [s.id]
         ),
         pool.query(
-          `SELECT method, amount, paid_at, raw
+          `SELECT method, amount, paid_at, raw, customer_payment_id
            FROM aif_shop_sale_payments
            WHERE sale_id=$1
            ORDER BY paid_at ASC, id ASC`,
@@ -35122,6 +35134,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         lineTotal: aifNumber(row.line_total),
       });
 
+      const cashCardPayment = aifReadCashCardPayment(paymentsResult.rows);
       const paymentByLine = new Map(paymentsResult.rows
         .filter((p) => isUuidText(p.raw?.correctionLineId))
         .map((p) => [String(p.raw.correctionLineId), p.method]));
@@ -35149,7 +35162,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         amount: aifNumber(row.amount),
         paidAt: row.paid_at ? new Date(row.paid_at).toISOString() : null,
       }));
-      const paymentLabel = historicalSale ? historicalSale.payment_label : payments.length
+      const paymentLabel = historicalSale ? historicalSale.payment_label : cashCardPayment ? "Készpénz + Kártya" : payments.length
         ? Array.from(new Set(payments.map((row) => row.label))).join(", ")
         : aifNumber(shown.balance_due) > 0
           ? "Utólag fizet"
@@ -36034,8 +36047,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
                       WHEN p.method='card' THEN 'Bankkártya'
                       WHEN p.method='bank_transfer' THEN 'Átutalás'
                       ELSE p.method
-                    END) AS payment_label
+                    END) AS payment_label,
+                    ${aifCashCardAggregateSql('p')} AS cash_card_payment
              FROM aif_shop_sale_payments p
+             JOIN filtered_sales fs ON fs.id=p.sale_id
              GROUP BY p.sale_id
            )
            SELECT
@@ -36044,7 +36059,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
              fs.payment_status, fs.sale_type,
              COALESCE(lt.line_count,0)::int AS line_count,
              COALESCE(lt.item_count,0)::int AS item_count,
-             COALESCE(pl.payment_label, CASE WHEN fs.balance_due > 0 THEN 'Utólag fizet' ELSE 'Nincs adat' END) AS payment_label,
+             CASE WHEN pl.cash_card_payment IS NOT NULL THEN 'Készpénz + Kártya'
+               ELSE COALESCE(pl.payment_label, CASE WHEN fs.balance_due > 0 THEN 'Utólag fizet' ELSE 'Nincs adat' END) END AS payment_label,
+             pl.cash_card_payment,
              'sale'::text AS record_type
            FROM filtered_sales fs
            LEFT JOIN line_totals lt ON lt.sale_id=fs.id
@@ -36379,8 +36396,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           netTotal: aifNumber(row.net_total),
           discountTotal: aifNumber(row.discount_total),
           transactions: aifNumber(row.transactions),
-          paymentLabel: row.correction_payment_method
-            ? aifPaymentMethodLabel(row.correction_payment_method) : (row.payment_label || null),
+          cashCardPayment: row.record_type === "sale" ? saleMap.get(String(row.sale_id))?.cash_card_payment || null : null,
+          paymentLabel: row.record_type === "sale" && saleMap.get(String(row.sale_id))?.cash_card_payment
+            ? "Készpénz + Kártya" : row.correction_payment_method
+              ? aifPaymentMethodLabel(row.correction_payment_method) : (row.payment_label || null),
           settlementAmount: aifNumber(row.settlement_amount),
           transferredFrom: row.transferred_from || null,
           transferredTo: row.transferred_to || null,
@@ -36412,6 +36431,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           lineCount: aifNumber(row.line_count),
           itemCount: aifNumber(row.item_count),
           paymentLabel: row.payment_label,
+          cashCardPayment: row.cash_card_payment || null,
           recordType: row.record_type || "sale",
         })),
       });
@@ -36436,7 +36456,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const voucherCode = text(body.voucherCode || body.voucher_code).trim().toUpperCase();
     const voucherAmount = body.voucherAmount ?? body.voucher_amount;
     const requestedExtraDiscount = toMoney(body.extraDiscountAmount ?? body.extra_discount_amount ?? 0) ?? 0;
-    const allowedPayments = new Set(["cash", "card", "bank_transfer", "credit"]);
+    const allowedPayments = new Set(["cash", "card", "bank_transfer", "credit", "cash_card"]);
     const idempotencyKey = text(req.get("Idempotency-Key") || body.idempotencyKey || body.idempotency_key).slice(0, 200);
 
     if (!linesInput.length) return res.status(400).json({ error: "A kosár üres." });
@@ -36445,6 +36465,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     if (requestedExtraDiscount < 0) return res.status(400).json({ error: "A plusz kedvezmény nem lehet negatív." });
     if (requestedExtraDiscount > 999999.99) return res.status(400).json({ error: "A plusz kedvezmény összege túl nagy." });
     if (!idempotencyKey) return res.status(400).json({ error: "Hiányzik az eladás biztonsági azonosítója." });
+
+    // Reject malformed splits before opening any write transaction.
+    try { aifValidateCashCardPayment(paymentMethod, body.cashCardPayment, undefined, Boolean(voucherCode)); }
+    catch (error) { return res.status(error.statusCode || 400).json({ error:error.message, code:error.code }); }
 
     const client = await pool.connect();
     try {
@@ -36785,6 +36809,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         ? await lockAifVoucherForSale(client, { code: voucherCode, amount: voucherAmount, total })
         : null;
       const cashCollected = aifRoundMoney(total - (lockedVoucher?.amount || 0));
+      // Validate against the FINAL server-calculated total (all discounts/coupon).
+      // A stale or inconsistent split rolls back the entire sale.
+      const cashCardPayment = aifValidateCashCardPayment(paymentMethod, body.cashCardPayment, cashCollected, Boolean(lockedVoucher));
 
       const customerInput = body.customer && typeof body.customer === "object" ? body.customer : {};
       let customerRow = null;
@@ -36937,6 +36964,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           JSON.stringify({
             source: "shop_sale_screen",
             paymentMethod,
+            ...(cashCardPayment ? { cashCardPayment } : {}),
             voucherCode: lockedVoucher ? lockedVoucher.code : null,
             voucherAmount: lockedVoucher ? lockedVoucher.amount : 0,
             cashCollected,
@@ -37056,7 +37084,15 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           [sale.id,lockedVoucher.amount,actorFrom(req),lockedVoucher.code,
            JSON.stringify({ voucherId:String(lockedVoucher.id), voucherCode:lockedVoucher.code })]);
       }
-      if (cashCollected > 0 && !isCredit) {
+      if (cashCardPayment) {
+        // Both actual tenders use the same sale, cashier and transaction timestamp.
+        for (const method of ["cash", "card"]) {
+          await client.query(`INSERT INTO aif_shop_sale_payments
+            (sale_id,method,amount,paid_at,actor,raw) VALUES ($1,$2,$3,now(),$4,$5::jsonb)`,
+            [sale.id,method,cashCardPayment[method],actorFrom(req),
+              JSON.stringify({cashCardPayment:true,paidNow:true,isCredit:false})]);
+        }
+      } else if (cashCollected > 0 && !isCredit) {
         await client.query(
           `INSERT INTO aif_shop_sale_payments (
              sale_id, method, amount, paid_at, actor, note, raw
@@ -37081,6 +37117,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           emptyToNull(body.note),
           JSON.stringify({
             paymentMethod,
+            ...(cashCardPayment ? { cashCardPayment } : {}),
             voucherCode: lockedVoucher?.code || null,
             voucherAmount: lockedVoucher?.amount || 0,
             voucherBalanceAfter,
