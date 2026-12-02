@@ -112,13 +112,14 @@ const EMPTY_CUSTOMER: CustomerDraft = {
 };
 
 const PAYMENT_OPTIONS: Array<{
-  method: AifShopSalePaymentMethod;
+  method: AifShopSalePaymentMethod | "cash_card";
   label: string;
   description: string;
   icon: typeof Banknote;
 }> = [
   { method: "cash", label: "Készpénz", description: "Teljes összeg készpénzben", icon: Banknote },
   { method: "card", label: "Bankkártya", description: "POS terminálos fizetés", icon: CreditCard },
+  { method: "cash_card", label: "Készpénz + Bankkártya", description: "Vegyes fizetés", icon: Banknote },
   { method: "bank_transfer", label: "Átutalás", description: "Banki átutalással rendezve", icon: Landmark },
   { method: "credit", label: "Utólag fizet", description: "Hitelként, vevőhöz kapcsolva", icon: Clock3 },
 ];
@@ -280,10 +281,9 @@ function validCashCardPayment(split: AifCashCardPayment | null, total: number) {
   const cash = splitInputBani(String(split.cash)), card = splitInputBani(String(split.card));
   return cash !== null && card !== null && cash > 0 && card > 0 && cash + card === Math.round(total * 100);
 }
-function CashCardPaymentDialog({ total, initial, onConfirm, onClose, onSingle }: {
+function CashCardPaymentDialog({ total, initial, onConfirm, onClose }: {
   total: number; initial: AifCashCardPayment | null;
   onConfirm: (split: AifCashCardPayment) => void; onClose: () => void;
-  onSingle: (method: "cash" | "card") => void;
 }) {
   const [edited, setEdited] = useState<"cash" | "card">("cash");
   const [value, setValue] = useState(initial ? initial.cash.toFixed(2).replace(".", ",") : "");
@@ -314,43 +314,40 @@ function CashCardPaymentDialog({ total, initial, onConfirm, onClose, onSingle }:
   }, []);
   return createPortal(
     <div className="fixed inset-0 z-[16000] flex items-center justify-center bg-[#111827]/80 p-4 backdrop-blur-md" onMouseDown={event=>{if(event.target===event.currentTarget)onClose();}}>
-      <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="Megosztott fizetés" onSubmit={event=>{event.preventDefault();if(valid)onConfirm({cash:cash/100,card:card/100});}}
+      <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="Vegyes fizetés" onSubmit={event=>{event.preventDefault();if(valid)onConfirm({cash:cash/100,card:card/100});}}
         className="max-h-[92dvh] w-full max-w-[500px] overflow-y-auto rounded-[26px] border border-[#9be9e5]/45 bg-[#303a4c] text-white shadow-[0_35px_110px_rgba(0,0,0,0.65)]">
-        <header className="flex items-center gap-3 border-b border-white/12 bg-gradient-to-r from-[#224e59] via-[#27656b] to-[#2a8d8b] px-5 py-4">
-          <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center gap-0.5 rounded-xl border border-white/25 bg-black/10"><Banknote size={16}/><CreditCard size={16}/></span>
-          <div className="min-w-0 flex-1"><p className="text-[9px] uppercase tracking-[0.16em] text-white/60">Fizetési mód</p><h2 className="text-lg">Készpénz + Kártya</h2></div>
-          <button type="button" onClick={onClose} aria-label="Bezárás" className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/22 bg-black/10 hover:bg-white/10"><X size={17}/></button>
+        <header style={{ color: "#ffffff" }} className="flex items-center gap-3 border-b border-white/12 bg-gradient-to-r from-[#224e59] via-[#27656b] to-[#2a8d8b] px-5 py-4 !text-white [&_p]:!text-white [&_h2]:!text-white [&_span]:!text-white [&_button]:!text-white [&_svg]:!text-white">
+          <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center gap-0.5 rounded-xl border border-white/25 bg-black/10 !text-white"><Banknote size={16}/><CreditCard size={16}/></span>
+          <div className="min-w-0 flex-1"><p className="text-[9px] uppercase tracking-[0.16em] !text-white">Vegyes fizetés</p><h2 className="text-lg !text-white">Készpénz + Bankkártya</h2></div>
+          <button type="button" onClick={onClose} aria-label="Bezárás" className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/22 bg-black/10 !text-white hover:bg-white/10"><X size={17}/></button>
         </header>
         <div className="space-y-4 p-5">
           <div className="text-center"><p className="text-xs text-white/55">Fizetendő összeg</p><p className="mt-1 text-[32px] leading-tight tabular-nums text-[#d7fffd]">{formatMoney(total)}</p></div>
           <div className="grid grid-cols-2 gap-3">
             {(["cash","card"] as const).map(method=>{
               const isCash=method==="cash", Icon=isCash?Banknote:CreditCard;
-              return <label key={method} className={`min-w-0 rounded-2xl border p-3 ${isCash?"border-[#8ce7e2]/35 bg-[#244f55]":"border-[#9bc8ff]/35 bg-[#294361]"}`}>
-                <span className="flex items-center gap-1.5 text-xs"><Icon size={16} className={isCash?"text-[#8ce7e2]":"text-[#9bc8ff]"}/>{isCash?"Készpénz":"Bankkártya"}</span>
+              return <label key={method} style={{ color: "#ffffff" }} className="min-w-0 rounded-2xl border border-[#8ce7e2]/40 bg-[#25595c] p-3 !text-white [&_span]:!text-white [&_input]:!text-white [&_svg]:!text-white">
+                <span className="flex items-center gap-1.5 text-xs !text-white"><Icon size={16} className="shrink-0 !text-white"/>{isCash?"Készpénz":"Bankkártya"}</span>
                 <div className="mt-3 flex items-center gap-1 rounded-xl border border-white/18 bg-[#202d3f] px-2.5 focus-within:border-[#a4efeb]/70">
                   <input ref={isCash?inputRef:undefined} type="text" inputMode="decimal" aria-label={isCash?"Készpénz összege":"Bankkártya összege"}
                     value={edited===method?value:amountText(isCash?cash:card)} placeholder="0,00" autoComplete="off" onFocus={event=>event.target.select()}
                     onChange={event=>{setEdited(method);setValue(event.target.value);}}
-                    className="h-12 w-full min-w-0 bg-transparent text-right text-xl tabular-nums text-white outline-none"/>
-                  <span className="text-[10px] text-white/45">RON</span>
+                    className="h-12 w-full min-w-0 bg-transparent text-right text-xl tabular-nums !text-white outline-none placeholder:!text-white/70"/>
+                  <span className="text-[10px] !text-white">RON</span>
                 </div>
               </label>;
             })}
           </div>
-          <div className="flex h-2 overflow-hidden rounded-full bg-[#263448]">
-            <div className="bg-[#2a9d94]" style={{width:valid?`${cash/totalBani*100}%`:"0%"}}/><div className="bg-[#3978b9]" style={{width:valid?`${card/totalBani*100}%`:"0%"}}/>
-          </div>
-          <p role="status" className={`text-center text-xs ${valid?"text-[#bff8f5]":"text-white/60"}`}>{valid?"A fizetendő összeg egyezik.":"Írd be bármelyik összeget. A másikat a rendszer számolja ki."}</p>
-          {value.trim() && !valid ? <p className="text-center text-xs text-rose-200">Mindkét rész legyen pozitív, legfeljebb két tizedessel.</p>:null}
-          <div className="grid grid-cols-2 gap-2 text-[11px] text-white/68">
-            <button type="button" onClick={()=>onSingle("cash")} className="rounded-lg border border-white/12 py-2 hover:bg-white/8">Csak készpénz</button>
-            <button type="button" onClick={()=>onSingle("card")} className="rounded-lg border border-white/12 py-2 hover:bg-white/8">Csak kártya</button>
+          <p role="status" className={`flex min-h-[32px] items-center justify-center gap-1.5 text-center text-xs ${valid?"!text-[#bff8f5]":"!text-white"}`}>{valid?<><CheckCircle2 size={15} className="shrink-0"/> A fizetendő összeg egyezik.</>:"Írd be bármelyik összeget. A másikat a rendszer automatikusan kiszámolja."}</p>
+          {value.trim() && !valid ? <p className="text-center text-xs !text-rose-200">Mindkét rész legyen pozitív, legfeljebb két tizedessel.</p>:null}
+          <div className="flex items-center justify-between gap-2 border-t border-white/15 pt-3 text-sm !text-white">
+            <span className="!text-white">Összesen</span>
+            <span className="text-base tabular-nums !text-white">{!value.trim() ? formatMoney(0) : cash !== null && card !== null ? formatMoney(total) : "–"}</span>
           </div>
         </div>
         <footer className="flex gap-2 border-t border-white/12 bg-[#293548] px-5 py-4">
-          <button type="button" onClick={onClose} className="h-11 rounded-xl border border-white/18 px-4 text-sm hover:bg-white/8">Mégse</button>
-          <button type="submit" disabled={!valid} className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-[#a4efeb]/50 bg-[#108D8B] text-sm hover:bg-[#259b98] disabled:opacity-40"><CheckCircle2 size={17}/> Jóváhagyás</button>
+          <button type="button" onClick={onClose} className="h-11 rounded-xl border border-white/18 px-4 text-sm !text-white hover:bg-white/8">Mégse</button>
+          <button type="submit" disabled={!valid} className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-[#a4efeb]/50 bg-[#108D8B] text-sm !text-white [&_svg]:!text-white hover:bg-[#259b98] disabled:cursor-not-allowed disabled:opacity-40"><CheckCircle2 size={17}/> Jóváhagyás</button>
         </footer>
       </form>
     </div>,document.body);
@@ -396,10 +393,8 @@ export default function AllInMagazinSale({
     }
   });
   const [paymentMethod, setPaymentMethod] = useState<AifShopSalePaymentMethod | "cash_card">("cash");
-  const [paymentExplicit, setPaymentExplicit] = useState(false);
   const [cashCardPayment, setCashCardPayment] = useState<AifCashCardPayment | null>(null);
   const [splitOpen, setSplitOpen] = useState(false);
-  const splitPreviousMethod = useRef<"cash" | "card">("cash");
   const [voucherScan, setVoucherScan] = useState("");
   const [voucherInfo, setVoucherInfo] = useState<SaleVoucherInfo | null>(null);
   const [voucherAmountText, setVoucherAmountText] = useState("");
@@ -464,7 +459,6 @@ export default function AllInMagazinSale({
     if (cart.length === 0) {
       setCashCardPayment(null);
       setSplitOpen(false);
-      setPaymentExplicit(false);
       setPaymentMethod(method => method === "cash_card" ? "cash" : method);
     }
   }, [cart.length]);
@@ -478,7 +472,7 @@ export default function AllInMagazinSale({
     setHasSearched(false);
     setExtraDiscountInput("");
     setVoucherScan("");setVoucherInfo(null);setVoucherAmountText("");setVoucherError("");
-    setCashCardPayment(null);setSplitOpen(false);setPaymentMethod("cash");setPaymentExplicit(false);
+    setCashCardPayment(null);setSplitOpen(false);setPaymentMethod("cash");
     voucherCheckIdRef.current += 1;
     window.setTimeout(() => searchInputRef.current?.focus(), 0);
   }, [locationCode]);
@@ -533,7 +527,7 @@ export default function AllInMagazinSale({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [administrationAccessOpen, customerModalOpen, discountEditor, homeHash, saleErrorDialog, success, splitOpen, cashCardPayment]);
+  }, [administrationAccessOpen, customerModalOpen, discountEditor, homeHash, saleErrorDialog, success, splitOpen]);
 
   useEffect(() => {
     if (!customerModalOpen && !discountEditor && !administrationAccessOpen && !saleErrorDialog) return;
@@ -1045,38 +1039,42 @@ export default function AllInMagazinSale({
     }
   }
 
+  // V3.1: Single tenders are mutually exclusive. Only the dedicated mixed
+  // button opens the dialog, and the previous selection survives cancellation.
   function closeSplitPayment() {
     setSplitOpen(false);
-    if (!cashCardPayment) {setPaymentMethod(splitPreviousMethod.current);setPaymentExplicit(true);}
   }
   function selectSinglePayment(method: AifShopSalePaymentMethod) {
     if (paymentMethod !== method || cashCardPayment) invalidateRequestKey();
-    setCashCardPayment(null);setSplitOpen(false);setPaymentMethod(method);setPaymentExplicit(true);setError("");
+    setCashCardPayment(null);setSplitOpen(false);setPaymentMethod(method);setError("");
     if (method === "credit" && !selectedCustomer) openCustomerModal("search");
   }
-  function choosePayment(method: AifShopSalePaymentMethod) {
+  function choosePayment(method: AifShopSalePaymentMethod | "cash_card") {
     if (saleSubmittingRef.current || (voucherInfo && method === "credit")) return;
-    if (paymentMethod === "cash_card" && (method === "cash" || method === "card")) {
-      selectSinglePayment(method === "cash" ? "card" : "cash");return;
+    if (method !== "cash_card") {
+      selectSinglePayment(method);
+      return;
     }
-    const secondTender = paymentExplicit && ((paymentMethod === "cash" && method === "card") || (paymentMethod === "card" && method === "cash"));
-    if (!secondTender) {selectSinglePayment(method);return;}
-    // Voucher return rules currently support only one additional tender.
-    if (voucherInfo || voucherScan.trim()) {selectSinglePayment(method);return;}
+    // V2 supports only one additional tender when a voucher is used.
+    if (voucherInfo || voucherScan.trim() || voucherChecking) return;
     if (extraDiscountTooLarge || smsCoupon.blocked || smsCoupon.loading || Math.round(total*100)<2) {
       setSaleErrorDialog({title:"A fizetendő összeg még nem osztható meg",message:"Előbb ellenőrizd a kedvezményeket és a kosár végösszegét. Legalább 0,02 RON fizetendő szükséges."});return;
     }
-    splitPreviousMethod.current = paymentMethod as "cash" | "card";
     cancelAutomaticLookup();searchRequestIdRef.current += 1;setLoading(false);
-    setCashCardPayment(null);setPaymentMethod("cash_card");setSplitOpen(true);
+    setSplitOpen(true);
   }
   function approveSplitPayment(split: AifCashCardPayment) {
-    if (!validCashCardPayment(split,total) || voucherInfo || voucherScan.trim()) return;
-    if (!cashCardPayment || cashCardPayment.cash !== split.cash || cashCardPayment.card !== split.card) invalidateRequestKey();
-    setCashCardPayment(split);setSplitOpen(false);setError("");
+    if (saleSubmittingRef.current) return;
+    if (!validCashCardPayment(split,total) || voucherInfo || voucherScan.trim() || voucherChecking || extraDiscountTooLarge || smsCoupon.blocked || smsCoupon.loading) {
+      setSplitOpen(false);
+      setSaleErrorDialog({title:"A fizetési bontást ellenőrizni kell",message:"A fizetendő összeg vagy a fizetési feltételek megváltoztak. Ellenőrizd a kosarat, majd nyisd meg újra a vegyes fizetést."});
+      return;
+    }
+    if (paymentMethod !== "cash_card" || !cashCardPayment || cashCardPayment.cash !== split.cash || cashCardPayment.card !== split.card) invalidateRequestKey();
+    setCashCardPayment(split);setPaymentMethod("cash_card");setSplitOpen(false);setError("");
   }
   function resetSplitPayment() {
-    setCashCardPayment(null);setSplitOpen(false);setPaymentExplicit(false);
+    setCashCardPayment(null);setSplitOpen(false);
     setPaymentMethod(method=>method === "cash_card" ? "cash" : method);
   }
 
@@ -1628,29 +1626,48 @@ export default function AllInMagazinSale({
 
                 <div className="mt-3">
                   <p className="text-[10px] uppercase tracking-[0.14em] text-white/42">Fizetési mód</p>
-                  <div className="mt-2 grid grid-cols-2 gap-2">
+                  <div className="mt-2 grid grid-cols-2 gap-2" role="group" aria-label="Fizetési mód">
                     {PAYMENT_OPTIONS.map((option) => {
                       const Icon = option.icon;
-                      const active = paymentMethod === option.method || (paymentMethod === "cash_card" && (option.method === "cash" || option.method === "card"));
+                      const mixed = option.method === "cash_card";
+                      const active = paymentMethod === option.method;
+                      const disabled = submitting || Boolean(voucherInfo && option.method === "credit") || (mixed && Boolean(voucherInfo || voucherScan.trim() || voucherChecking));
                       return (
                         <button
                           key={option.method}
                           type="button"
                           onClick={() => choosePayment(option.method)}
                           aria-pressed={active}
-                          disabled={submitting || Boolean(voucherInfo && option.method==='credit')}
-                          className={`min-h-[78px] touch-manipulation rounded-2xl border p-3 text-left transition active:scale-[0.98] ${active ? "border-[#9be9e5]/60 bg-[#2a8d8b] text-white shadow-[0_10px_22px_rgba(42,141,139,0.20)] ring-1 ring-[#7bd7d4]/25" : "border-white/13 bg-white/[0.05] hover:bg-white/[0.08]"}`}
+                          aria-haspopup={mixed ? "dialog" : undefined}
+                          disabled={disabled}
+                          style={{ color: "#ffffff" }}
+                          className={`touch-manipulation rounded-2xl border p-3 text-left !text-white [&_span]:!text-white [&_svg]:!text-white transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${mixed ? "col-span-2 flex min-h-[66px] items-center justify-between gap-2" : "min-h-[78px]"} ${active ? "border-[#9be9e5]/60 bg-[#2a8d8b] shadow-[0_10px_22px_rgba(42,141,139,0.20)] ring-1 ring-[#7bd7d4]/25" : "border-white/13 bg-white/[0.05] hover:bg-white/[0.08]"}`}
                         >
-                          <span className="flex items-center gap-2 text-sm"><Icon size={18} className={active ? "text-[#d7fffd]" : "text-white/58"} />{option.label}</span>
-                          <span className="mt-1 block text-[10px] leading-snug text-white/42">{option.description}</span>
+                          <span className="block min-w-0">
+                            <span className="flex items-center gap-2 text-sm !text-white">
+                              <Icon size={18} className="shrink-0 !text-white" />
+                              {mixed ? <CreditCard size={18} className="-ml-1 shrink-0 !text-white" /> : null}
+                              <span className="!text-white">{option.label}</span>
+                              {active && !mixed ? <CheckCircle2 size={15} className="ml-auto shrink-0 !text-white" /> : null}
+                            </span>
+                            <span className="mt-1 block text-[10px] leading-snug !text-white">
+                              {mixed && active ? (splitReady && cashCardPayment ? `${formatMoney(cashCardPayment.cash)} készpénz + ${formatMoney(cashCardPayment.card)} kártya` : "A fizetési bontás újbóli jóváhagyása szükséges.") : option.description}
+                            </span>
+                          </span>
+                          {mixed ? <span className="flex shrink-0 items-center gap-1.5 !text-white">{active && splitReady ? <CheckCircle2 size={16} className="!text-white"/> : null}<ChevronDown size={18} className="-rotate-90 !text-white" /></span> : null}
                         </button>
                       );
                     })}
                   </div>
-                  {!voucherInfo && <p className="mt-1.5 text-[10px] text-white/44">Megosztott fizetéshez jelöld ki egymás után a Készpénz és Bankkártya gombot.</p>}
-                  {paymentMethod === "cash_card" && <button type="button" disabled={submitting || !!voucherInfo || !!voucherScan.trim()} onClick={()=>setSplitOpen(true)} className="mt-2 flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-[#9be9e5]/30 bg-[#244f55] px-3 py-2.5 text-xs text-[#d7fffd] disabled:opacity-50">
-                    {splitReady && cashCardPayment ? <><span className="inline-flex items-center gap-1.5"><Banknote size={15}/>{formatMoney(cashCardPayment.cash)}</span><span className="inline-flex items-center gap-1.5"><CreditCard size={15} className="text-[#9bc8ff]"/>{formatMoney(cashCardPayment.card)}</span><span className="text-white/55">Módosítás</span></> : <span className="text-amber-100">A fizetési bontás újbóli jóváhagyása szükséges.</span>}
-                  </button>}
+                  {(voucherInfo || voucherScan.trim()) ? <p className="mt-1.5 text-[10px] !text-white">Utalvány mellett csak egy ráfizetési mód választható.</p> : null}
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border border-[#9be9e5]/30 bg-[#244f55] px-3 py-2.5 text-xs !text-white [&_span]:!text-white" aria-live="polite">
+                    <span className="!text-white">Kiválasztott fizetés</span>
+                    <span className="ml-auto text-right tabular-nums !text-white">
+                      {paymentMethod === "cash_card"
+                        ? (splitReady && cashCardPayment ? `${formatMoney(cashCardPayment.cash)} KP + ${formatMoney(cashCardPayment.card)} kártya` : "Bontás jóváhagyása szükséges")
+                        : `${PAYMENT_OPTIONS.find(option => option.method === paymentMethod)?.label || ""} · ${formatMoney(voucherInfo ? cashRemaining : total)}`}
+                    </span>
+                  </div>
                 </div>
 
                 {paymentMethod === "credit" && !selectedCustomer ? (
@@ -1670,7 +1687,7 @@ export default function AllInMagazinSale({
                   type="button"
                   onClick={() => void completeSale()}
                   disabled={submitting || !splitReady || splitOpen || total < 0 || extraDiscountTooLarge || smsCoupon.blocked || smsCoupon.loading || voucherChecking || voucherAmountInvalid || Boolean(voucherScan && !voucherInfo)}
-                  className="mt-3 inline-flex min-h-16 w-full touch-manipulation items-center justify-center gap-3 rounded-[20px] border border-[#a4efeb]/55 bg-gradient-to-r from-[#2a8d8b] to-[#207572] px-5 text-lg shadow-[0_12px_28px_rgba(22,120,117,0.28)] transition hover:brightness-110 active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-60"
+                  className="mt-3 inline-flex min-h-16 w-full touch-manipulation items-center justify-center gap-3 rounded-[20px] border border-[#a4efeb]/55 bg-gradient-to-r from-[#2a8d8b] to-[#207572] px-5 text-lg !text-white [&_svg]:!text-white shadow-[0_12px_28px_rgba(22,120,117,0.28)] transition hover:brightness-110 active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {submitting ? <Loader2 className="animate-spin" size={24} /> : <Receipt size={24} />}
                   {submitting ? "Eladás mentése…" : voucherInfo ? `Eladás lezárása • Ráfizetés: ${formatMoney(cashRemaining)}` : `Eladás lezárása • ${formatMoney(total)}`}
@@ -1951,7 +1968,7 @@ export default function AllInMagazinSale({
         document.body,
       ) : null}
 
-      {splitOpen && <CashCardPaymentDialog total={total} initial={cashCardPayment} onConfirm={approveSplitPayment} onClose={closeSplitPayment} onSingle={selectSinglePayment}/> }
+      {splitOpen && <CashCardPaymentDialog total={total} initial={paymentMethod === "cash_card" ? cashCardPayment : null} onConfirm={approveSplitPayment} onClose={closeSplitPayment}/> }
 
       {success ? (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-[#111827]/76 p-4 backdrop-blur-sm">
@@ -1962,7 +1979,7 @@ export default function AllInMagazinSale({
             <p className="mt-4 text-[10px] uppercase tracking-[0.18em] text-white/45">Eladás rögzítve</p>
             <h2 className="mt-2 text-2xl text-white">{success.saleNumber}</h2>
             <p className="mt-2 text-4xl tracking-tight text-[#d7fffd]">{formatMoney(success.total)}</p>
-            {success.cashCardPayment ? <div className="mt-3 grid grid-cols-2 gap-2 text-sm"><div className="rounded-xl border border-[#8ce7e2]/32 bg-[#244f55] p-3"><span className="flex items-center justify-center gap-2 text-xs text-[#bff8f5]"><Banknote size={16}/> Készpénz</span><p className="mt-1 text-lg tabular-nums">{formatMoney(success.cashCardPayment.cash)}</p></div><div className="rounded-xl border border-[#9bc8ff]/35 bg-[#294361] p-3"><span className="flex items-center justify-center gap-2 text-xs text-[#cfe5ff]"><CreditCard size={16}/> Bankkártya</span><p className="mt-1 text-lg tabular-nums">{formatMoney(success.cashCardPayment.card)}</p></div></div>:null}
+            {success.cashCardPayment ? <div className="mt-3 grid grid-cols-2 gap-2 text-sm !text-white [&_span]:!text-white [&_p]:!text-white [&_svg]:!text-white"><div className="rounded-xl border border-[#8ce7e2]/40 bg-[#25595c] p-3"><span className="flex items-center justify-center gap-2 text-xs !text-white"><Banknote size={16}/> Készpénz</span><p className="mt-1 text-lg tabular-nums !text-white">{formatMoney(success.cashCardPayment.cash)}</p></div><div className="rounded-xl border border-[#8ce7e2]/40 bg-[#25595c] p-3"><span className="flex items-center justify-center gap-2 text-xs !text-white"><CreditCard size={16}/> Bankkártya</span><p className="mt-1 text-lg tabular-nums !text-white">{formatMoney(success.cashCardPayment.card)}</p></div></div>:null}
             {success.voucher ? <div className="mt-3 rounded-xl border border-[#8ee6e2]/35 bg-[#244f55] p-3 text-sm">
               <p>Utalvány: {success.voucher.code}</p>
               <p>Beváltva: {formatMoney(success.voucher.used)} • Maradt: {formatMoney(success.voucher.balanceAfter)}</p>
