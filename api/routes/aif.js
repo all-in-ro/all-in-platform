@@ -31821,9 +31821,23 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     );
   }
 
+  // AIF_SHOP_SCAN_FAST_V1_20261202
+  // A jelenlegi, igazolt receptios nev felulirja a torteneti neveket.
+  // Eloszor ezt kerjuk le, UUID kulccsal. Csak a hianyzo neveknel olvasunk
+  // import-/mozgaselozmenyt. Ugyanez a fuggveny az eladas mentesehez is kell.
   async function aifLatestVariantImportedTitles(client, variantIds = []) {
-    const ids = Array.from(new Set((variantIds || []).map((value) => text(value)).filter(Boolean))).slice(0, 500);
-    if (!ids.length) return new Map();
+    const ids = Array.from(new Set((variantIds || []).map((value) => text(value).toLowerCase())
+      .filter((value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)))).slice(0, 500);
+    const titles = new Map();
+    if (!ids.length) return titles;
+
+    const current = await client.query(`SELECT id::text AS variant_id,
+        attributes->>'receptionCurrentTitle' AS title
+      FROM aif_product_variants WHERE id=ANY($1::uuid[])
+        AND NULLIF(btrim(attributes->>'receptionCurrentTitle'),'') IS NOT NULL`, [ids]);
+    for (const row of current.rows) titles.set(String(row.variant_id), text(row.title));
+    const unresolved = ids.filter((id) => !titles.has(id));
+    if (!unresolved.length) return titles;
 
     const result = await client.query(
       `WITH title_sources AS (
@@ -31836,7 +31850,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
          FROM aif_import_rows rw
          JOIN aif_import_batches b ON b.id=rw.batch_id
          WHERE rw.variant_id IS NOT NULL
-           AND rw.variant_id::text = ANY($1::text[])
+           AND rw.variant_id = ANY($1::uuid[])
            AND rw.status='committed'
 
          UNION ALL
@@ -31853,29 +31867,185 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            1 AS source_rank
          FROM aif_stock_movements sm
          WHERE sm.variant_id IS NOT NULL
-           AND sm.variant_id::text = ANY($1::text[])
+           AND sm.variant_id = ANY($1::uuid[])
            AND sm.source_type='import_batch'
            AND COALESCE(sm.qty_delta,0) > 0
        )
        SELECT variant_id, normalized, raw, source_at, source_rank
        FROM title_sources
        ORDER BY variant_id ASC, source_at DESC NULLS LAST, source_rank ASC`,
-      [ids]
+      [unresolved]
     );
-
-    const titles = new Map();
     for (const row of result.rows || []) {
       const variantId = text(row.variant_id);
       if (!variantId || titles.has(variantId)) continue;
       const title = aifImportedOriginalProductTitle(row.normalized || {}, row.raw || {});
       if (title) titles.set(variantId, title);
     }
-    const current = await client.query(`SELECT id::text AS variant_id,
-        attributes->>'receptionCurrentTitle' AS title
-      FROM aif_product_variants WHERE id::text=ANY($1::text[])
-        AND NULLIF(btrim(attributes->>'receptionCurrentTitle'),'') IS NOT NULL`, [ids]);
-    for (const row of current.rows) titles.set(String(row.variant_id), text(row.title));
     return titles;
+  }
+
+  function aifShopScanCodeEligible(search) {
+    // Nem normalizalunk vagy javitunk talalomra kodot. A nev- es reszleges
+    // kodkereses, valamint az egyeb kodformatumok a regi katalogust hasznaljak.
+    return /^(?:[0-9]{8,14}|AIF[A-Z0-9]{7,29})$/i.test(search) ||
+      (/^[A-Z0-9][A-Z0-9./-]{7,63}$/i.test(search) && /[A-Z]/i.test(search) && /[0-9]/.test(search));
+  }
+
+  // A pontos csippantas gyors utja. NULL = a teljes regi katalogus szukseges.
+  // Csak egyetlen, a TELJES aktiv termektorzzsel ellenorzott kozvetlen
+  // barcode/SKU egyezesnel terunk vissza. Nincs keszletcache, nincs adatiras.
+  async function aifTryShopExactScan(dbPool, location, search) {
+    if (!aifShopScanCodeEligible(search)) return null;
+    let db = null;
+    let inTransaction = false;
+    let releaseError = null;
+    try {
+      db = await dbPool.connect();
+      await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      inTransaction = true;
+      await db.query("SET LOCAL statement_timeout='1500ms'");
+      await db.query("SET LOCAL lock_timeout='500ms'");
+      // A regi alias-prioritas szabalyai a meglevo uton maradnak; itt nem
+      // valasztunk uj tulajdonost. Az egyedi indexelt alias-kereses olcso.
+      const aliases = await db.query(`/* aif_scan_alias_guard */
+        SELECT 1 FROM aif_variant_barcode_aliases
+        WHERE lower(btrim(barcode))=lower(btrim($1)) LIMIT 1`, [search]);
+      let item = null;
+      if (!aliases.rowCount) {
+        // A tobbi egzakt azonossag is kizarja a gyors automatikus valasztast.
+        // A UNION csak varians-ID-kat vizsgal, nincs importelozmeny/ILIKE/LATERAL.
+        const candidates = await db.query(`/* aif_scan_exact_candidates */
+          WITH candidate_ids AS (
+            SELECT v.id FROM aif_product_variants v
+            WHERE lower(btrim(COALESCE(v.barcode,'')))=lower(btrim($1))
+               OR lower(btrim(COALESCE(v.internal_sku,'')))=lower(btrim($1))
+               OR lower(btrim(COALESCE(v.sn_cod,'')))=lower(btrim($1))
+            UNION
+            SELECT v.id FROM aif_product_models m
+            JOIN aif_product_variants v ON v.model_id=m.id
+            WHERE lower(btrim(COALESCE(m.model_code,'')))=lower(btrim($1))
+            UNION
+            SELECT sc.variant_id FROM aif_variant_supplier_codes sc
+            WHERE COALESCE(sc.is_active,true)=true AND (
+              lower(btrim(COALESCE(sc.supplier_barcode,'')))=lower(btrim($1))
+              OR lower(btrim(COALESCE(sc.supplier_sku,'')))=lower(btrim($1))
+              OR lower(btrim(COALESCE(sc.supplier_product_code,'')))=lower(btrim($1))
+              OR lower(btrim(COALESCE(sc.supplier_variant_code,'')))=lower(btrim($1))
+            )
+          )
+          SELECT v.id, v.barcode, v.internal_sku
+          FROM candidate_ids k
+          JOIN aif_product_variants v ON v.id=k.id
+          JOIN aif_product_models m ON m.id=v.model_id
+          WHERE COALESCE(v.status,'active')='active'
+            AND COALESCE(m.status,'active')='active'
+          LIMIT 2`, [search]);
+        if (candidates.rowCount === 1) {
+          const candidate = candidates.rows[0];
+          const exact = search.toLowerCase();
+          const direct = [candidate.barcode, candidate.internal_sku]
+            .some((value) => text(value).toLowerCase() === exact);
+          if (direct) {
+            // Egyetlen varians: a pontos eladhatosaghoz ugyanaz a keszlet,
+            // beszallitoi sor es modellmezok kellenek mint a regi katalogusban.
+            const result = await db.query(`/* aif_scan_exact_product */
+              SELECT v.id AS variant_id, v.internal_sku, v.barcode,
+                     v.size, v.color_name, v.color_code, v.image_url, v.sell_price,
+                     m.model_code, m.gender,
+                     COALESCE(NULLIF(m.title_ro,''),NULLIF(m.shopify_title,''),m.model_code,v.internal_sku) AS title,
+                     b.name AS brand_name, c.name_ro AS category_name,
+                     COALESCE(NULLIF(subc.name_hu,''),NULLIF(subc.name_ro,'')) AS subcategory_name,
+                     sc.supplier_product_code,
+                     COALESCE(s.qty,0)::numeric AS system_qty,
+                     COALESCE(s.reserved_qty,0)::numeric AS reserved_qty,
+                     (s.qty-s.reserved_qty) AS available_qty
+              FROM aif_product_variants v
+              JOIN aif_product_models m ON m.id=v.model_id
+              LEFT JOIN aif_stock s ON s.location_id=$2 AND s.variant_id=v.id
+              LEFT JOIN aif_brands b ON b.id=m.brand_id
+              LEFT JOIN aif_categories c ON c.id=m.category_id
+              LEFT JOIN aif_categories subc ON subc.id=m.subcategory_id
+              LEFT JOIN LATERAL (
+                SELECT supplier_product_code FROM aif_variant_supplier_codes
+                WHERE variant_id=v.id AND COALESCE(is_active,true)=true
+                ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST
+                LIMIT 1
+              ) sc ON true
+              WHERE v.id=$1::uuid AND COALESCE(v.status,'active')='active'
+                AND COALESCE(m.status,'active')='active'`, [candidate.id, location.id]);
+            if (result.rowCount === 1) {
+              const row = result.rows[0];
+              const id = String(row.variant_id);
+              const session = await aifActiveOpeningInventorySession(db, location.id);
+              const recovery = session && String(session.inventory_mode || 'recovery').toLowerCase() !== 'standard';
+              let qty = aifNumber(row.system_qty);
+              const reservedQty = aifNumber(row.reserved_qty);
+              let availableQty = aifNumber(row.available_qty);
+              let opening = false, bridge = false;
+              if (recovery) {
+                // Ugyanaz a leltari keplet mint az eladas MENTESENEL: counted_qty
+                // + leltar utani valodi mozgasok; a torolt transfer es a leltari
+                // szinkron mozgasai kimaradnak. A megszamolt nulla is felulirja
+                // a live keszletet, es SOHA nem valik discovery-bridge-dzse.
+                const effective = await aifOpeningInventoryEffectiveMap(db, session, location.id, [id]);
+                const counted = effective.get(id);
+                if (counted) {
+                  qty = counted.effectiveQty;
+                  availableQty = Math.max(0, qty - reservedQty);
+                  opening = true;
+                } else if (qty - reservedQty <= 0) {
+                  // A recovery discovery meglevo, pontos kodra vonatkozo szabalyat
+                  // tartjuk meg. Normal/standard leltarnal ez tilos.
+                  availableQty = Math.max(1, qty - reservedQty);
+                  opening = true;
+                  bridge = true;
+                }
+              }
+              if (availableQty > 0) {
+                item = {
+                  variantId: id,
+                  internalSku: row.internal_sku || null,
+                  barcode: row.barcode || null,
+                  ...(!opening ? { canonicalBarcode: row.barcode || null, legacyBarcodeAlias: false } : {}),
+                  productCode: row.supplier_product_code || row.model_code || row.internal_sku || null,
+                  modelCode: row.model_code || null,
+                  title: row.title || 'Ismeretlen termék',
+                  brandName: row.brand_name || null,
+                  categoryName: row.category_name || null,
+                  subcategoryName: row.subcategory_name || null,
+                  gender: row.gender || null,
+                  colorName: row.color_name || null,
+                  colorCode: row.color_code || null,
+                  size: row.size || null,
+                  imageUrl: row.image_url || null,
+                  sellPrice: aifNumber(row.sell_price),
+                  qty, reservedQty, availableQty,
+                  ...(opening ? { openingInventory: true, openingInventoryId: String(session.id), openingInventoryCode: session.code } : {}),
+                  ...(bridge ? { openingInventorySaleBridge: true } : {}),
+                };
+                const titles = await aifLatestVariantImportedTitles(db, [id]);
+                const preferredTitle = titles.get(id);
+                if (preferredTitle) item.title = preferredTitle;
+              }
+            }
+          }
+        }
+      }
+      await db.query('COMMIT');
+      inTransaction = false;
+      return item ? [item] : null;
+    } catch (error) {
+      if (inTransaction) {
+        try { await db.query('ROLLBACK'); } catch (rollbackError) { releaseError = rollbackError; }
+      }
+      // Nincs csonka/hibas gyors talalat. A teljes katalogus a sajat
+      // hibakezelesevel meg futtathato. A tenyleges hibat a szerver naplozza.
+      console.warn('AIF exact shop scan fallback', error?.code || error?.message || 'unknown');
+      return null;
+    } finally {
+      if (db) db.release(releaseError || undefined);
+    }
   }
 
   router.get("/shop-sales/catalog", requireAuthed, async (req, res) => {
@@ -31883,9 +32053,22 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       await ensureAifShopSalesSchema();
       await ensureAifBarcodeAliasSchema();
       const location = await aifResolveInventoryReadLocation(req, pool, req.query.location);
-      const openingInventory = await aifActiveOpeningInventorySession(pool, location.id);
       const search = text(req.query.q || req.query.search);
       const limit = Math.min(150, Math.max(1, Number(req.query.limit || 60)));
+      // A scanner es a manualis kereső ugyanazt az API-t hasznalja. Csak
+      // teljes scanner-formatumnal es bizonyitott egyedi egzakt talalatnal
+      // roviditunk. A bizonytalan eseteknel a teljes regi kereses fut.
+      if (Number.isInteger(limit) && aifShopScanCodeEligible(search) &&
+          process.env.AIF_SHOP_EXACT_SCAN !== '0' && req.query.searchMode !== 'full') {
+        const exactItems = await aifTryShopExactScan(pool, location, search);
+        if (exactItems !== null) return res.json({
+          ok: true,
+          location: { id: String(location.id), code: location.code, name: location.name },
+          items: exactItems,
+          count: exactItems.length,
+        });
+      }
+      const openingInventory = await aifActiveOpeningInventorySession(pool, location.id);
       const args = [location.id];
       const where = [
         `s.location_id=$1`,
