@@ -3273,6 +3273,8 @@ export function apiAifAcknowledgeSellerTransfer(id: string, input: { location: s
 }
 
 export type AifShopSalePaymentMethod = "cash" | "card" | "bank_transfer" | "credit";
+/** Receipt-level amounts in RON; never two sales or two stock movements. */
+export type AifCashCardPayment = { cash: number; card: number };
 
 export type AifRomaniaCounty = {
   code: string;
@@ -3676,6 +3678,7 @@ export type AifShopSaleCatalogResponse = {
 };
 
 export type AifShopSaleResult = {
+  cashCardPayment?: AifCashCardPayment | null;
   ok: true;
   duplicate?: boolean;
   saleId: string;
@@ -3793,6 +3796,7 @@ export function apiAifSettlementAttribution(input: { location: string; from: str
 }
 
 export type AifShopDailyProductItem = {
+  cashCardPayment?: AifCashCardPayment | null;
   settlementOriginalActor?: string | null;
   settlementReceiptActor?: string | null;
   settlementApproximate?: boolean;
@@ -3983,6 +3987,7 @@ export type AifShopSaleDetailResponse = {
 };
 
 export type AifShopDailySaleItem = {
+  cashCardPayment?: AifCashCardPayment | null;
   /** Credit-origin rows never become original-day cash sales after settlement. */
   dailyCategory?: "credit" | "sale" | "settlement" | "exchange";
   /** Snapshot at the end of the selected Europe/Bucharest day. */
@@ -5275,7 +5280,8 @@ export function apiAifReturnShopCustomerCreditLine(input: {
 
 export function apiAifCompleteShopSale(input: {
   location: string;
-  paymentMethod: AifShopSalePaymentMethod;
+  paymentMethod: AifShopSalePaymentMethod | "cash_card";
+  cashCardPayment?: AifCashCardPayment;
   idempotencyKey: string;
   voucherCode?: string | null;
   voucherAmount?: number;
@@ -5378,6 +5384,7 @@ export type AifAdminShopEmployeeItem = {
 };
 
 export type AifAdminShopRecentSale = {
+  cashCardPayment?: AifCashCardPayment | null;
   settlementOriginalActor?: string | null;
   settlementReceiptActor?: string | null;
   id: string;
