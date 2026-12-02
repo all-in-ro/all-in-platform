@@ -201,29 +201,97 @@ type VoucherFinanceReport = {
   outstandingAsOf: number;
 };
 
-async function loadVoucherFinanceReport(options: {
-  from: string; to: string; location: string; employee?: string;
-}): Promise<VoucherFinanceReport> {
-  const params = new URLSearchParams({ from: options.from, to: options.to, location: options.location });
-  if (options.employee) params.set('employee', options.employee);
-  const response = await fetch(`/api/aif/vouchers/finance-report?${params.toString()}`, {
-    credentials: 'include', cache: 'no-store', headers: { Accept: 'application/json' },
-  });
-  const data: unknown = await response.json().catch(() => null);
-  const payload = data as Partial<VoucherFinanceReport> & { error?: string } | null;
-  if (!response.ok || !payload || payload.ok !== true) {
-    throw new Error(String(payload?.error || `Az utalvány pénzügyi kimutatása nem érhető el (HTTP ${response.status}).`));
+// AIF_SALES_CENTER_SCOPE_V2_20261203: do not display data from another filter or failed request.
+const overviewScopeFields = [
+  "from", "to", "compareFrom", "compareTo", "location", "employee", "brand", "category",
+  "subcategory", "gender", "size", "color", "payment", "product", "snCod", "search", "source",
+] as const;
+
+function overviewFilterKey(filters: FiltersState) {
+  return JSON.stringify([...overviewScopeFields.map(key => String(filters[key] ?? "").trim()), filters.bucket]);
+}
+
+function validReportNumber(value: unknown): boolean {
+  return (typeof value === "number" || (typeof value === "string" && value.trim() !== "")) && Number.isFinite(Number(value));
+}
+
+function assertOverviewScope(response: AifSalesCommandOverviewResponse, expected: FiltersState) {
+  const scope = response?.scope as unknown as Record<string, unknown> | undefined;
+  if (!response || response.ok !== true || !scope || overviewScopeFields.some(key =>
+    String(scope[key] ?? "").trim() !== String(expected[key] ?? "").trim())) {
+    throw new Error("A szerver más időszakhoz vagy szűréshez tartozó adatot küldött. Nem jelenítjük meg.");
   }
-  for (const field of ['issuedTotal', 'redeemedTotal', 'restoredTotal', 'outstandingAsOf'] as const) {
-    if (!Number.isFinite(Number(payload[field]))) throw new Error(`Hiányos utalvány pénzügyi adat: ${field}.`);
-  }
-  for (const field of ['cash', 'card', 'bank_transfer'] as const) {
-    if (!payload.issuedByMethod || !Number.isFinite(Number(payload.issuedByMethod[field]))) {
-      throw new Error(`Hiányos utalvány fizetési bontás: ${field}.`);
+  const required = ["revenue", "netRevenue", "grossProfit", "profitPercent", "itemsSold", "transactions",
+    "discountTotal", "unpaidTotal", "liveRevenue", "historyRevenue", "liveRows", "historyRows"];
+  for (const summary of [response.summary, response.comparisonSummary]) {
+    const values = summary as unknown as Record<string, unknown> | undefined;
+    if (!values || required.some(key => !validReportNumber(values[key])) ||
+      !validReportNumber(values.tvaAmount ?? values.tvaPayable)) {
+      throw new Error("A pénzügyi összesítő hiányos. A hiányzó értékeket nem helyettesítjük nullával.");
     }
   }
-  return payload as VoucherFinanceReport;
+  if (!Number.isFinite(Date.parse(response.generatedAt)) || !response.salesTva || !response.filterOptions ||
+      !Array.isArray(response.filterOptions.locations) || !Array.isArray(response.filterOptions.employees) ||
+      !response.coverage?.current || !response.coverage?.comparison ||
+      !response.dimensions || !Object.keys(dimensionLabels).every(key => Array.isArray(response.dimensions[key as AifSalesCommandDimensionKey])) ||
+      !Array.isArray(response.details) || !Array.isArray(response.employees) ||
+      !Array.isArray(response.trend?.current) || !Array.isArray(response.trend?.comparison) ||
+      !Array.isArray(response.heatmap?.months) || !Array.isArray(response.heatmap?.rows)) {
+    throw new Error("A vezetői kimutatás nem teljes. Frissítsd az adatokat.");
+  }
 }
+
+async function loadVoucherFinanceReport(options: {
+  from: string; to: string; location: string; employee?: string;
+}, signal: AbortSignal): Promise<VoucherFinanceReport> {
+  const params = new URLSearchParams({ from: options.from, to: options.to, location: options.location });
+  if (options.employee) params.set('employee', options.employee);
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  let timedOut = false;
+  const timer = window.setTimeout(() => { timedOut = true; controller.abort(); }, 12000);
+  try {
+    const response = await fetch(`/api/aif/vouchers/finance-report?${params.toString()}`, {
+      credentials: 'include', cache: 'no-store', headers: { Accept: 'application/json' }, signal: controller.signal,
+    });
+    const data: unknown = await response.json().catch(() => null);
+    if (timedOut) throw new Error("Az utalvány pénzügyi lekérése időkorlátba ütközött.");
+    const payload = data as Partial<VoucherFinanceReport> & { error?: string } | null;
+    if (!response.ok || !payload || payload.ok !== true) {
+      throw new Error(String(payload?.error || `Az utalvány pénzügyi kimutatása nem érhető el (HTTP ${response.status}).`));
+    }
+    if (String(payload.from ?? "").slice(0, 10) !== options.from || String(payload.to ?? "").slice(0, 10) !== options.to ||
+        String(payload.location ?? "").trim() !== options.location ||
+        String(payload.employee ?? "").trim().toLowerCase() !== String(options.employee ?? "").trim().toLowerCase()) {
+      throw new Error("Az utalványjelentés időszaka vagy szűrése eltér a kiválasztottól.");
+    }
+    const numericFields = ['issuedTotal', 'redeemedTotal', 'restoredTotal', 'outstandingAsOf', 'issuedCount', 'redeemedCount', 'restoredCount'] as const;
+    for (const field of numericFields) {
+      if (!validReportNumber(payload[field])) throw new Error(`Hiányos utalvány pénzügyi adat: ${field}.`);
+    }
+    for (const field of ['cash', 'card', 'bank_transfer'] as const) {
+      if (!payload.issuedByMethod || !validReportNumber(payload.issuedByMethod[field])) {
+        throw new Error(`Hiányos utalvány fizetési bontás: ${field}.`);
+      }
+    }
+    return {
+      ...payload,
+      ...Object.fromEntries(numericFields.map(field => [field, Number(payload[field])])),
+      issuedByMethod: {
+        cash: Number(payload.issuedByMethod!.cash), card: Number(payload.issuedByMethod!.card), bank_transfer: Number(payload.issuedByMethod!.bank_transfer),
+      },
+    } as VoucherFinanceReport;
+  } catch (error) {
+    if (timedOut) throw new Error("Az utalvány pénzügyi lekérése időkorlátba ütközött.");
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
 
 function money(value: unknown) {
   return `${numberValue(value).toLocaleString("ro-RO", {
@@ -408,6 +476,7 @@ function paymentLabel(value?: string | null) {
   if (key === "card") return "Kártya";
   if (key === "bank_transfer") return "Banki átutalás";
   if (key === "credit") return "Hitel";
+  if (key === "cash_card") return "Készpénz + Kártya";
   if (key === "mixed") return "Vegyes";
   if (key === "voucher") return "Ajándékutalvány";
   if (key === "exchange") return "Csere";
@@ -2318,7 +2387,7 @@ function FinancialNotesModal({
                 </article>
               ))}
 
-              {!loading && !items.length ? (
+              {!loading && !items.length && !error ? (
                 <div className="flex min-h-[320px] flex-col items-center justify-center rounded-[24px] border border-dashed border-white/12 text-center text-white/42">
                   <ReceiptText size={32} className="text-[#7bd7d4]/65" />
                   <p className="mt-3 text-sm text-white/64">A kiválasztott időszakban nincs pénzügyi megjegyzés.</p>
@@ -2358,12 +2427,27 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
   const [applied, setApplied] = useState<FiltersState>(initial);
   const [activePreset, setActivePreset] = useState<QuickPreset | "custom">("month");
   const [periodMode, setPeriodMode] = useState<PeriodMode>("month");
-  const [data, setData] = useState<AifSalesCommandOverviewResponse | null>(null);
-  const [voucherReport, setVoucherReport] = useState<VoucherFinanceReport | null>(null);
-  const [voucherCompare, setVoucherCompare] = useState<VoucherFinanceReport | null>(null);
-  const [voucherError, setVoucherError] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [overviewState, setOverviewState] = useState<{
+    key: string; phase: "loading" | "ready" | "error"; data: AifSalesCommandOverviewResponse | null; error: string;
+  }>({ key: "", phase: "loading", data: null, error: "" });
+  const [optionData, setOptionData] = useState<AifSalesCommandOverviewResponse | null>(null);
+  const [voucherState, setVoucherState] = useState<{
+    key: string; loading: boolean; current: VoucherFinanceReport | null; comparison: VoucherFinanceReport | null; error: string;
+  }>({ key: "", loading: false, current: null, comparison: null, error: "" });
+  const requestId = useRef(0);
+  const requestTail = useRef<Promise<void>>(Promise.resolve());
+  const voucherAbortRef = useRef<AbortController | null>(null);
+  const draftKey = overviewFilterKey(draft);
+  const appliedKey = overviewFilterKey(applied);
+  const scopeCurrent = draftKey === appliedKey && overviewState.key === draftKey;
+  const data = scopeCurrent && overviewState.phase === "ready" ? overviewState.data : null;
+  const loading = !scopeCurrent || overviewState.phase === "loading";
+  const error = scopeCurrent && overviewState.phase === "error" ? overviewState.error : "";
+  const voucherCurrent = Boolean(data) && voucherState.key === draftKey;
+  const voucherReport = voucherCurrent ? voucherState.current : null;
+  const voucherCompare = voucherCurrent ? voucherState.comparison : null;
+  const voucherError = voucherCurrent ? voucherState.error : "";
+  const voucherLoading = Boolean(data) && (!voucherCurrent || voucherState.loading);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [chartMetric, setChartMetric] = useState<ChartMetric>("revenue");
   const [dimension, setDimension] = useState<AifSalesCommandDimensionKey>("brand");
@@ -2373,47 +2457,75 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
   const [financialNotesOpen, setFinancialNotesOpen] = useState(false);
   const [financialNotesLoading, setFinancialNotesLoading] = useState(false);
   const [financialNotesError, setFinancialNotesError] = useState("");
-  const [financialNotes, setFinancialNotes] = useState<FinancialNoteItem[]>([]);
+  const [financialNotesRaw, setFinancialNotes] = useState<FinancialNoteItem[]>([]);
+  const [notesLoadedKey, setNotesLoadedKey] = useState("");
+  const notesRequestId = useRef(0);
+  const notesKey = JSON.stringify([applied.from, applied.to, applied.location, applied.employee]);
+  const financialNotes = notesLoadedKey === notesKey && draftKey === appliedKey ? financialNotesRaw : [];
   const filterSectionRef = useRef<HTMLElement | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
+  const load = useCallback((): Promise<void> => {
+    const id = ++requestId.current;
+    const key = overviewFilterKey(applied);
+    const isCurrent = () => requestId.current === id;
+    voucherAbortRef.current?.abort();
+    setOverviewState({ key, phase: "loading", data: null, error: "" });
+    setVoucherState({ key, loading: false, current: null, comparison: null, error: "" });
+    setDetailTarget(null);
+
+    const run = async () => {
+      if (!isCurrent()) return;
+      try {
+        const response = await apiAifSalesCommandCenterOverview(applied);
+        if (!isCurrent()) return;
+        assertOverviewScope(response, applied);
+        setOptionData(response); // Options only: never render these old metrics for a new scope.
+        setVoucherState({ key, loading: true, current: null, comparison: null, error: "" });
+        setOverviewState({ key, phase: "ready", data: response, error: "" });
+      } catch (loadError: unknown) {
+        if (isCurrent()) setOverviewState({ key, phase: "error", data: null,
+          error: loadError instanceof Error ? loadError.message : "A vezetői eladási központ nem tölthető be." });
+        return;
+      }
+      if (!isCurrent()) return;
+      // Do not run three reporting endpoints in parallel on a shared sales database.
+      // A voucher failure is not an overview failure; keep the valid sales report.
+      const controller = new AbortController();
+      voucherAbortRef.current = controller;
       const location = applied.location || "all";
       const employee = applied.employee || undefined;
-      const [response, currentVoucher, compareVoucher] = await Promise.all([
-        apiAifSalesCommandCenterOverview(applied),
-        loadVoucherFinanceReport({from:applied.from,to:applied.to,location,employee})
-          .then((result) => ({result,error:""})).catch((caught: unknown) => ({
-            result: null as VoucherFinanceReport | null,
-            error: caught instanceof Error ? caught.message : "A voucher pénznapló hibás.",
-          })),
-        loadVoucherFinanceReport({from:applied.compareFrom,to:applied.compareTo,location,employee})
-          .then((result) => ({result,error:""})).catch((caught: unknown) => ({
-            result: null as VoucherFinanceReport | null,
-            error: caught instanceof Error ? caught.message : "Az előző évi voucher napló hibás.",
-          })),
-      ]);
-      setData(response);
-      setVoucherReport(currentVoucher.result);
-      setVoucherCompare(compareVoucher.result);
-      setVoucherError(currentVoucher.error || compareVoucher.error);
-    } catch (loadError: any) {
-      setVoucherReport(null);
-      setVoucherCompare(null);
-      setVoucherError("Az utalvány pénzügyi naplója nem érhető el.");
-      setError(loadError?.message || "A vezetői eladási központ nem tölthető be.");
-    } finally {
-      setLoading(false);
-    }
+      let current: VoucherFinanceReport | null = null;
+      try {
+        current = await loadVoucherFinanceReport({ from: applied.from, to: applied.to, location, employee }, controller.signal);
+        if (!isCurrent()) return;
+        setVoucherState({ key, loading: true, current, comparison: null, error: "" });
+        const comparison = await loadVoucherFinanceReport({ from: applied.compareFrom, to: applied.compareTo, location, employee }, controller.signal);
+        if (isCurrent()) setVoucherState({ key, loading: false, current, comparison, error: "" });
+      } catch (caught: unknown) {
+        if (isCurrent()) setVoucherState({ key, loading: false, current, comparison: null,
+          error: `${current ? "Előző évi utalványjelentés" : "Utalványjelentés"}: ${caught instanceof Error ? caught.message : "nem elérhető"}` });
+      } finally {
+        if (voucherAbortRef.current === controller) voucherAbortRef.current = null;
+      }
+    };
+    // One running overview per mounted page. Discard superseded queued jobs before they start.
+    // The existing shared API helper has no supplied AbortSignal contract, so never pretend that its SQL has been cancelled.
+    const task = requestTail.current.then(run, run);
+    requestTail.current = task.catch(() => {});
+    return task;
   }, [applied]);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    return () => { ++requestId.current; voucherAbortRef.current?.abort(); };
+  }, [load]);
 
   const loadFinancialNotes = useCallback(async () => {
+    const id = ++notesRequestId.current;
     setFinancialNotesLoading(true);
     setFinancialNotesError("");
+    setFinancialNotes([]);
+    setNotesLoadedKey("");
     try {
       const response = await apiAifFinancialNotes({
         from: applied.from,
@@ -2447,14 +2559,25 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
         }))
         .filter((item) => item.id && item.note && item.date);
 
-      setFinancialNotes(next);
+      if (notesRequestId.current === id) { setFinancialNotes(next); setNotesLoadedKey(notesKey); }
     } catch (caught: any) {
-      setFinancialNotes([]);
-      setFinancialNotesError(caught?.message || "A pénzügyi megjegyzések nem tölthetők be.");
+      if (notesRequestId.current === id) {
+        setFinancialNotes([]);
+        setFinancialNotesError(caught?.message || "A pénzügyi megjegyzések nem tölthetők be.");
+      }
     } finally {
-      setFinancialNotesLoading(false);
+      if (notesRequestId.current === id) setFinancialNotesLoading(false);
     }
-  }, [applied.employee, applied.from, applied.location, applied.to]);
+  }, [applied.employee, applied.from, applied.location, applied.to, notesKey]);
+
+  useEffect(() => {
+    setFinancialNotesOpen(false);
+    setFinancialNotesError("");
+    setFinancialNotesLoading(false);
+    setFinancialNotes([]);
+    setNotesLoadedKey("");
+    return () => { ++notesRequestId.current; };
+  }, [notesKey]);
 
   function openFinancialNotes() {
     setFinancialNotesOpen(true);
@@ -2464,8 +2587,8 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
   // A szűrők azonnal élnek. Szöveges keresésnél csak egy rövid debounce van,
   // hogy gépelés közben ne lőjünk ki minden billentyűre külön lekérdezést.
   useEffect(() => {
-    const delay = draft.search || draft.product || draft.snCod ? 220 : 40;
-    const timer = window.setTimeout(() => setApplied(draft), delay);
+    const delay = draft.search || draft.product || draft.snCod ? 280 : 120;
+    const timer = window.setTimeout(() => setApplied(current => overviewFilterKey(current) === overviewFilterKey(draft) ? current : draft), delay);
     return () => window.clearTimeout(timer);
   }, [draft]);
 
@@ -2473,7 +2596,6 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
     const next = automaticComparison({ ...draft, ...presetFilters(preset) });
     setPeriodMode(preset === "month" || preset === "lastMonth" ? "month" : "range");
     setDraft(next);
-    setApplied(next);
     setActivePreset(preset);
   }
 
@@ -2490,7 +2612,6 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
     const range = monthSelectionRange(value);
     const next = automaticComparison({ ...draft, ...range });
     setDraft(next);
-    setApplied(next);
     setActivePreset(value === localIsoDate().slice(0, 7) ? "month" : "custom");
   }
 
@@ -2516,7 +2637,6 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
     }
     if (patch.from !== undefined || patch.to !== undefined) next = automaticComparison(next);
     setDraft(next);
-    setApplied(next);
     setActivePreset("custom");
     if (bringFiltersIntoView) scrollToFilterSection();
   }
@@ -2539,21 +2659,21 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
 
   const activeChips = useMemo(() => {
     const values: Array<{ key: keyof FiltersState; label: string }> = [];
-    if (applied.location !== "all") values.push({ key: "location", label: friendlyLocationLabel(applied.location, data?.filterOptions.locations.find((item) => item.code === applied.location || item.id === applied.location)?.name) });
-    if (applied.employee) values.push({ key: "employee", label: applied.employee });
-    if (applied.brand) values.push({ key: "brand", label: applied.brand });
-    if (applied.category) values.push({ key: "category", label: applied.category });
-    if (applied.subcategory) values.push({ key: "subcategory", label: applied.subcategory });
-    if (applied.gender) values.push({ key: "gender", label: `Nem: ${applied.gender}` });
-    if (applied.size) values.push({ key: "size", label: `Méret: ${applied.size}` });
-    if (applied.color) values.push({ key: "color", label: applied.color });
-    if (applied.payment) values.push({ key: "payment", label: paymentLabel(applied.payment) });
-    if (applied.product) values.push({ key: "product", label: applied.product });
-    if (applied.snCod) values.push({ key: "snCod", label: `S/N/COD: ${applied.snCod}` });
-    if (applied.search) values.push({ key: "search", label: `Keresés: ${applied.search}` });
-    if (applied.source !== "all") values.push({ key: "source", label: applied.source === "live" ? "Csak élő" : "Csak történeti" });
+    if (draft.location !== "all") values.push({ key: "location", label: friendlyLocationLabel(draft.location, optionData?.filterOptions.locations.find((item) => item.code === draft.location || item.id === draft.location)?.name) });
+    if (draft.employee) values.push({ key: "employee", label: draft.employee });
+    if (draft.brand) values.push({ key: "brand", label: draft.brand });
+    if (draft.category) values.push({ key: "category", label: draft.category });
+    if (draft.subcategory) values.push({ key: "subcategory", label: draft.subcategory });
+    if (draft.gender) values.push({ key: "gender", label: `Nem: ${draft.gender}` });
+    if (draft.size) values.push({ key: "size", label: `Méret: ${draft.size}` });
+    if (draft.color) values.push({ key: "color", label: draft.color });
+    if (draft.payment) values.push({ key: "payment", label: paymentLabel(draft.payment) });
+    if (draft.product) values.push({ key: "product", label: draft.product });
+    if (draft.snCod) values.push({ key: "snCod", label: `S/N/COD: ${draft.snCod}` });
+    if (draft.search) values.push({ key: "search", label: `Keresés: ${draft.search}` });
+    if (draft.source !== "all") values.push({ key: "source", label: draft.source === "live" ? "Csak élő" : "Csak történeti" });
     return values;
-  }, [applied, data?.filterOptions.locations]);
+  }, [draft, optionData?.filterOptions.locations]);
 
   const summary = data?.summary;
   const comparison = data?.comparisonSummary;
@@ -2572,21 +2692,24 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
 
   const locationOptions = useMemo<SelectOption[]>(() => [
     { value: "all", label: "Minden üzlet" },
-    ...(data?.filterOptions.locations || [])
+    ...(optionData?.filterOptions.locations || [
+      { id: "", code: "main_warehouse", name: "Csíkszereda" },
+      { id: "", code: "magazin_targu_secuiesc", name: "Kézdivásárhely" },
+    ])
       .filter((item) => SALES_STORE_CODES.has(String(item.code || "")))
       .map((item) => ({ value: item.code, label: friendlyLocationLabel(item.code, item.name) })),
-  ], [data?.filterOptions.locations]);
-  const employeeOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden eladó" }, ...(data?.filterOptions.employees || []).map((value) => ({ value, label: value }))], [data?.filterOptions.employees]);
-  const brandOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden márka" }, ...(data?.filterOptions.brands || []).map((value) => ({ value, label: value }))], [data?.filterOptions.brands]);
-  const categoryOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden főkategória" }, ...(data?.filterOptions.categories || []).map((value) => ({ value, label: value }))], [data?.filterOptions.categories]);
-  const subcategoryOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden alkategória" }, ...(data?.filterOptions.subcategories || [])
+  ], [optionData?.filterOptions.locations]);
+  const employeeOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden eladó" }, ...(optionData?.filterOptions.employees || []).map((value) => ({ value, label: value }))], [optionData?.filterOptions.employees]);
+  const brandOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden márka" }, ...(optionData?.filterOptions.brands || []).map((value) => ({ value, label: value }))], [optionData?.filterOptions.brands]);
+  const categoryOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden főkategória" }, ...(optionData?.filterOptions.categories || []).map((value) => ({ value, label: value }))], [optionData?.filterOptions.categories]);
+  const subcategoryOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden alkategória" }, ...(optionData?.filterOptions.subcategories || [])
     .filter((value) => aifCategoryIsChildOf(categorySizeRules, value, draft.category))
-    .map((value) => ({ value, label: value }))], [data?.filterOptions.subcategories, draft.category, categorySizeRules]);
-  const genderOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden nem" }, ...(data?.filterOptions.genders || []).map((value) => ({ value, label: value }))], [data?.filterOptions.genders]);
-  const sizeOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden méret" }, ...aifNarrowAvailableSizeLabels(categorySizeRules, draft.category, draft.subcategory, data?.filterOptions.sizes || [])
-    .map((value) => ({ value, label: value }))], [data?.filterOptions.sizes, draft.category, draft.subcategory, categorySizeRules]);
-  const colorOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden szín" }, ...(data?.filterOptions.colors || []).map((value) => ({ value, label: value }))], [data?.filterOptions.colors]);
-  const paymentOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden fizetési mód" }, ...Array.from(new Map((data?.dimensions.payment || []).map((item) => [item.rawName || item.key, { value: item.rawName || item.key, label: paymentLabel(item.rawName || item.key || item.name) }])).values())], [data?.dimensions.payment]);
+    .map((value) => ({ value, label: value }))], [optionData?.filterOptions.subcategories, draft.category, categorySizeRules]);
+  const genderOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden nem" }, ...(optionData?.filterOptions.genders || []).map((value) => ({ value, label: value }))], [optionData?.filterOptions.genders]);
+  const sizeOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden méret" }, ...aifNarrowAvailableSizeLabels(categorySizeRules, draft.category, draft.subcategory, optionData?.filterOptions.sizes || [])
+    .map((value) => ({ value, label: value }))], [optionData?.filterOptions.sizes, draft.category, draft.subcategory, categorySizeRules]);
+  const colorOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden szín" }, ...(optionData?.filterOptions.colors || []).map((value) => ({ value, label: value }))], [optionData?.filterOptions.colors]);
+  const paymentOptions = useMemo<SelectOption[]>(() => [{ value: "", label: "Minden fizetési mód" }, ...Array.from(new Map((optionData?.dimensions.payment || []).map((item) => [item.rawName || item.key, { value: item.rawName || item.key, label: paymentLabel(item.rawName || item.key || item.name) }])).values())], [optionData?.dimensions.payment]);
 
   const selectedDimensionValue = useMemo(() => {
     if (dimension === "brand") return draft.brand;
@@ -2633,13 +2756,13 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
               <p className="mt-1 text-xs text-white/42">Forgalom, eladók, termékek és időszakok összehasonlítása.</p>
             </div>
             <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-              <span className="hidden rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-[10px] text-white/46 xl:inline-flex xl:items-center xl:gap-2"><Zap size={13} className="text-[#8ee6e2]" />{data?.generatedAt ? `Frissítve: ${dateTime(data.generatedAt)}` : actor}</span>
-              <button type="button" className={primaryButton} onClick={openFinancialNotes}>
+              <span className="hidden rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-[10px] text-white/46 xl:inline-flex xl:items-center xl:gap-2"><Zap size={13} className="text-[#8ee6e2]" />{data?.generatedAt ? `Frissítve: ${dateTime(data.generatedAt)}` : loading ? "Betöltés…" : `Nincs hiteles frissítés · ${actor}`}</span>
+              <button type="button" className={primaryButton} disabled={draftKey !== appliedKey} onClick={openFinancialNotes}>
                 <ReceiptText size={15} />
                 Pénzügyi megjegyzések
                 {financialNotes.length ? <span className="inline-flex min-w-5 items-center justify-center rounded-full border border-white/20 bg-black/10 px-1.5 text-[9px]">{financialNotes.length}</span> : null}
               </button>
-              <button type="button" className={primaryButton} onClick={() => setHistoryOpen(true)}><Database size={15} />Eladási előzmények</button>
+              <button type="button" className={primaryButton} disabled={!optionData} onClick={() => setHistoryOpen(true)}><Database size={15} />Eladási előzmények</button>
               <button type="button" className={neutralButton} onClick={() => void load()} disabled={loading}><RefreshCw size={15} className={loading ? "animate-spin" : ""} />Frissítés</button>
               <button type="button" className={neutralButton} onClick={() => { window.location.hash = "#allin"; }}><Home size={15} />Kezdőlap</button>
             </div>
@@ -2726,8 +2849,26 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
           {activeChips.length ? <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-white/8 pt-3"><span className="mr-1 text-[9px] uppercase tracking-[0.1em] text-white/28">Aktív:</span>{activeChips.map((chip) => <button key={String(chip.key)} type="button" onClick={() => applyPatch({ [chip.key]: chip.key === "location" ? "all" : chip.key === "source" ? "all" : "" } as Partial<FiltersState>)} className="inline-flex h-7 items-center gap-1.5 rounded-full border border-[#7bd7d4]/18 bg-[#2a8d8b]/9 px-2.5 text-[9px] text-[#d7fffd]/72 hover:bg-[#2a8d8b]/18"><span className="max-w-[180px] truncate">{chip.label}</span><X size={10} /></button>)}<button type="button" onClick={clearDrillFilters} className="ml-1 h-7 rounded-full border border-white/10 px-2.5 text-[9px] text-white/42 hover:text-white">Összes törlése</button></div> : null}
         </section>
 
-        {error ? <div className="rounded-2xl border border-rose-300/28 bg-rose-500/13 px-4 py-3 text-sm text-rose-50"><AlertTriangle size={17} className="mr-2 inline" />{error}</div> : null}
+        {loading ? (
+          <section aria-live="polite" className={`${panel} flex min-h-[220px] flex-col items-center justify-center gap-2 p-6 text-center`}>
+            <Loader2 className="animate-spin text-[#8ee6e2]" size={27} />
+            <p className="mt-1 text-sm text-white">Vezetői adatok betöltése…</p>
+            <p className="text-xs text-white/55">{huDate(draft.from)} – {huDate(draft.to)} · Az előző kimutatás nem jelenik meg más időszak alatt.</p>
+          </section>
+        ) : error ? (
+          <section role="alert" className={`${panel} border-rose-300/35 p-5`}>
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div><p className="text-sm font-medium text-rose-100"><AlertTriangle size={18} className="mr-2 inline" />A kimutatás nem tölthető be</p>
+                <p className="mt-2 text-xs text-white/70">{huDate(draft.from)} – {huDate(draft.to)} · {friendlyLocationLabel(draft.location, draft.location === "all" ? "Minden üzlet" : null)}{draft.employee ? ` · ${draft.employee}` : ""}</p>
+                <p className="mt-2 break-words text-xs text-white/80">{error}</p>
+                <p className="mt-2 text-xs text-white/55">Sem régi összegeket, sem helyettesítő nullákat nem jelenítünk meg. Ez nem igazolja az adatok hiányát.</p>
+              </div>
+              <button type="button" className={primaryButton} onClick={() => void load()}><RefreshCw size={15} />Újrapróbálás</button>
+            </div>
+          </section>
+        ) : null}
 
+        {data ? <>
         <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4 2xl:grid-cols-4">
           <MetricCard title="Forgalom" value={money(summary?.revenue)} comparison={money(comparison?.revenue)} delta={delta?.revenue} icon={CircleDollarSign} hint={`${money(summary?.liveRevenue)} élő • ${money(summary?.historyRevenue)} történeti`} active={chartMetric === "revenue"} onClick={() => setChartMetric("revenue")} comparisonAvailable={comparisonAvailable} />
           <MetricCard title="Profit érték" value={money(summary?.grossProfit)} comparison={money(comparison?.grossProfit)} delta={delta?.grossProfit} icon={TrendingUp} hint="Kedvezmény után: nettó eladás − vételár" active={chartMetric === "grossProfit"} onClick={() => setChartMetric("grossProfit")} warning={numberValue(summary?.costCoveragePercent) < 99 ? `A vizsgált forgalom vételár-lefedettsége ${percentage(summary?.costCoveragePercent)}. A hiányzó költségadatok miatt a profit becslés.` : undefined} comparisonAvailable={comparisonAvailable} />
@@ -2749,7 +2890,8 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
           </div>
           {voucherError ? (
             <p role="alert" className="mt-3 rounded-xl border border-rose-300/25 bg-rose-500/10 p-3 text-xs text-rose-50">{voucherError} • Nem írunk nullát a hiányzó auditadat helyére.</p>
-          ) : voucherReport ? (
+          ) : null}
+          {voucherReport ? (
             <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
               {[
                 {name:"Értékesített utalvány",value:voucherReport.issuedTotal,previous:voucherCompare?.issuedTotal,info:`${voucherReport.issuedCount} aktiválás · új pénz`},
@@ -2761,11 +2903,11 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
               ].map(item => <div key={item.name} className="min-w-0 rounded-xl border border-white/10 bg-[#293548] px-3 py-3">
                 <p className="text-[9px] uppercase tracking-[0.08em] text-white/46">{item.name}</p>
                 <p className="mt-2 truncate text-[17px] tabular-nums text-white" title={money(item.value)}>{money(item.value)}</p>
-                <p className="mt-1 truncate text-[9px] text-white/40" title={item.previous===undefined?"":"Előző év: "+money(item.previous)}>{item.previous===undefined?"Előző év: nincs adat":"Előző év: "+money(item.previous)}</p>
+                <p className="mt-1 truncate text-[9px] text-white/40" title={item.previous===undefined?"":"Előző év: "+money(item.previous)}>{item.previous===undefined?(voucherLoading?"Előző év: betöltés…":"Előző év: nem elérhető"):"Előző év: "+money(item.previous)}</p>
                 <p className="mt-1.5 text-[9px] leading-4 text-white/48">{item.info}</p>
               </div>)}
             </div>
-          ) : <p className="mt-3 text-xs text-white/50">Utalványadatok ellenőrzése…</p>}
+          ) : voucherLoading ? <p className="mt-3 text-xs text-white/50">Utalványadatok ellenőrzése…</p> : null}
           <p className="mt-3 text-[10px] leading-5 text-white/45">Az utalvány eladása pénzbevétel és utalványkötelezettség, nem új árueladás. A beváltás a megvásárolt áru teljes forgalmában már szerepel, új pénzbevételnek nem számít. A kártyás és készpénzes ráfizetést az eredeti eladás rögzíti. Csak az időszak, az üzlet és az eladó szűri az utalványeseményeket; a fennálló egyenlegre az eladószűrő nem hat.</p>
         </section>
 
@@ -2785,10 +2927,11 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
           <Heatmap heatmap={data?.heatmap || { months: [], rows: [] }} metric={heatmapMetric} comparisonAvailable={comparisonAvailable} onCellClick={(employee, month) => { if (!month.currentStart || !month.currentEnd) return; applyPatch({ employee, from: month.currentStart, to: month.currentEnd }); }} />
         </section>
 
-        <DetailsTable rows={data?.details || []} onOpen={setDetailTarget} />
+        <DetailsTable rows={data.details || []} onOpen={setDetailTarget} />
+        </> : null}
       </div>
 
-      <DetailDrawer item={detailTarget} onClose={() => setDetailTarget(null)} />
+      <DetailDrawer item={data ? detailTarget : null} onClose={() => setDetailTarget(null)} />
       <FinancialNotesModal
         open={financialNotesOpen}
         loading={financialNotesLoading}
@@ -2799,9 +2942,9 @@ export default function AllInSalesCommandCenter({ actor = "ADMIN" }: { actor?: s
         onClose={() => setFinancialNotesOpen(false)}
         onReload={() => void loadFinancialNotes()}
       />
-      <HistoryModal open={historyOpen} onClose={() => setHistoryOpen(false)} data={data} onChanged={load} />
+      <HistoryModal open={historyOpen} onClose={() => setHistoryOpen(false)} data={optionData} onChanged={load} />
 
-      {loading ? <div className="fixed inset-0 z-[900] grid place-items-center bg-slate-950/28 backdrop-blur-[2px]"><div className="flex items-center gap-3 rounded-2xl border border-[#7bd7d4]/24 bg-[#142033] px-5 py-4 text-sm text-white shadow-2xl"><Loader2 className="animate-spin text-[#8ee6e2]" size={22} />Vezetői adatok betöltése...</div></div> : null}
+
     </main>
   );
 }
