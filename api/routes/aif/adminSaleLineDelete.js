@@ -379,7 +379,10 @@ async function reconcileCustomerAllocationsForSale(client, {
 // mivel regies/hibas sorrekonstrukcio eseten csak az egyik maradhat meg.
 // A vizsgalat az eredeti sale-row FOR UPDATE zar utan, a KESZLET/PENZUGY
 // barmilyen modositasa elott fut. A penzugyi feature flagtol fuggetlen.
-async function assertAdminSaleHasNoVoucherFunding(client, saleId) {
+async function assertAdminSaleHasNoVoucherFunding(client, saleId, saleRaw) {
+  if (saleRaw?.paymentMethod === "cash_card" || saleRaw?.cashCardPayment) {
+    throw Object.assign(new Error("Megosztott készpénz + kártya fizetésű bizonylat. A törlés előtt külön pénzügyi egyeztetés szükséges; a készlet és a fizetés változatlan."), {statusCode:409,code:"cash_card_sale_line_delete_requires_review"});
+  }
   const funding = await client.query(
     `SELECT
        EXISTS (
@@ -389,10 +392,15 @@ async function assertAdminSaleHasNoVoucherFunding(client, saleId) {
        EXISTS (
          SELECT 1 FROM aif_gift_voucher_transactions t
          WHERE t.sale_id=$1 AND t.kind='redeem'
-       ) AS voucher_ledger_exists`,
+        ) AS voucher_ledger_exists,
+       EXISTS (SELECT 1 FROM aif_shop_sale_payments p
+         WHERE p.sale_id=$1 AND p.raw->>'cashCardPayment'='true') AS cash_card_payment_exists`,
     [saleId],
   );
   const info = funding.rows[0] || {};
+  if (info.cash_card_payment_exists) {
+    throw Object.assign(new Error("Megosztott készpénz + kártya fizetésű bizonylat. A törlés előtt külön pénzügyi egyeztetés szükséges; a készlet és a fizetés változatlan."), {statusCode:409,code:"cash_card_sale_line_delete_requires_review"});
+  }
   if (info.voucher_payment_exists || info.voucher_ledger_exists) {
     const error = new Error(
       'Ez a vásárlás ajándékutalvánnyal is ki lett fizetve. ' +
@@ -439,7 +447,7 @@ function buildRouteHandler({ pool }) {
         `SELECT
            sl.*,
            s.sale_number, s.location_id, s.customer_id, s.status AS sale_status,
-           s.sale_type, s.payment_status, s.subtotal AS sale_subtotal,
+           s.sale_type, s.payment_status, s.raw AS sale_raw, s.subtotal AS sale_subtotal,
            s.discount_total AS sale_discount_total, s.total AS sale_total,
            s.paid_total AS sale_paid_total, s.balance_due AS sale_balance_due,
            l.code AS location_code, l.name AS location_name
@@ -462,7 +470,7 @@ function buildRouteHandler({ pool }) {
       // Fontos: ez a vedelmi pont minden torlesi modot lefed.
       // A torles utani payment-reconcile a voucher fizetest is levagna,
       // az eredeti voucher-tranzakciot es egyenleget azonban NEM irna vissza.
-      await assertAdminSaleHasNoVoucherFunding(client, line.sale_id);
+      await assertAdminSaleHasNoVoucherFunding(client, line.sale_id, line.sale_raw);
       const actor = actorFrom(req);
       let restoredQty = 0;
       let stockRestoreEvidence = null;

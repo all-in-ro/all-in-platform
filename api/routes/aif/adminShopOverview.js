@@ -1,5 +1,6 @@
 import { creditSettlementStatisticsJoins } from "./creditSettlementStatistics.js";
 import express from "express";
+import { aifCashCardAggregateSql } from "./cashCardPayment.js";
 
 
 // AIF_ADMIN_HISTORICAL_CREDIT_20261022
@@ -160,7 +161,7 @@ export default function createAifAdminShopOverviewRouter(deps) {
       // A Fizetés szűrő egyszerre tud fizetési állapotra (paid/partial/unpaid/credit)
       // és konkrét fizetési módra (cash/card/bank_transfer) szűrni.
       const paymentFilter = normCode(req.query.paymentStatus || req.query.payment_status);
-      const paymentMethod = ["cash", "card", "bank_transfer"].includes(paymentFilter)
+      const paymentMethod = ["cash", "card", "bank_transfer", "cash_card"].includes(paymentFilter)
         ? paymentFilter
         : "";
       const paymentStatus = paymentMethod ? "" : paymentFilter;
@@ -293,16 +294,20 @@ export default function createAifAdminShopOverviewRouter(deps) {
           if (paymentStatus === "paid") where.push(`s.sale_type<>'credit'`);
         }
         if (paymentMethod) {
-          // A későbbi hitelrendezés nem változtatja meg az eredeti elvitel módját.
+          // A megosztott bizonylat külön kohorsz: a termék, kedvezmény és
+          // profit egyszer számít, a pénz mindkét tényleges módban megmarad.
           where.push(`s.sale_type<>'credit'`);
-          const p = push(paymentMethod);
-          where.push(`EXISTS (
-            SELECT 1
-            FROM aif_shop_sale_payments pmf
-            WHERE pmf.sale_id=s.id
-              AND pmf.method=${p}
-              AND abs(COALESCE(pmf.amount,0)) > 0
-          )`);
+          if (paymentMethod === "cash_card") {
+            where.push(`s.raw->>'paymentMethod'='cash_card'`);
+          } else {
+            const p = push(paymentMethod);
+            where.push(`COALESCE(s.raw->>'paymentMethod','')<>'cash_card'`);
+            where.push(`EXISTS (
+              SELECT 1 FROM aif_shop_sale_payments pmf
+              WHERE pmf.sale_id=s.id AND pmf.method=${p}
+                AND abs(COALESCE(pmf.amount,0)) > 0
+            )`);
+          }
         }
         if (saleType) {
           const p = push(saleType);
@@ -388,8 +393,13 @@ export default function createAifAdminShopOverviewRouter(deps) {
           where.push(`s.payment_status=${pStatus}`);
         }
         if (paymentMethod) {
-          const pMethod = push(paymentMethod);
-          where.push(`p.method=${pMethod}`);
+          if (paymentMethod === "cash_card") {
+            where.push(`s.raw->>'paymentMethod'='cash_card' AND p.customer_payment_id IS NULL AND p.method IN ('cash','card')`);
+          } else {
+            const pMethod = push(paymentMethod);
+            where.push(`p.method=${pMethod}`);
+            where.push(`COALESCE(s.raw->>'paymentMethod','')<>'cash_card'`);
+          }
         }
         if (saleType) {
           const pSaleType = push(saleType);
@@ -492,7 +502,8 @@ export default function createAifAdminShopOverviewRouter(deps) {
           where.push(`e.actor=${p}`);
         }
         if (paymentStatus && paymentStatus !== "paid") where.push(`1=0`);
-        if (paymentMethod) {
+        if (paymentMethod === "cash_card") where.push(`1=0`);
+        else if (paymentMethod) {
           const p = push(paymentMethod);
           where.push(`(
             e.settlement_method=${p}
@@ -994,16 +1005,20 @@ export default function createAifAdminShopOverviewRouter(deps) {
           if (paymentStatus === "paid") where.push(`s.sale_type<>'credit'`);
         }
         if (paymentMethod) {
-          // A későbbi hitelrendezés nem változtatja meg az eredeti elvitel módját.
+          // A megosztott bizonylat külön kohorsz: a termék, kedvezmény és
+          // profit egyszer számít, a pénz mindkét tényleges módban megmarad.
           where.push(`s.sale_type<>'credit'`);
-          const p = push(paymentMethod);
-          where.push(`EXISTS (
-            SELECT 1
-            FROM aif_shop_sale_payments pmf
-            WHERE pmf.sale_id=s.id
-              AND pmf.method=${p}
-              AND abs(COALESCE(pmf.amount,0)) > 0
-          )`);
+          if (paymentMethod === "cash_card") {
+            where.push(`s.raw->>'paymentMethod'='cash_card'`);
+          } else {
+            const p = push(paymentMethod);
+            where.push(`COALESCE(s.raw->>'paymentMethod','')<>'cash_card'`);
+            where.push(`EXISTS (
+              SELECT 1 FROM aif_shop_sale_payments pmf
+              WHERE pmf.sale_id=s.id AND pmf.method=${p}
+                AND abs(COALESCE(pmf.amount,0)) > 0
+            )`);
+          }
         }
         if (saleType) {
           const p = push(saleType);
@@ -1072,8 +1087,13 @@ export default function createAifAdminShopOverviewRouter(deps) {
           where.push(`s.payment_status=${pStatus}`);
         }
         if (paymentMethod) {
-          const pMethod = push(paymentMethod);
-          where.push(`p.method=${pMethod}`);
+          if (paymentMethod === "cash_card") {
+            where.push(`s.raw->>'paymentMethod'='cash_card' AND p.customer_payment_id IS NULL AND p.method IN ('cash','card')`);
+          } else {
+            const pMethod = push(paymentMethod);
+            where.push(`p.method=${pMethod}`);
+            where.push(`COALESCE(s.raw->>'paymentMethod','')<>'cash_card'`);
+          }
         }
         if (saleType) {
           const pSaleType = push(saleType);
@@ -1395,6 +1415,10 @@ export default function createAifAdminShopOverviewRouter(deps) {
                NULLIF(s.raw->>'paymentMethod',''),
                NULLIF(s.raw->>'payment_method','')
              ) AS payment_method,
+             (COALESCE(s.raw->>'paymentMethod','')='cash_card') AS cash_card_receipt,
+             CASE WHEN s.raw->>'paymentMethod'='cash_card' THEN (
+               SELECT ${aifCashCardAggregateSql("pm")} FROM aif_shop_sale_payments pm WHERE pm.sale_id=s.id
+             ) ELSE NULL END AS cash_card_payment,
              s.subtotal, s.discount_total, s.total, s.paid_total, s.balance_due,
              totals.item_count, totals.line_count,
              COALESCE(NULLIF(sl.product_title,''), NULLIF(sl.product_code,''), 'Ismeretlen termék') AS product_title,
@@ -2320,7 +2344,8 @@ export default function createAifAdminShopOverviewRouter(deps) {
         customerPhone: row.customer_phone,
         status: row.status,
         paymentStatus: row.payment_status,
-        paymentMethod: row.payment_method || row.settlement_method || null,
+        paymentMethod: row.cash_card_payment ? "cash_card" : row.cash_card_receipt ? "mixed" : row.payment_method || row.settlement_method || null,
+        cashCardPayment: row.cash_card_payment || null,
         saleType: row.sale_type,
         subtotal: aifNumber(row.subtotal),
         discountTotal: aifNumber(row.discount_total),
@@ -2366,7 +2391,7 @@ export default function createAifAdminShopOverviewRouter(deps) {
       const historyLinesById = new Map(currentCreditHistory.productLines.map((l) => [String(l.line_id), l]));
       const mapCurrentSaleRow = (row) => {
         if (String(row.sale_type || '') !== 'credit') {
-          return mapRecentRow({ ...row, record_type: 'sale', deletable: true });
+          return mapRecentRow({ ...row, record_type: 'sale', deletable: !row.cash_card_receipt && !row.cash_card_payment });
         }
         const h = historyLinesById.get(String(row.line_id));
         const hs = historySalesById.get(String(row.sale_id));

@@ -4,6 +4,7 @@
 // use the linked product's actual subcategory (Hungarian, then Romanian).
 // Missing subcategories remain blank; no inference from title, code or brand.
 import express from 'express';
+import { aifReadCashCardPayment, aifAllocateCashCardToLines } from './cashCardPayment.js';
 import { buildAifDailyAuditXlsx } from './shopAuditXlsxWriter.js';
 import { ensureAifVoucherFinanceSchema } from '../vouchers.js';
 
@@ -129,7 +130,7 @@ async function loadPeriod(client, args) {
     WHERE s.location_id=$1 AND s.status='completed' AND ${dayFilter('s.sold_at')}
     ORDER BY s.sold_at, s.sale_number, sl.line_no,sl.id LIMIT 50001`;
   const paymentsQuery = `
-    SELECT p.id::text AS id,p.sale_id::text AS sale_id,p.method,p.amount,p.paid_at,p.actor,
+    SELECT p.id::text AS id,p.sale_id::text AS sale_id,p.method,p.amount,p.paid_at,p.actor,p.raw,
       COALESCE(NULLIF(p.actor,''),s.actor) AS effective_payment_actor,
       s.sale_number,s.sold_at AS original_sold_at,s.sale_type,s.customer_name,
       ((p.paid_at AT TIME ZONE 'Europe/Bucharest')::date =
@@ -318,13 +319,15 @@ function excelEntries(data, employee = null) {
   for(const [saleId,lines] of salesById) {
     const sale=lines[0];
     const paid=(paymentGroups.get(saleId)||[]).filter(p=>p.sold_this_day);
-    const methods=[...new Set(paid.map(p=>methodName(p.method)))].join(' + ');
+    const cashCardPayment=aifReadCashCardPayment(paid);
+    const splitAllocations=cashCardPayment?aifAllocateCashCardToLines(cashCardPayment,lines.map(line=>line.line_total)):null;
+    const methods=cashCardPayment?'Készpénz + Kártya':[...new Set(paid.map(p=>methodName(p.method)))].join(' + ');
     // Distribute actual receipts in integer bani. Goods ownership and payment
     // attribution are independent: the two people may genuinely be different.
     const paidByLine=lines.map(()=>({}));
     const paidByLineAndActor=lines.map(()=>new Map());
     for(const payment of paid){
-      const split=distributeMoney(payment.amount,lines.map(line=>Number(line.line_total||0)));
+      const split=splitAllocations ? splitAllocations.map(line=>line[payment.method]) : distributeMoney(payment.amount,lines.map(line=>Number(line.line_total||0)));
       split.forEach((amount,index)=>{
         const line=lines[index];
         const key=totalMethod(text(payment.method));
@@ -364,6 +367,7 @@ function excelEntries(data, employee = null) {
       const productCode=aifAuditProductCode({supplierProductCode:r.export_supplier_product_code,
         modelCode:r.export_model_code,saleProductCode:r.export_product_code,brand:r.brand_name});
       const noteParts=[credit?'Az eredeti eladás készletcsökkenése. Későbbi befizetés nem új eladás.':''];
+      if(cashCardPayment)noteParts.push(`Bizonylat: KP ${cashCardPayment.cash.toFixed(2)} + kártya ${cashCardPayment.card.toFixed(2)} RON. Terméksori arányos riportbontás: KP ${splitAllocations[i].cash.toFixed(2)} + kártya ${splitAllocations[i].card.toFixed(2)} RON; a bizonylat összege nem soronként összeadandó.`);
       if(saleFrom)noteParts.push(`Eladói terméksor-átvezetés: ${saleFrom} → ${goodsActor}; jóváhagyva: ${bookDateTime(r.transfer_decided_at)}; ${text(r.transfer_reason)?`indok: ${text(r.transfer_reason)}; `:''}az eredeti bizonylat és a raktármozgás nem módosult.`);
       if(moneyFrom)noteParts.push(`Csak pénzügyi elszámolási átvezetés: ${moneyFrom} → ${r.money_to_actor}; jóváhagyva: ${bookDateTime(r.money_decided_at)}; ${text(r.money_reason)?`indok: ${text(r.money_reason)}; `:''}az eredeti pénzbevétel, bizonylat, készlet és kassza változatlan.`);
       if(goodsVisible){

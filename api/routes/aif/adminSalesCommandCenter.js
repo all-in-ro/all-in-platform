@@ -1,5 +1,6 @@
 import { creditSettlementStatisticsJoins } from "./creditSettlementStatistics.js";
 import express from "express";
+import { aifCashCardAggregateSql } from "./cashCardPayment.js";
 import { createHash } from "node:crypto";
 
 /**
@@ -616,6 +617,7 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
         true AS net_covered,
         CASE
           WHEN s.sale_type='credit' THEN 'credit'
+          WHEN pay.cash_card_payment IS NOT NULL AND s.raw->>'paymentMethod'='cash_card' THEN 'cash_card'
           ELSE COALESCE(NULLIF(pay.method,''),'mixed')
         END AS payment_method,
         'line'::text AS source_granularity,
@@ -632,7 +634,8 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
       LEFT JOIN aif_categories cat ON cat.id=m.category_id
       LEFT JOIN aif_categories subc ON subc.id=m.subcategory_id
       LEFT JOIN LATERAL (
-        SELECT CASE WHEN count(DISTINCT p.method)=1 THEN min(p.method) ELSE 'mixed' END AS method
+        SELECT CASE WHEN count(DISTINCT p.method)=1 THEN min(p.method) ELSE 'mixed' END AS method,
+          ${aifCashCardAggregateSql('p')} AS cash_card_payment
         FROM aif_shop_sale_payments p
         WHERE p.sale_id=s.id
       ) pay ON true
@@ -972,7 +975,8 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
     }
     if (text(filters.payment)) {
       const p = push(text(filters.payment));
-      where.push(`lower(COALESCE(f.payment_method,''))=lower(${p})`);
+      where.push(`(lower(COALESCE(f.payment_method,''))=lower(${p})
+          OR (lower(${p})='mixed' AND f.payment_method='cash_card'))`);
     }
     if (text(filters.product)) {
       const p = push(`%${text(filters.product)}%`);
@@ -1604,6 +1608,7 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
                 ? (() => {
                   const rawPayment = text(row.name).toLowerCase();
                   if (rawPayment === "exchange") return "Csere";
+                  if (rawPayment === "cash_card") return "Készpénz + Kártya";
                   if (rawPayment === "mixed") return "Vegyes";
                   if (rawPayment === "cash") return "Készpénz";
                   if (rawPayment === "card") return "Bankkártya";

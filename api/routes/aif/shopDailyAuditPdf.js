@@ -1,4 +1,5 @@
 import express from 'express';
+import { aifReadCashCardPayment } from './cashCardPayment.js';
 import PDFDocument from 'pdfkit';
 import fs from 'node:fs';
 import { ensureAifVoucherFinanceSchema } from '../vouchers.js';
@@ -335,6 +336,10 @@ export function writeShopDailyAuditPdf(doc, report) {
     const details = [];
     if (item?.color_name) details.push(`Szín: ${String(item.color_name).trim()}`);
     if (item?.size) details.push(`Méret: ${String(item.size).trim()}`);
+    if (item?.cash_card_payment) {
+      const split=item.cash_card_payment;
+      details.push(item.cash_card_first_line ? `Bizonylat fizetése: KP ${fmt(split.cash)} + kártya ${fmt(split.card)} RON` : 'Készpénz + Kártya (közös bizonylat)');
+    }
     const identification = aifAuditIdentity(item);
     if (identification) details.push(identification);
     if (item?.sn_cod) details.push(`S/N: ${String(item.sn_cod).trim()}`);
@@ -1022,6 +1027,17 @@ export async function loadShopDailyAudit({client,location,date,employee=null,han
       left-=portion;return portion/100;
     });
   };
+  // Direct checkout payments are separate rows; these receipt-level annotations
+  // never feed the goods quantity, discount or revenue calculations.
+  const directPaymentsBySale=new Map();
+  for(const p of normalReceipts.rows){
+    const key=String(p.sale_id);if(!directPaymentsBySale.has(key))directPaymentsBySale.set(key,[]);
+    directPaymentsBySale.get(key).push(p);
+  }
+  for(const [key,lines] of saleLines){
+    const split=aifReadCashCardPayment(directPaymentsBySale.get(key));
+    if(split)lines.forEach((line,i)=>{line.cash_card_payment=split;line.cash_card_first_line=i===0;});
+  }
   const attributedReceipts=[];
   for(const receipt of normalReceipts.rows){
     const lines=saleLines.get(String(receipt.sale_id))||[];
