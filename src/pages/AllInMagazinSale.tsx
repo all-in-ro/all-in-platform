@@ -48,6 +48,7 @@ import {
   type AifShopCustomer,
   type AifShopSaleCatalogItem,
   type AifShopSalePaymentMethod,
+  type AifCashCardPayment,
   type AifShopSaleResult,
 } from "../lib/aif/api";
 import { useAifCategorySizeRules, aifCategoryIsChildOf, aifMatchesCategory, aifSizeTypesForCategory, aifSizeMatchesType, aifSizeKey, aifHasConfiguredSizeLink, aifFallbackSizeLabels } from "../lib/aif/subcategorySizeFilters";
@@ -264,6 +265,97 @@ function saleErrorDialogFrom(caught: unknown): SaleErrorDialog {
   };
 }
 
+// AIF_CASH_CARD_PAYMENT_20261202
+// Separate the entered value from the calculated complement. No float addition
+// or independently rounded second amount can change the total.
+function splitInputBani(value: string) {
+  const raw = value.trim().replace(",", ".");
+  if (!/^\d+(?:\.\d{0,2})?$/.test(raw)) return null;
+  const [whole, fraction = ""] = raw.split(".");
+  const n = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+function validCashCardPayment(split: AifCashCardPayment | null, total: number) {
+  if (!split) return false;
+  const cash = splitInputBani(String(split.cash)), card = splitInputBani(String(split.card));
+  return cash !== null && card !== null && cash > 0 && card > 0 && cash + card === Math.round(total * 100);
+}
+function CashCardPaymentDialog({ total, initial, onConfirm, onClose, onSingle }: {
+  total: number; initial: AifCashCardPayment | null;
+  onConfirm: (split: AifCashCardPayment) => void; onClose: () => void;
+  onSingle: (method: "cash" | "card") => void;
+}) {
+  const [edited, setEdited] = useState<"cash" | "card">("cash");
+  const [value, setValue] = useState(initial ? initial.cash.toFixed(2).replace(".", ",") : "");
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLFormElement | null>(null);
+  const totalBani = Math.round(total * 100);
+  const entered = splitInputBani(value);
+  const remaining = entered !== null && entered <= totalBani ? totalBani - entered : null;
+  const cash = edited === "cash" ? entered : remaining;
+  const card = edited === "card" ? entered : remaining;
+  const valid = cash !== null && card !== null && cash > 0 && card > 0 && cash + card === totalBani;
+  const amountText = (n: number | null) => n === null ? "" : (n / 100).toFixed(2).replace(".", ",");
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    inputRef.current?.focus(); inputRef.current?.select();
+    const trap = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || !dialogRef.current) return;
+      const nodes = Array.from(dialogRef.current.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'));
+      if (!nodes.length) return;
+      const first=nodes[0], last=nodes[nodes.length-1];
+      if (event.shiftKey && document.activeElement === first) {event.preventDefault(); last.focus();}
+      if (!event.shiftKey && document.activeElement === last) {event.preventDefault(); first.focus();}
+    };
+    window.addEventListener("keydown",trap,true);
+    return () => {window.removeEventListener("keydown",trap,true);document.body.style.overflow=overflow;before?.focus();};
+  }, []);
+  return createPortal(
+    <div className="fixed inset-0 z-[16000] flex items-center justify-center bg-[#111827]/80 p-4 backdrop-blur-md" onMouseDown={event=>{if(event.target===event.currentTarget)onClose();}}>
+      <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="Megosztott fizetés" onSubmit={event=>{event.preventDefault();if(valid)onConfirm({cash:cash/100,card:card/100});}}
+        className="max-h-[92dvh] w-full max-w-[500px] overflow-y-auto rounded-[26px] border border-[#9be9e5]/45 bg-[#303a4c] text-white shadow-[0_35px_110px_rgba(0,0,0,0.65)]">
+        <header className="flex items-center gap-3 border-b border-white/12 bg-gradient-to-r from-[#224e59] via-[#27656b] to-[#2a8d8b] px-5 py-4">
+          <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center gap-0.5 rounded-xl border border-white/25 bg-black/10"><Banknote size={16}/><CreditCard size={16}/></span>
+          <div className="min-w-0 flex-1"><p className="text-[9px] uppercase tracking-[0.16em] text-white/60">Fizetési mód</p><h2 className="text-lg">Készpénz + Kártya</h2></div>
+          <button type="button" onClick={onClose} aria-label="Bezárás" className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/22 bg-black/10 hover:bg-white/10"><X size={17}/></button>
+        </header>
+        <div className="space-y-4 p-5">
+          <div className="text-center"><p className="text-xs text-white/55">Fizetendő összeg</p><p className="mt-1 text-[32px] leading-tight tabular-nums text-[#d7fffd]">{formatMoney(total)}</p></div>
+          <div className="grid grid-cols-2 gap-3">
+            {(["cash","card"] as const).map(method=>{
+              const isCash=method==="cash", Icon=isCash?Banknote:CreditCard;
+              return <label key={method} className={`min-w-0 rounded-2xl border p-3 ${isCash?"border-[#8ce7e2]/35 bg-[#244f55]":"border-[#9bc8ff]/35 bg-[#294361]"}`}>
+                <span className="flex items-center gap-1.5 text-xs"><Icon size={16} className={isCash?"text-[#8ce7e2]":"text-[#9bc8ff]"}/>{isCash?"Készpénz":"Bankkártya"}</span>
+                <div className="mt-3 flex items-center gap-1 rounded-xl border border-white/18 bg-[#202d3f] px-2.5 focus-within:border-[#a4efeb]/70">
+                  <input ref={isCash?inputRef:undefined} type="text" inputMode="decimal" aria-label={isCash?"Készpénz összege":"Bankkártya összege"}
+                    value={edited===method?value:amountText(isCash?cash:card)} placeholder="0,00" autoComplete="off" onFocus={event=>event.target.select()}
+                    onChange={event=>{setEdited(method);setValue(event.target.value);}}
+                    className="h-12 w-full min-w-0 bg-transparent text-right text-xl tabular-nums text-white outline-none"/>
+                  <span className="text-[10px] text-white/45">RON</span>
+                </div>
+              </label>;
+            })}
+          </div>
+          <div className="flex h-2 overflow-hidden rounded-full bg-[#263448]">
+            <div className="bg-[#2a9d94]" style={{width:valid?`${cash/totalBani*100}%`:"0%"}}/><div className="bg-[#3978b9]" style={{width:valid?`${card/totalBani*100}%`:"0%"}}/>
+          </div>
+          <p role="status" className={`text-center text-xs ${valid?"text-[#bff8f5]":"text-white/60"}`}>{valid?"A fizetendő összeg egyezik.":"Írd be bármelyik összeget. A másikat a rendszer számolja ki."}</p>
+          {value.trim() && !valid ? <p className="text-center text-xs text-rose-200">Mindkét rész legyen pozitív, legfeljebb két tizedessel.</p>:null}
+          <div className="grid grid-cols-2 gap-2 text-[11px] text-white/68">
+            <button type="button" onClick={()=>onSingle("cash")} className="rounded-lg border border-white/12 py-2 hover:bg-white/8">Csak készpénz</button>
+            <button type="button" onClick={()=>onSingle("card")} className="rounded-lg border border-white/12 py-2 hover:bg-white/8">Csak kártya</button>
+          </div>
+        </div>
+        <footer className="flex gap-2 border-t border-white/12 bg-[#293548] px-5 py-4">
+          <button type="button" onClick={onClose} className="h-11 rounded-xl border border-white/18 px-4 text-sm hover:bg-white/8">Mégse</button>
+          <button type="submit" disabled={!valid} className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-[#a4efeb]/50 bg-[#108D8B] text-sm hover:bg-[#259b98] disabled:opacity-40"><CheckCircle2 size={17}/> Jóváhagyás</button>
+        </footer>
+      </form>
+    </div>,document.body);
+}
+
 export default function AllInMagazinSale({
   locationCode,
   locationName,
@@ -303,7 +395,11 @@ export default function AllInMagazinSale({
       return [];
     }
   });
-  const [paymentMethod, setPaymentMethod] = useState<AifShopSalePaymentMethod>("cash");
+  const [paymentMethod, setPaymentMethod] = useState<AifShopSalePaymentMethod | "cash_card">("cash");
+  const [paymentExplicit, setPaymentExplicit] = useState(false);
+  const [cashCardPayment, setCashCardPayment] = useState<AifCashCardPayment | null>(null);
+  const [splitOpen, setSplitOpen] = useState(false);
+  const splitPreviousMethod = useRef<"cash" | "card">("cash");
   const [voucherScan, setVoucherScan] = useState("");
   const [voucherInfo, setVoucherInfo] = useState<SaleVoucherInfo | null>(null);
   const [voucherAmountText, setVoucherAmountText] = useState("");
@@ -363,6 +459,16 @@ export default function AllInMagazinSale({
     if (!cart.length && extraDiscountInput) setExtraDiscountInput("");
   }, [cart.length, extraDiscountInput]);
 
+  // Do not carry a previous customer's split into a new, same-price basket.
+  useEffect(() => {
+    if (cart.length === 0) {
+      setCashCardPayment(null);
+      setSplitOpen(false);
+      setPaymentExplicit(false);
+      setPaymentMethod(method => method === "cash_card" ? "cash" : method);
+    }
+  }, [cart.length]);
+
   useEffect(() => {
     cancelAutomaticLookup();
     searchRequestIdRef.current += 1;
@@ -372,6 +478,7 @@ export default function AllInMagazinSale({
     setHasSearched(false);
     setExtraDiscountInput("");
     setVoucherScan("");setVoucherInfo(null);setVoucherAmountText("");setVoucherError("");
+    setCashCardPayment(null);setSplitOpen(false);setPaymentMethod("cash");setPaymentExplicit(false);
     voucherCheckIdRef.current += 1;
     window.setTimeout(() => searchInputRef.current?.focus(), 0);
   }, [locationCode]);
@@ -380,7 +487,7 @@ export default function AllInMagazinSale({
     cancelAutomaticLookup();
     const value = query.trim();
     const looksLikeScannedCode = value.length >= 8 && !/\s/.test(value);
-    if (!looksLikeScannedCode || customerModalOpen || discountEditor || administrationAccessOpen) return;
+    if (!looksLikeScannedCode || customerModalOpen || discountEditor || administrationAccessOpen || splitOpen) return;
 
     automaticLookupTimerRef.current = window.setTimeout(() => {
       automaticLookupTimerRef.current = null;
@@ -388,10 +495,11 @@ export default function AllInMagazinSale({
     }, 180);
 
     return () => cancelAutomaticLookup();
-  }, [administrationAccessOpen, customerModalOpen, discountEditor, locationCode, query]);
+  }, [administrationAccessOpen, customerModalOpen, discountEditor, locationCode, query, splitOpen]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (splitOpen) { if (event.key === "Escape") {event.preventDefault();closeSplitPayment();} return; }
       if (event.key === "Escape") {
         if (saleErrorDialog) {
           setSaleErrorDialog(null);
@@ -425,7 +533,7 @@ export default function AllInMagazinSale({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [administrationAccessOpen, customerModalOpen, discountEditor, homeHash, saleErrorDialog, success]);
+  }, [administrationAccessOpen, customerModalOpen, discountEditor, homeHash, saleErrorDialog, success, splitOpen, cashCardPayment]);
 
   useEffect(() => {
     if (!customerModalOpen && !discountEditor && !administrationAccessOpen && !saleErrorDialog) return;
@@ -533,6 +641,7 @@ export default function AllInMagazinSale({
     voucherDesiredAmount>voucherBalance+0.005 || voucherDesiredAmount>total+0.005));
   const voucherUsed = voucherInfo && !voucherAmountInvalid ? roundMoney(voucherDesiredAmount) : 0;
   const cashRemaining = roundMoney(Math.max(0,total-voucherUsed));
+  const splitReady = paymentMethod !== "cash_card" || (!voucherInfo && !voucherScan.trim() && validCashCardPayment(cashCardPayment,total));
   const itemCount = cart.reduce((sum, line) => sum + line.quantity, 0);
   const selectedQuickDiscount = useMemo(() => {
     if (!cart.length) return null;
@@ -936,11 +1045,47 @@ export default function AllInMagazinSale({
     }
   }
 
+  function closeSplitPayment() {
+    setSplitOpen(false);
+    if (!cashCardPayment) {setPaymentMethod(splitPreviousMethod.current);setPaymentExplicit(true);}
+  }
+  function selectSinglePayment(method: AifShopSalePaymentMethod) {
+    if (paymentMethod !== method || cashCardPayment) invalidateRequestKey();
+    setCashCardPayment(null);setSplitOpen(false);setPaymentMethod(method);setPaymentExplicit(true);setError("");
+    if (method === "credit" && !selectedCustomer) openCustomerModal("search");
+  }
+  function choosePayment(method: AifShopSalePaymentMethod) {
+    if (saleSubmittingRef.current || (voucherInfo && method === "credit")) return;
+    if (paymentMethod === "cash_card" && (method === "cash" || method === "card")) {
+      selectSinglePayment(method === "cash" ? "card" : "cash");return;
+    }
+    const secondTender = paymentExplicit && ((paymentMethod === "cash" && method === "card") || (paymentMethod === "card" && method === "cash"));
+    if (!secondTender) {selectSinglePayment(method);return;}
+    // Voucher return rules currently support only one additional tender.
+    if (voucherInfo || voucherScan.trim()) {selectSinglePayment(method);return;}
+    if (extraDiscountTooLarge || smsCoupon.blocked || smsCoupon.loading || Math.round(total*100)<2) {
+      setSaleErrorDialog({title:"A fizetendő összeg még nem osztható meg",message:"Előbb ellenőrizd a kedvezményeket és a kosár végösszegét. Legalább 0,02 RON fizetendő szükséges."});return;
+    }
+    splitPreviousMethod.current = paymentMethod as "cash" | "card";
+    cancelAutomaticLookup();searchRequestIdRef.current += 1;setLoading(false);
+    setCashCardPayment(null);setPaymentMethod("cash_card");setSplitOpen(true);
+  }
+  function approveSplitPayment(split: AifCashCardPayment) {
+    if (!validCashCardPayment(split,total) || voucherInfo || voucherScan.trim()) return;
+    if (!cashCardPayment || cashCardPayment.cash !== split.cash || cashCardPayment.card !== split.card) invalidateRequestKey();
+    setCashCardPayment(split);setSplitOpen(false);setError("");
+  }
+  function resetSplitPayment() {
+    setCashCardPayment(null);setSplitOpen(false);setPaymentExplicit(false);
+    setPaymentMethod(method=>method === "cash_card" ? "cash" : method);
+  }
+
   function clearCart() {
     if (saleSubmittingRef.current) return;
     smsCoupon.reset();
     invalidateRequestKey();
     setCart([]);
+    resetSplitPayment();
     setSelectedCustomer(null);
     setExtraDiscountInput("");
     setNote("");
@@ -989,6 +1134,9 @@ export default function AllInMagazinSale({
       setSaleErrorDialog({title: "A kupon még nincs ellenőrizve", message: "Ellenőrizd a kuponkódot a jelenlegi klienshez és kosárhoz, vagy töröld a kódot az eladásból."});
       return;
     }
+    if (!splitReady) {
+      setSaleErrorDialog({title:"A fizetési bontást ellenőrizni kell",message:"A készpénz és a kártya összege egyezzen a jelenlegi fizetendő összeggel. Utalvány mellett csak egy ráfizetési mód használható."});return;
+    }
     saleSubmittingRef.current = true;
     setSubmitting(true);
     setError("");
@@ -998,6 +1146,7 @@ export default function AllInMagazinSale({
       const result = await apiAifCompleteShopSale({
         location: locationCode,
         paymentMethod,
+        ...(paymentMethod === "cash_card" && cashCardPayment ? {cashCardPayment} : {}),
         voucherCode: voucherInfo?.code || undefined,
         voucherAmount: voucherInfo ? voucherUsed : undefined,
         idempotencyKey: requestKeyRef.current,
@@ -1028,6 +1177,7 @@ export default function AllInMagazinSale({
       setSuccess(result);
       smsCoupon.reset();
       setCart([]);
+      resetSplitPayment();
       setSelectedCustomer(null);
       setExtraDiscountInput("");
       setNote("");
@@ -1481,13 +1631,14 @@ export default function AllInMagazinSale({
                   <div className="mt-2 grid grid-cols-2 gap-2">
                     {PAYMENT_OPTIONS.map((option) => {
                       const Icon = option.icon;
-                      const active = paymentMethod === option.method;
+                      const active = paymentMethod === option.method || (paymentMethod === "cash_card" && (option.method === "cash" || option.method === "card"));
                       return (
                         <button
                           key={option.method}
                           type="button"
-                          onClick={() => { if (voucherInfo && option.method==='credit') return; invalidateRequestKey(); setPaymentMethod(option.method); setError(""); if (option.method === "credit" && !selectedCustomer) openCustomerModal("search"); }}
-                          disabled={Boolean(voucherInfo && option.method==='credit')}
+                          onClick={() => choosePayment(option.method)}
+                          aria-pressed={active}
+                          disabled={submitting || Boolean(voucherInfo && option.method==='credit')}
                           className={`min-h-[78px] touch-manipulation rounded-2xl border p-3 text-left transition active:scale-[0.98] ${active ? "border-[#9be9e5]/60 bg-[#2a8d8b] text-white shadow-[0_10px_22px_rgba(42,141,139,0.20)] ring-1 ring-[#7bd7d4]/25" : "border-white/13 bg-white/[0.05] hover:bg-white/[0.08]"}`}
                         >
                           <span className="flex items-center gap-2 text-sm"><Icon size={18} className={active ? "text-[#d7fffd]" : "text-white/58"} />{option.label}</span>
@@ -1496,6 +1647,10 @@ export default function AllInMagazinSale({
                       );
                     })}
                   </div>
+                  {!voucherInfo && <p className="mt-1.5 text-[10px] text-white/44">Megosztott fizetéshez jelöld ki egymás után a Készpénz és Bankkártya gombot.</p>}
+                  {paymentMethod === "cash_card" && <button type="button" disabled={submitting || !!voucherInfo || !!voucherScan.trim()} onClick={()=>setSplitOpen(true)} className="mt-2 flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-[#9be9e5]/30 bg-[#244f55] px-3 py-2.5 text-xs text-[#d7fffd] disabled:opacity-50">
+                    {splitReady && cashCardPayment ? <><span className="inline-flex items-center gap-1.5"><Banknote size={15}/>{formatMoney(cashCardPayment.cash)}</span><span className="inline-flex items-center gap-1.5"><CreditCard size={15} className="text-[#9bc8ff]"/>{formatMoney(cashCardPayment.card)}</span><span className="text-white/55">Módosítás</span></> : <span className="text-amber-100">A fizetési bontás újbóli jóváhagyása szükséges.</span>}
+                  </button>}
                 </div>
 
                 {paymentMethod === "credit" && !selectedCustomer ? (
@@ -1514,7 +1669,7 @@ export default function AllInMagazinSale({
                 <button
                   type="button"
                   onClick={() => void completeSale()}
-                  disabled={submitting || total < 0 || extraDiscountTooLarge || smsCoupon.blocked || smsCoupon.loading || voucherChecking || voucherAmountInvalid || Boolean(voucherScan && !voucherInfo)}
+                  disabled={submitting || !splitReady || splitOpen || total < 0 || extraDiscountTooLarge || smsCoupon.blocked || smsCoupon.loading || voucherChecking || voucherAmountInvalid || Boolean(voucherScan && !voucherInfo)}
                   className="mt-3 inline-flex min-h-16 w-full touch-manipulation items-center justify-center gap-3 rounded-[20px] border border-[#a4efeb]/55 bg-gradient-to-r from-[#2a8d8b] to-[#207572] px-5 text-lg shadow-[0_12px_28px_rgba(22,120,117,0.28)] transition hover:brightness-110 active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {submitting ? <Loader2 className="animate-spin" size={24} /> : <Receipt size={24} />}
@@ -1796,6 +1951,8 @@ export default function AllInMagazinSale({
         document.body,
       ) : null}
 
+      {splitOpen && <CashCardPaymentDialog total={total} initial={cashCardPayment} onConfirm={approveSplitPayment} onClose={closeSplitPayment} onSingle={selectSinglePayment}/> }
+
       {success ? (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-[#111827]/76 p-4 backdrop-blur-sm">
           <div className="w-full max-w-[560px] rounded-[28px] border border-[#9be9e5]/45 bg-[#303a4c] p-5 text-center shadow-[0_30px_90px_rgba(0,0,0,0.45)] sm:p-7">
@@ -1805,6 +1962,7 @@ export default function AllInMagazinSale({
             <p className="mt-4 text-[10px] uppercase tracking-[0.18em] text-white/45">Eladás rögzítve</p>
             <h2 className="mt-2 text-2xl text-white">{success.saleNumber}</h2>
             <p className="mt-2 text-4xl tracking-tight text-[#d7fffd]">{formatMoney(success.total)}</p>
+            {success.cashCardPayment ? <div className="mt-3 grid grid-cols-2 gap-2 text-sm"><div className="rounded-xl border border-[#8ce7e2]/32 bg-[#244f55] p-3"><span className="flex items-center justify-center gap-2 text-xs text-[#bff8f5]"><Banknote size={16}/> Készpénz</span><p className="mt-1 text-lg tabular-nums">{formatMoney(success.cashCardPayment.cash)}</p></div><div className="rounded-xl border border-[#9bc8ff]/35 bg-[#294361] p-3"><span className="flex items-center justify-center gap-2 text-xs text-[#cfe5ff]"><CreditCard size={16}/> Bankkártya</span><p className="mt-1 text-lg tabular-nums">{formatMoney(success.cashCardPayment.card)}</p></div></div>:null}
             {success.voucher ? <div className="mt-3 rounded-xl border border-[#8ee6e2]/35 bg-[#244f55] p-3 text-sm">
               <p>Utalvány: {success.voucher.code}</p>
               <p>Beváltva: {formatMoney(success.voucher.used)} • Maradt: {formatMoney(success.voucher.balanceAfter)}</p>

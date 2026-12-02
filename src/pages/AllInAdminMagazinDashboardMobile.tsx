@@ -131,7 +131,7 @@ type CombinedSummary = {
   costMissingQty: number;
 };
 
-type SelectOption = { value: string; label: string; paymentIcon?: "cash" | "card" | "bank_transfer" | "mixed"; indent?: boolean };
+type SelectOption = { value: string; label: string; paymentIcon?: "cash" | "card" | "bank_transfer" | "mixed" | "cash_card"; indent?: boolean };
 
 const panel = "rounded-[22px] border border-white/14 bg-[#344154] shadow-[0_14px_34px_rgba(15,23,42,0.18)]";
 const inputClass = "h-10 w-full min-w-0 rounded-xl border border-white/16 bg-[#293649] px-3 text-[13px] font-normal text-white outline-none placeholder:text-white/34 focus:border-[#7bd7d4]/60 focus:ring-2 focus:ring-[#7bd7d4]/15 [color-scheme:dark]";
@@ -352,6 +352,12 @@ function PaymentMethodIcon({
     );
   }
 
+  if (normalized === "cash_card") {
+    return <span className="inline-flex shrink-0 items-center justify-center gap-[3px]" title="Készpénz + Kártya" aria-label="Készpénz + Kártya">
+      <span className="inline-flex h-[25px] w-[25px] shrink-0 items-center justify-center rounded-lg border border-[#8ce7e2]/48 bg-[#2a8d8b] text-white"><Banknote size={14} strokeWidth={2}/></span>
+      <span className="inline-flex h-[25px] w-[25px] shrink-0 items-center justify-center rounded-lg border border-[#9bc8ff]/50 bg-[#3978b9] text-white"><CreditCard size={14} strokeWidth={2}/></span>
+    </span>;
+  }
   if (normalized === "mixed") {
     return (
       <span
@@ -1884,6 +1890,7 @@ export default function AllInAdminMagazinDashboardMobile({
                     </div>
                   </div>
 
+                  {sale.cashCardPayment ? <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-[#d7fffd]"><span className="text-white/50">Bizonylat:</span><span className="inline-flex items-center gap-1"><Banknote size={13}/>{money(sale.cashCardPayment.cash)}</span><span className="inline-flex items-center gap-1"><CreditCard size={13} className="text-[#9bc8ff]"/>{money(sale.cashCardPayment.card)}</span></div>:null}
                   {(numberValue(sale.balanceDue) > 0 || numberValue(sale.lineDiscountAmount) > 0) ? (
                     <div className="mt-2.5 flex flex-wrap gap-2 text-[10px]">
                       {numberValue(sale.balanceDue) > 0 ? (
@@ -1912,7 +1919,7 @@ export default function AllInAdminMagazinDashboardMobile({
                         ).trim().toLowerCase();
 
                         if (sale.paymentStatus === "paid" && method) {
-                          return <PaymentMethodIcon method={method} compact />;
+                          return sale.cashCardPayment ? <span className="inline-flex" title={`Bizonylat: KP ${money(sale.cashCardPayment.cash)} + kártya ${money(sale.cashCardPayment.card)}`}><PaymentMethodIcon method="cash_card" compact /></span> : <PaymentMethodIcon method={method} compact />;
                         }
 
                         return (
@@ -2114,8 +2121,9 @@ export default function AllInAdminMagazinDashboardMobile({
                     options={[
                       { value: "", label: "Minden fizetés" },
                       { value: "paid", label: "Kifizetve" },
-                      { value: "cash", label: "Készpénz", paymentIcon: "cash", indent: true },
-                      { value: "card", label: "Kártya", paymentIcon: "card", indent: true },
+                      { value: "cash", label: "Készpénz (nem megosztott)", paymentIcon: "cash", indent: true },
+                      { value: "card", label: "Kártya (nem megosztott)", paymentIcon: "card", indent: true },
+                    { value: "cash_card", label: "Készpénz + Kártya", paymentIcon: "cash_card", indent: true },
                       { value: "partial", label: "Részben fizetve" },
                       { value: "unpaid", label: "Nincs fizetve" },
                       { value: "credit", label: "Hitel" },

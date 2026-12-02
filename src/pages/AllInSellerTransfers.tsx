@@ -492,7 +492,7 @@ export default function AllInSellerTransfers({ locationCode, actor, role = "shop
         const summary = await apiAifShopDailySummary({ location: locationCode, date, employee: actor });
         if(requestId!==requestIdRef.current)return;
         const ownLines = (summary.productLines || []).filter(line => line.dailyCategory === "sale" && line.recordType === "sale"
-          && Boolean(line.lineId && line.saleId) && !line.transferredFrom && line.qty > 0);
+          && Boolean(line.lineId && line.saleId) && !line.transferredFrom && !line.cashCardPayment && line.qty > 0);
         setSaleLines(ownLines);
         if (initialLineId && ownLines.some(line => line.lineId === initialLineId)) setLineId(initialLineId);
       }
@@ -811,7 +811,7 @@ export default function AllInSellerTransfers({ locationCode, actor, role = "shop
               </div>
               <p className="text-sm text-white/70">{sendKind === "money"
                 ? "Csak teljesen kifizetett, normál, aznap rendezett eladás pénzügyi elszámolásának korrekciója. A későbbi hitelbefizetés nem téves elszámolás: a Napi összesítés Eladók közötti befizetések részében látható, ki adta ki a terméket és ki vette át a pénzt. Az eredeti fizetés, bizonylat és készlet változatlan."
-                : "Válaszd ki a napot és a saját eladott terméksort. A másik eladó külön felugró ablakban hagyja jóvá. A jóváhagyás utólagos elszámolás, nem új pénz- vagy készletmozgás."}</p>
+                : "Válaszd ki a napot és a saját eladott terméksort. A másik eladó külön felugró ablakban hagyja jóvá. A jóváhagyás utólagos elszámolás, nem új pénz- vagy készletmozgás. A megosztott készpénz + kártya bizonylat nem adható át ezzel az egy fizetési módra épülő művelettel."}</p>
               <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-[#9be9e5]/30 bg-[#244854]/70 px-4 py-3">
                 <div className="flex min-w-0 flex-1 flex-col gap-1.5 text-[11px] text-[#d7fffd]">
                   <span className="inline-flex items-center gap-2"><Clock3 size={15} /> Ellenőrzendő eladási nap</span>

@@ -91,7 +91,7 @@ export type AllInAdminMagazinDashboardProps = {
 };
 
 
-type SelectOption = { value: string; label: string; paymentIcon?: "cash" | "card" | "bank_transfer"; indent?: boolean };
+type SelectOption = { value: string; label: string; paymentIcon?: "cash" | "card" | "bank_transfer" | "cash_card"; indent?: boolean };
 type PeriodPreset = "today" | "yesterday" | "last7" | "month" | "lastMonth" | "custom";
 
 const AIF_PDF_ICON = "https://pub-7c1132f9a7f148848302a0e037b8080d.r2.dev/smoke/PDF.png";
@@ -419,6 +419,12 @@ function PaymentMethodIcon({
     );
   }
 
+  if (normalized === "cash_card") {
+    return <span className="inline-flex shrink-0 items-center justify-center gap-[3px]" title="Készpénz + Kártya" aria-label="Készpénz + Kártya">
+      <span className="inline-flex h-[25px] w-[25px] shrink-0 items-center justify-center rounded-lg border border-[#8ce7e2]/48 bg-[#2a8d8b] text-white"><Banknote size={14} strokeWidth={2}/></span>
+      <span className="inline-flex h-[25px] w-[25px] shrink-0 items-center justify-center rounded-lg border border-[#9bc8ff]/50 bg-[#3978b9] text-white"><CreditCard size={14} strokeWidth={2}/></span>
+    </span>;
+  }
   if (normalized === "mixed") {
     return (
       <span
@@ -2566,8 +2572,9 @@ export default function AllInAdminMagazinDashboard({
                   options={[
                     { value: "", label: "Minden fizetés" },
                     { value: "paid", label: "Kifizetve" },
-                    { value: "cash", label: "Készpénz", paymentIcon: "cash", indent: true },
-                    { value: "card", label: "Kártya", paymentIcon: "card", indent: true },
+                    { value: "cash", label: "Készpénz (nem megosztott)", paymentIcon: "cash", indent: true },
+                    { value: "card", label: "Kártya (nem megosztott)", paymentIcon: "card", indent: true },
+                    { value: "cash_card", label: "Készpénz + Kártya", paymentIcon: "cash_card", indent: true },
                     { value: "partial", label: "Részben fizetve" },
                     { value: "unpaid", label: "Nincs fizetve" },
                     { value: "credit", label: "Hitel" },
@@ -3142,7 +3149,7 @@ export default function AllInAdminMagazinDashboard({
                             }
                             // The payment icon gets its own row; it must not push the status off screen.
                             if (method && (settlement || sale.paymentStatus === "paid")) {
-                              return <PaymentMethodIcon method={method} />;
+                              return sale.cashCardPayment ? <span className="inline-flex" title={`Bizonylat: KP ${money(sale.cashCardPayment.cash)} + kártya ${money(sale.cashCardPayment.card)}`}><PaymentMethodIcon method="cash_card"/></span> : <PaymentMethodIcon method={method} />;
                             }
                             return (
                               <span className={`inline-flex items-center justify-center rounded-lg border px-2 py-1 text-center text-[10px] leading-[1.3] ${paymentBadge(sale.paymentStatus)}`}>
@@ -3411,6 +3418,7 @@ export default function AllInAdminMagazinDashboard({
                 </span>
               </div>
 
+              {receiptTarget.cashCardPayment ? <div className="mt-3 flex flex-wrap items-center gap-4 rounded-xl border border-[#9be9e5]/25 bg-[#244f55] px-4 py-3 text-xs"><span className="text-white/60">Bizonylat fizetési bontása</span><span className="inline-flex items-center gap-2"><Banknote size={16} className="text-[#8ce7e2]"/>{money(receiptTarget.cashCardPayment.cash)}</span><span className="inline-flex items-center gap-2"><CreditCard size={16} className="text-[#9bc8ff]"/>{money(receiptTarget.cashCardPayment.card)}</span></div>:null}
               {receiptTarget.saleType === "exchange" ? (
                 <div className="mt-4 rounded-2xl border border-[#9be9e5]/28 bg-[#2a8d8b]/14 px-4 py-3">
                   <p className="text-[9px] uppercase tracking-[0.12em] text-[#d7fffd]/58">Csere pénzügyi különbözete</p>

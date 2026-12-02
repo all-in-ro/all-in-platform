@@ -1703,7 +1703,7 @@ function DailySaleDetailModal({
                   {paymentStatusLabel(source.paymentStatus || (numberValue(source.balanceDue) > 0.005 ? "credit" : "paid"))}
                 </span>
                 <span className="rounded-full border border-[#9be9e5]/35 bg-[#237c7a] px-2.5 py-1 text-[10px] text-white">
-                  {detail?.paymentLabel || sale.paymentLabel}
+                  {(detail?.paymentLabel || sale.paymentLabel) === "Készpénz + Kártya" ? <span className="inline-flex items-center gap-1.5"><Banknote size={14} className="text-[#8ee6e2]"/><CreditCard size={14} className="text-[#a9c8ff]"/>Készpénz + Kártya</span> : (detail?.paymentLabel || sale.paymentLabel)}
                 </span>
               </div>
             </div>
@@ -1764,12 +1764,12 @@ function DailySaleDetailModal({
 
             <div className="min-w-[250px] rounded-2xl border border-[#9be9e5]/22 bg-[#244f55] px-4 py-3">
               <p className="text-[9px] uppercase tracking-[0.12em] text-[#cffffd]/62">Fizetési mód</p>
-              <p className="mt-1.5 text-lg text-white">{detail?.paymentLabel || sale.paymentLabel}</p>
+              <p className="mt-1.5 text-lg text-white">{(detail?.paymentLabel || sale.paymentLabel) === "Készpénz + Kártya" ? <span className="inline-flex items-center gap-1.5"><Banknote size={14} className="text-[#8ee6e2]"/><CreditCard size={14} className="text-[#a9c8ff]"/>Készpénz + Kártya</span> : (detail?.paymentLabel || sale.paymentLabel)}</p>
               {detail?.payments?.length ? (
                 <div className="mt-2 space-y-1 text-[11px] text-white/62">
                   {detail.payments.map((payment, index) => (
                     <div key={`${payment.method}-${index}`} className="flex items-center justify-between gap-3">
-                      <span>{payment.label}</span>
+                      <span className="inline-flex items-center gap-1.5">{payment.method === "cash" ? <Banknote size={13} className="text-[#8ee6e2]"/> : payment.method === "card" ? <CreditCard size={13} className="text-[#a9c8ff]"/> : null}{payment.label}</span>
                       <span className="text-white">{formatMoney(payment.amount)}</span>
                     </div>
                   ))}
@@ -4617,8 +4617,9 @@ export default function AllInShopOperations({
                         (unpaid ? "Utólag fizet" : "Nincs adat"),
                       );
                       const paymentKey = paymentLabel.toLocaleLowerCase("hu-HU").trim();
+                      const split = item.cashCardPayment || linkedSale?.cashCardPayment;
                       const canFixThisPayment = Boolean(
-                        item.saleId && !settlement && !unpaid && !summaryLoading && !shiftLoading &&
+                        !split && item.saleId && !settlement && !unpaid && !summaryLoading && !shiftLoading &&
                         item.recordType === "sale" && item.saleType === "sale" &&
                         !item.transferredFrom && !item.moneyTransferredFrom &&
                         (paymentKey === "készpénz" || paymentKey === "bankkártya")
@@ -4769,9 +4770,10 @@ export default function AllInShopOperations({
                                     <ArrowRightLeft size={12} className="text-[#9be9e5]/65 group-hover/payment:text-[#d7fffd]" />
                                   </button>
                                 ) : (
-                                  <span className="inline-flex items-center gap-1.5 text-[11px] text-white/66" title={`Fizetés: ${paymentLabel}`}>
+                                  <span className="inline-flex flex-wrap items-center gap-1.5 text-[11px] text-white/66" title={split ? `Bizonylat fizetése: KP ${formatMoney(split.cash)} + kártya ${formatMoney(split.card)}` : `Fizetés: ${paymentLabel}`}>
+                                    {split ? <><Banknote size={14} className="text-[#8ee6e2]"/><CreditCard size={14} className="text-[#a9c8ff]"/><span>Készpénz + Kártya</span></> : <>
                                     <PaymentIcon size={14} className={paymentKey.includes("készpénz") ? "text-[#8ee6e2]" : paymentKey.includes("kártya") ? "text-[#a9c8ff]" : paymentKey.includes("átutalás") ? "text-[#c7b5ff]" : "text-white/52"} />
-                                    <span>{paymentLabel}</span>
+                                    <span>{paymentLabel}</span></>}
                                   </span>
                                 )}
 
@@ -4816,7 +4818,7 @@ export default function AllInShopOperations({
 
                                 {/* Saját kifizetett terméksor korábbi napon is átadható, két eladói jóváhagyással. */}
                                 {summaryDate <= todayIso() && !unpaid && !settlement && item.dailyCategory === "sale" &&
-                                  item.recordType === "sale" && item.lineId && !item.transferredFrom ? (
+                                  item.recordType === "sale" && item.lineId && !item.transferredFrom && !split ? (
                                   <>
                                     <button type="button"
                                       onClick={() => window.dispatchEvent(new CustomEvent("aif:seller-transfer-request-line", { detail: { locationCode, lineId: item.lineId, date: summaryDate } }))}
@@ -4947,7 +4949,7 @@ export default function AllInShopOperations({
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
                               <p className="truncate text-[12px] text-white">{sale.saleNumber}</p>
-                              <p className="mt-1 text-[10px] text-white/45">{formatTime(sale.soldAt)} • {sale.paymentLabel}</p>
+                              <p className="mt-1 text-[10px] text-white/45">{formatTime(sale.soldAt)} • {sale.cashCardPayment ? <span className="inline-flex items-center gap-1"><Banknote size={12}/><CreditCard size={12} className="text-[#a9c8ff]"/>Készpénz + Kártya</span> : sale.paymentLabel}</p>
                             </div>
                             <p className="shrink-0 text-sm text-white">{formatMoney(sale.total)}</p>
                           </div>
