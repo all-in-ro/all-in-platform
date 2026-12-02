@@ -45,6 +45,10 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
 
   let historySchemaPromise = null;
   let filterOptionsCache = null;
+  // AIF_SALES_CENTER_SNAPSHOT_V2_20261203: at most two overview requests per process.
+  // The cash register, stock and financial write routes use their existing paths.
+  let overviewActive = 0;
+  const overviewMaxActive = 2;
 
   function boolValue(value, fallback = false) {
     if (value === undefined || value === null || value === "") return fallback;
@@ -640,7 +644,8 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
         WHERE p.sale_id=s.id
       ) pay ON true
       WHERE s.status='completed'
-        AND (s.sold_at AT TIME ZONE 'Europe/Bucharest')::date BETWEEN $1::date AND $2::date`);
+        AND s.sold_at >= ($1::date::timestamp AT TIME ZONE 'Europe/Bucharest')
+        AND s.sold_at < (($2::date + 1)::timestamp AT TIME ZONE 'Europe/Bucharest')`);
 
       // Korábbi hiteles kiadás tényleges rendezése.
       // Az eredeti hiteles sor az elvitel napján 0 forgalom marad; a befizetett összeg
@@ -779,7 +784,8 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
         AND abs(COALESCE(p.amount,0)) > 0
         AND active.active_qty > 0
         AND alloc.allocated_amount > 0
-        AND (p.paid_at AT TIME ZONE 'Europe/Bucharest')::date BETWEEN $1::date AND $2::date`);
+        AND p.paid_at >= ($1::date::timestamp AT TIME ZONE 'Europe/Bucharest')
+        AND p.paid_at < (($2::date + 1)::timestamp AT TIME ZONE 'Europe/Bucharest')`);
 
       const exchangeNetReplacement = saleNetExpression("e", "el.line_total", "$3", "$4", "original_snapshot");
       branches.push(`SELECT
@@ -831,7 +837,8 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
       LEFT JOIN aif_categories subc ON subc.id=m.subcategory_id
       WHERE e.status='completed'
         AND source_sale.sale_type <> 'credit'
-        AND (e.created_at AT TIME ZONE 'Europe/Bucharest')::date BETWEEN $1::date AND $2::date`);
+        AND e.created_at >= ($1::date::timestamp AT TIME ZONE 'Europe/Bucharest')
+        AND e.created_at < (($2::date + 1)::timestamp AT TIME ZONE 'Europe/Bucharest')`);
 
       const exchangeNetReturn = saleNetExpression("e", "(-e.return_credit)", "$3", "$4", "original_snapshot");
       branches.push(`SELECT
@@ -883,7 +890,8 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
       LEFT JOIN aif_categories subc ON subc.id=m.subcategory_id
       WHERE e.status='completed'
         AND source_sale.sale_type <> 'credit'
-        AND (e.created_at AT TIME ZONE 'Europe/Bucharest')::date BETWEEN $1::date AND $2::date`);
+        AND e.created_at >= ($1::date::timestamp AT TIME ZONE 'Europe/Bucharest')
+        AND e.created_at < (($2::date + 1)::timestamp AT TIME ZONE 'Europe/Bucharest')`);
     }
 
     if (source !== "live") {
@@ -936,7 +944,8 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
         h.note
       FROM aif_sales_history_rows h
       LEFT JOIN aif_locations l ON l.id=h.location_id
-      WHERE h.sold_on BETWEEN $1::date AND $2::date`);
+      WHERE h.sold_on BETWEEN $1::date AND $2::date
+         AND $3::numeric IS NOT NULL AND $4::boolean IS NOT NULL`);
     }
 
     const where = ["1=1"];
@@ -1002,7 +1011,7 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
       args,
       sql: `WITH fact_rows AS (
         ${branches.join("\nUNION ALL\n")}
-      ), filtered AS (
+      ), filtered AS MATERIALIZED (
         SELECT f.* FROM fact_rows f WHERE ${where.join(" AND ")}
       )
       ${selectSql}`,
@@ -1386,63 +1395,63 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
     }));
   }
 
-  async function filterOptions() {
+  async function filterOptions(db) {
     const now = Date.now();
     if (filterOptionsCache && filterOptionsCache.expiresAt > now) return filterOptionsCache.value;
-    const [locationsResult, yearsResult, employeesResult, shopEmployeesResult, brandsResult, categoriesResult, subcategoriesResult, sizesResult, colorsResult, gendersResult] = await Promise.all([
-      pool.query(`SELECT id::text AS id, code, name
+    const [locationsResult, yearsResult, employeesResult, shopEmployeesResult, brandsResult, categoriesResult, subcategoriesResult, sizesResult, colorsResult, gendersResult] = [
+      await db.query(`SELECT id::text AS id, code, name
         FROM aif_locations
         WHERE COALESCE(is_active,true)=true
         ORDER BY name ASC`),
-      pool.query(`SELECT DISTINCT year FROM (
+      await db.query(`SELECT DISTINCT year FROM (
         SELECT EXTRACT(YEAR FROM sold_at AT TIME ZONE 'Europe/Bucharest')::int AS year FROM aif_shop_sales
         UNION SELECT EXTRACT(YEAR FROM created_at AT TIME ZONE 'Europe/Bucharest')::int AS year FROM aif_shop_exchanges
         UNION SELECT EXTRACT(YEAR FROM sold_on)::int AS year FROM aif_sales_history_rows
       ) years WHERE year IS NOT NULL ORDER BY year DESC`),
-      pool.query(`SELECT DISTINCT value FROM (
+      await db.query(`SELECT DISTINCT value FROM (
         SELECT NULLIF(actor,'') AS value FROM aif_shop_sales
         UNION SELECT NULLIF(actor,'') AS value FROM aif_shop_exchanges
         UNION SELECT NULLIF(actor,'') AS value FROM aif_sales_history_rows
         UNION SELECT NULLIF(btrim(name),'') AS value
           FROM login_codes
       ) x WHERE value IS NOT NULL ORDER BY value ASC LIMIT 500`),
-      pool.query(`SELECT shop_id, min(btrim(name)) AS name
+      await db.query(`SELECT shop_id, min(btrim(name)) AS name
         FROM login_codes
         WHERE NULLIF(btrim(COALESCE(name,'')),'') IS NOT NULL
           AND shop_id IN ('csikszereda','kezdivasarhely')
         GROUP BY shop_id, lower(regexp_replace(btrim(name), '[[:space:]]+', ' ', 'g'))
         ORDER BY shop_id, min(btrim(name)) ASC`),
-      pool.query(`SELECT DISTINCT value FROM (
+      await db.query(`SELECT DISTINCT value FROM (
         SELECT NULLIF(brand_name,'') AS value FROM aif_shop_sale_lines
         UNION SELECT NULLIF(brand_name,'') AS value FROM aif_shop_exchange_lines
         UNION SELECT NULLIF(brand_name,'') AS value FROM aif_sales_history_rows
       ) x WHERE value IS NOT NULL ORDER BY value ASC LIMIT 500`),
-      pool.query(`SELECT DISTINCT value FROM (
+      await db.query(`SELECT DISTINCT value FROM (
         SELECT NULLIF(category_name,'') AS value FROM aif_shop_sale_lines
         UNION SELECT NULLIF(category_name,'') AS value FROM aif_sales_history_rows
         UNION SELECT COALESCE(NULLIF(name_hu,''),NULLIF(name_ro,'')) AS value FROM aif_categories WHERE parent_id IS NULL
       ) x WHERE value IS NOT NULL ORDER BY value ASC LIMIT 500`),
-      pool.query(`SELECT DISTINCT value FROM (
+      await db.query(`SELECT DISTINCT value FROM (
         SELECT NULLIF(subcategory_name,'') AS value FROM aif_shop_sale_lines
         UNION SELECT NULLIF(subcategory_name,'') AS value FROM aif_sales_history_rows
         UNION SELECT COALESCE(NULLIF(name_hu,''),NULLIF(name_ro,'')) AS value FROM aif_categories WHERE parent_id IS NOT NULL
       ) x WHERE value IS NOT NULL ORDER BY value ASC LIMIT 500`),
-      pool.query(`SELECT DISTINCT value FROM (
+      await db.query(`SELECT DISTINCT value FROM (
         SELECT NULLIF(size,'') AS value FROM aif_shop_sale_lines
         UNION SELECT NULLIF(size,'') AS value FROM aif_shop_exchange_lines
         UNION SELECT NULLIF(size,'') AS value FROM aif_sales_history_rows
       ) x WHERE value IS NOT NULL ORDER BY value ASC LIMIT 500`),
-      pool.query(`SELECT DISTINCT value FROM (
+      await db.query(`SELECT DISTINCT value FROM (
         SELECT NULLIF(color_name,'') AS value FROM aif_shop_sale_lines
         UNION SELECT NULLIF(color_name,'') AS value FROM aif_shop_exchange_lines
         UNION SELECT NULLIF(color_name,'') AS value FROM aif_sales_history_rows
       ) x WHERE value IS NOT NULL ORDER BY value ASC LIMIT 500`),
-      pool.query(`SELECT DISTINCT NULLIF(gender,'') AS value
+      await db.query(`SELECT DISTINCT NULLIF(gender,'') AS value
         FROM aif_product_models
         WHERE NULLIF(gender,'') IS NOT NULL
         ORDER BY value ASC
         LIMIT 100`),
-    ]);
+    ];
     const value = {
       locations: locationsResult.rows.map((row) => ({ id: row.id, code: row.code, name: row.name })),
       years: yearsResult.rows.map((row) => numberValue(row.year)),
@@ -1463,7 +1472,76 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
     return value;
   }
 
+  // One materialized fact set per period, shared by every financial projection.
+  // Keep the original aggregate SQL and ordering, not a second JS accounting formula.
+  function overviewPeriodSelectSql(trendSelect, includeDetails) {
+    const projections = [
+      ["summary", summarySelectSql, ""],
+      ["trend", trendSelect, " ORDER BY x.bucket_start ASC"],
+      ["employees", employeeSelectSql, " ORDER BY x.revenue DESC, x.transactions DESC"],
+      ["dimensions", dimensionsSelectSql, " ORDER BY x.dimension, x.rank"],
+      ["heatmap", heatmapSelectSql, " ORDER BY x.actor ASC, x.month_start ASC"],
+    ];
+    if (includeDetails) projections.push([
+      "details", detailsSelectSql, " ORDER BY x.happened_on DESC, x.document_number DESC NULLS LAST, x.record_id DESC",
+    ]);
+    return `/* aif_sales_center_snapshot_v2 */ SELECT ${projections.map(([name, sql, order]) =>
+      `(SELECT COALESCE(json_agg(x${order}), '[]'::json) FROM (${sql}) x) AS ${name}`
+    ).join(",\n")}`;
+  }
+
+  function unpackOverviewPeriod(result, includeDetails) {
+    const row = result.rows[0];
+    const keys = ["summary", "trend", "employees", "dimensions", "heatmap", ...(includeDetails ? ["details"] : [])];
+    if (result.rows.length !== 1 || !row || keys.some(key => !Array.isArray(row[key])) || row.summary.length !== 1) {
+      throw Object.assign(new Error("Hiányos pénzügyi lekérdezési eredmény; a kimutatás nem jeleníthető meg."), { code: "sales_center_incomplete" });
+    }
+    return Object.fromEntries(keys.map(key => [key, { rows: row[key] }]));
+  }
+
+  function overviewConnectionError(error) {
+    const code = String(error?.code || "");
+    return /^(08|57P0[123])/.test(code) || ["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT"].includes(code) ||
+      /connection terminated|connection closed|connection ended|socket hang up|server closed the connection/i.test(String(error?.message || ""));
+  }
+
+  async function readOverviewSnapshot(run) {
+    // Fresh read-only transaction for each attempt; never retry a financial write.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      let db, started = false, releaseError, stage = "connect";
+      const began = Date.now();
+      try {
+        db = await pool.connect();
+        stage = "begin";
+        await db.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        started = true;
+        await db.query("SET LOCAL statement_timeout='12000ms'");
+        await db.query("SET LOCAL lock_timeout='1500ms'");
+        const result = await run(db, (next) => { stage = next; });
+        stage = "commit";
+        await db.query("COMMIT");
+        started = false;
+        return result;
+      } catch (error) {
+        const retryable = overviewConnectionError(error);
+        if (retryable) releaseError = error;
+        if (started && !retryable) {
+          try { await db.query("ROLLBACK"); } catch (rollbackError) { releaseError = rollbackError; }
+        }
+        console.error("AIF sales center snapshot failed", { stage, attempt, elapsedMs: Date.now() - began,
+          code: error?.code || null, message: error?.message || String(error), retry: retryable && attempt === 1 });
+        if (!retryable || attempt === 2) throw error;
+      } finally {
+        if (db) db.release(releaseError);
+      }
+    }
+  }
+
   router.get("/sales-command-center/overview", requireAdminOrSecret, async (req, res) => {
+    if (overviewActive >= overviewMaxActive) {
+      return res.status(503).json({ error: "A vezetői kimutatás már betöltés alatt áll. Próbáld újra.", code: "sales_center_busy" });
+    }
+    overviewActive++;
     try {
       await ensureAifShopSalesSchema();
       await ensureHistorySchema();
@@ -1501,94 +1579,78 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
         filters.brand || filters.category || filters.subcategory || filters.gender || filters.size ||
         filters.color || filters.payment || filters.product || filters.snCod || filters.search
       );
-      if (requestedBucket === "auto" && filters.source !== "live" && !hasDimensionDrill) {
-        const monthlyArgs = [from, to, compareFrom, compareTo];
-        const monthlyWhere = [
-          `source_granularity='monthly'`,
-          `((sold_on BETWEEN $1::date AND $2::date) OR (sold_on BETWEEN $3::date AND $4::date))`,
-        ];
-        if (filters.location && normCode(filters.location) !== "all") {
-          monthlyArgs.push(filters.location);
-          monthlyWhere.push(`(location_id::text=$${monthlyArgs.length} OR location_code=$${monthlyArgs.length} OR lower(COALESCE(location_name,''))=lower($${monthlyArgs.length}))`);
-        }
-        if (filters.employee) {
-          monthlyArgs.push(filters.employee);
-          monthlyWhere.push(`lower(COALESCE(actor,''))=lower($${monthlyArgs.length})`);
-        }
-        const monthlyHistory = await pool.query(
-          `SELECT 1 FROM aif_sales_history_rows WHERE ${monthlyWhere.join(" AND ")} LIMIT 1`,
-          monthlyArgs,
-        );
-        if (monthlyHistory.rowCount) bucket = "month";
-      }
       const salesSettings = typeof readSalesTvaSettings === "function"
         ? await readSalesTvaSettings(pool)
         : { salesTvaRate: 21, sellPriceIncludesTva: true };
       const salesTvaRate = Math.max(0, Math.min(100, numberValue(salesSettings?.salesTvaRate ?? 21)));
       const priceIncludesTva = salesSettings?.sellPriceIncludesTva !== false && salesSettings?.salesPriceIncludesTva !== false;
 
-      const build = (rangeFrom, rangeTo, selectSql) => buildFactsQuery({
-        from: rangeFrom,
-        to: rangeTo,
-        filters,
-        salesTvaRate,
-        priceIncludesTva,
-        selectSql,
+      const { current, previous, options, reportBucket } = await readOverviewSnapshot(async (db, setStage) => {
+        // Retry starts from the requested bucket, not a previous attempt's state.
+        bucket = cleanBucket(req.query.bucket, days);
+        setStage("monthly_history");
+        if (requestedBucket === "auto" && filters.source !== "live" && !hasDimensionDrill) {
+          const monthlyArgs = [from, to, compareFrom, compareTo];
+          const monthlyWhere = [
+            `source_granularity='monthly'`,
+            `((sold_on BETWEEN $1::date AND $2::date) OR (sold_on BETWEEN $3::date AND $4::date))`,
+          ];
+          if (filters.location && normCode(filters.location) !== "all") {
+            monthlyArgs.push(filters.location);
+            monthlyWhere.push(`(location_id::text=$${monthlyArgs.length} OR location_code=$${monthlyArgs.length} OR lower(COALESCE(location_name,''))=lower($${monthlyArgs.length}))`);
+          }
+          if (filters.employee) {
+            monthlyArgs.push(filters.employee);
+            monthlyWhere.push(`lower(COALESCE(actor,''))=lower($${monthlyArgs.length})`);
+          }
+          const monthlyHistory = await db.query(
+            `SELECT 1 FROM aif_sales_history_rows WHERE ${monthlyWhere.join(" AND ")} LIMIT 1`,
+            monthlyArgs,
+          );
+          if (monthlyHistory.rowCount) bucket = "month";
+        }
+        const build = (rangeFrom, rangeTo, selectSql) => buildFactsQuery({
+          from: rangeFrom,
+          to: rangeTo,
+          filters,
+          salesTvaRate,
+          priceIncludesTva,
+          selectSql,
+        });
+        const trendSelect = `SELECT
+          ${bucketSql(bucket)} AS bucket_start,
+          COALESCE(sum(revenue),0)::numeric AS revenue,
+          COALESCE(sum(net_revenue),0)::numeric AS net_revenue,
+          COALESCE(sum(estimated_cost),0)::numeric AS estimated_cost,
+          COALESCE(sum(quantity),0)::numeric AS items_sold,
+          ${transactionCountSql}::numeric AS transactions,
+          COALESCE(sum(discount_total),0)::numeric AS discount_total,
+          COALESCE(sum(unpaid_total),0)::numeric AS unpaid_total
+        FROM filtered
+        GROUP BY ${bucketSql(bucket)}
+        ORDER BY bucket_start ASC`;
+        setStage("current_period");
+        const currentQuery = build(from, to, overviewPeriodSelectSql(trendSelect, true));
+        const current = unpackOverviewPeriod(await db.query(currentQuery.sql, currentQuery.args), true);
+        setStage("comparison_period");
+        const comparisonQuery = build(compareFrom, compareTo, overviewPeriodSelectSql(trendSelect, false));
+        const previous = unpackOverviewPeriod(await db.query(comparisonQuery.sql, comparisonQuery.args), false);
+        setStage("filter_options");
+        const options = await filterOptions(db);
+        return { current, previous, options, reportBucket: bucket };
       });
-      const currentSummaryQuery = build(from, to, summarySelectSql);
-      const comparisonSummaryQuery = build(compareFrom, compareTo, summarySelectSql);
-      const trendSelect = `SELECT
-        ${bucketSql(bucket)} AS bucket_start,
-        COALESCE(sum(revenue),0)::numeric AS revenue,
-        COALESCE(sum(net_revenue),0)::numeric AS net_revenue,
-        COALESCE(sum(estimated_cost),0)::numeric AS estimated_cost,
-        COALESCE(sum(quantity),0)::numeric AS items_sold,
-        ${transactionCountSql}::numeric AS transactions,
-        COALESCE(sum(discount_total),0)::numeric AS discount_total,
-        COALESCE(sum(unpaid_total),0)::numeric AS unpaid_total
-      FROM filtered
-      GROUP BY ${bucketSql(bucket)}
-      ORDER BY bucket_start ASC`;
-      const currentTrendQuery = build(from, to, trendSelect);
-      const comparisonTrendQuery = build(compareFrom, compareTo, trendSelect);
-      const currentEmployeeQuery = build(from, to, employeeSelectSql);
-      const comparisonEmployeeQuery = build(compareFrom, compareTo, employeeSelectSql);
-      const currentDimensionsQuery = build(from, to, dimensionsSelectSql);
-      const comparisonDimensionsQuery = build(compareFrom, compareTo, dimensionsSelectSql);
-      const currentHeatmapQuery = build(from, to, heatmapSelectSql);
-      const comparisonHeatmapQuery = build(compareFrom, compareTo, heatmapSelectSql);
-      const detailsQuery = build(from, to, detailsSelectSql);
+      bucket = reportBucket;
+      const {
+        summary: currentSummaryResult, trend: currentTrendResult, employees: currentEmployeeResult,
+        dimensions: currentDimensionsResult, heatmap: currentHeatmapResult, details: detailsResult,
+      } = current;
+      const {
+        summary: comparisonSummaryResult, trend: comparisonTrendResult, employees: comparisonEmployeeResult,
+        dimensions: comparisonDimensionsResult, heatmap: comparisonHeatmapResult,
+      } = previous;
 
-      const [
-        currentSummaryResult,
-        comparisonSummaryResult,
-        currentTrendResult,
-        comparisonTrendResult,
-        currentEmployeeResult,
-        comparisonEmployeeResult,
-        currentDimensionsResult,
-        comparisonDimensionsResult,
-        currentHeatmapResult,
-        comparisonHeatmapResult,
-        detailsResult,
-        options,
-      ] = await Promise.all([
-        pool.query(currentSummaryQuery.sql, currentSummaryQuery.args),
-        pool.query(comparisonSummaryQuery.sql, comparisonSummaryQuery.args),
-        pool.query(currentTrendQuery.sql, currentTrendQuery.args),
-        pool.query(comparisonTrendQuery.sql, comparisonTrendQuery.args),
-        pool.query(currentEmployeeQuery.sql, currentEmployeeQuery.args),
-        pool.query(comparisonEmployeeQuery.sql, comparisonEmployeeQuery.args),
-        pool.query(currentDimensionsQuery.sql, currentDimensionsQuery.args),
-        pool.query(comparisonDimensionsQuery.sql, comparisonDimensionsQuery.args),
-        pool.query(currentHeatmapQuery.sql, currentHeatmapQuery.args),
-        pool.query(comparisonHeatmapQuery.sql, comparisonHeatmapQuery.args),
-        pool.query(detailsQuery.sql, detailsQuery.args),
-        filterOptions(),
-      ]);
-
-      const summary = mapSummary(currentSummaryResult.rows[0] || {});
-      const comparisonSummary = mapSummary(comparisonSummaryResult.rows[0] || {});
+      const summary = mapSummary(currentSummaryResult.rows[0]);
+      const comparisonSummary = mapSummary(comparisonSummaryResult.rows[0]);
       const employees = mergeNamedRows(currentEmployeeResult.rows, comparisonEmployeeResult.rows, "employee")
         .map((row, index) => ({ actor: row.name, rank: index + 1, current: row.current, comparison: row.comparison, deltaPercent: row.deltaPercent }));
       const dimensionRows = mergeNamedRows(currentDimensionsResult.rows, comparisonDimensionsResult.rows, "dimension");
@@ -1687,11 +1749,15 @@ export default function createAifAdminSalesCommandCenterRouter(deps) {
       });
     } catch (error) {
       console.error("AIF sales command center overview failed", error);
-      const status = Number(error?.statusCode || error?.status || 500);
+      const transient = overviewConnectionError(error) || error?.code === "57014" || error?.code === "55P03";
+      const status = transient ? 503 : Number(error?.statusCode || error?.status || 500);
       return res.status(status >= 400 && status < 600 ? status : 500).json({
-        error: error?.message || "A vezetői eladási központ adatai nem tölthetők be.",
-        code: error?.code || null,
+        error: transient ? "A pénzügyi adatok lekérése megszakadt vagy időkorlátba ütközött. Frissítsd a kimutatást." :
+          (error?.message || "A vezetői eladási központ adatai nem tölthetők be."),
+        code: error?.code || (transient ? "sales_center_connection" : null),
       });
+    } finally {
+      overviewActive--;
     }
   });
 
