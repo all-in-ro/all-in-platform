@@ -4509,7 +4509,110 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     return sameLegacy || ac.some(key=>bc.has(key));
   }
 
-  async function aifReceiptExpandIdentityTarget(client, target, { normalized, supplierId, supplierCode }) {
+  // AIF_IMPORT_IDENTITY_GUARD_V2_20261203
+  // Existing, independently verified FUNDANGO EAN may receive more stock even
+  // if separate, empty ForIT label records remain. This is NOT identity proof
+  // for those old labels: no merge, alias, archive, reprice or rehome of them.
+  function aifReceiptValidEan13(value,prefix) {
+    const code=text(value);
+    if(!/^\d{13}$/.test(code)||!code.startsWith(prefix)) return false;
+    return [...code].reduce((sum,d,i)=>sum+Number(d)*(i%2?3:1),0)%10===0;
+  }
+  async function aifReceiptEmptyLegacyBypass(client,anchor,blockers,{normalized:n,supplierId,supplierCode,lockForWrite=false,receiptMatch}) {
+    const barcode=text(n.barcode||n.supplierBarcode);
+    const product=text(n.supplierProductCode||n.modelCode);
+    const color=text(n.colorCode||n.supplierColorCode);
+    const size=text(n.size||n.supplierSize);
+    const p=aifFundangoCodeParts(product);
+    if(receiptMatch!=='barcode_or_alias'||!aifIsFundango(n)||!aifIsFundango(anchor)||
+       !supplierId||!aifReceiptValidEan13(barcode,'599')||text(anchor.barcode)!==barcode||
+       anchor.status!=='active'||anchor.model_status!=='active'||p.ambiguous||!p.modelCode||
+       anchor.model_code!==`fundango:${p.modelCode.toLowerCase()}`||
+       !sameAifVariantSize(anchor.size,size)||!/^\d{3}$/.test(color)||
+       aifReceiptDifferentColor(anchor,n)||!blockers.length) return null;
+    const ae=aifReceiptFundangoEvidence(anchor);
+    if(ae.ambiguous||ae.models.length!==1||ae.models[0]!==p.modelCode||ae.colors.length!==1||ae.colors[0]!==color) return null;
+    for(const v of blockers) {
+      const ev=aifReceiptFundangoEvidence(v);
+      if(!aifReceiptMergeSameBrand(anchor,v)||String(v.model_id)===String(anchor.model_id)||
+         !/^fundango:[a-z0-9_]+_forit_\d+$/i.test(text(v.model_code))||
+         !['active','inactive'].includes(v.status)||v.model_status!=='active'||
+         !aifReceiptValidEan13(v.barcode,'290')||!sameAifVariantSize(v.size,size)||
+         ev.ambiguous||ev.models.length!==1||ev.models[0]!==p.modelCode||
+         ev.colors.length!==1||ev.colors[0]!==color) return null;
+    }
+    const ids=blockers.map(v=>String(v.id)).sort();
+    const codes=blockers.map(v=>text(v.barcode));
+    const all=[String(anchor.id),...ids].sort();
+    if(lockForWrite) {
+      // Write path only: lock before checking zero stock, including existing
+      // empty stock rows; the preview/diagnostic remains strictly SELECT-only.
+      const models=[...new Set([anchor,...blockers].map(v=>String(v.model_id)))].sort();
+      await client.query(`/* aif_empty_legacy_lock_models */ SELECT id FROM aif_product_models WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE`,[models]);
+      const fresh=(await client.query(`/* aif_empty_legacy_lock_variants */ SELECT v.id,v.model_id,v.barcode,v.size,v.color_code,v.color_name,v.status,v.attributes,
+        m.model_code,m.status AS model_status,m.brand_id FROM aif_product_variants v JOIN aif_product_models m ON m.id=v.model_id
+        WHERE v.id=ANY($1::uuid[]) ORDER BY v.id FOR UPDATE OF v`,[all])).rows;
+      if(fresh.length!==all.length||fresh.some(v=>{
+        const old=[anchor,...blockers].find(x=>String(x.id)===String(v.id));
+        return !old||['model_id','barcode','size','color_code','color_name','status','model_code','model_status','brand_id'].some(k=>String(old[k]??'')!==String(v[k]??''))||
+          JSON.stringify(old.attributes)!==JSON.stringify(v.attributes);
+      })) return null;
+      await client.query(`/* aif_empty_legacy_lock_stock */ SELECT variant_id,location_id FROM aif_stock WHERE variant_id=ANY($1::uuid[]) ORDER BY variant_id,location_id FOR UPDATE`,[ids]);
+    }
+    const owners=await readAifReceiptBarcodeOwners(client,barcode);
+    if(owners.length!==1||String(owners[0].id)!==String(anchor.id)||text(owners[0].barcode)!==barcode) return null;
+    const proof=(await client.query(`/* aif_empty_legacy_target_supplier */ SELECT sc.supplier_size,sc.supplier_color_code
+      FROM aif_variant_supplier_codes sc WHERE sc.variant_id=$1 AND sc.supplier_id=$2
+        AND COALESCE(sc.is_active,true)=true AND lower(btrim(sc.supplier_product_code))=lower(btrim($3))
+        AND btrim(sc.supplier_barcode)=$4`,[anchor.id,supplierId,product,barcode])).rows;
+    if(!proof.length||proof.some(r=>text(r.supplier_color_code)!==color||!sameAifVariantSize(r.supplier_size,size))) return null;
+    const receipts=(await client.query(`/* aif_empty_legacy_target_receipt */ SELECT rw.supplier_size,rw.supplier_color_code
+      FROM aif_import_rows rw JOIN aif_import_batches b ON b.id=rw.batch_id
+      WHERE rw.variant_id=$1 AND b.supplier_id=$2 AND rw.status='committed'
+        AND lower(btrim(rw.supplier_product_code))=lower(btrim($3)) AND btrim(rw.normalized->>'barcode')=$4`,[anchor.id,supplierId,product,barcode])).rows;
+    if(!receipts.length||receipts.some(r=>text(r.supplier_color_code)!==color||!sameAifVariantSize(r.supplier_size,size))) return null;
+    const legacy=(await client.query(`/* aif_empty_legacy_provenance */ SELECT variant_id,legacy_barcode,original_title,legacy_product_code,legacy_original_code,process_status
+      FROM aif_legacy_migration_rows WHERE variant_id=ANY($1::uuid[])`,[ids])).rows;
+    for(const v of blockers) {
+      const rows=legacy.filter(r=>String(r.variant_id)===String(v.id));
+      if(!rows.length||rows.some(r=>{
+        const parts=[r.original_title,r.legacy_product_code,r.legacy_original_code].map(aifFundangoCodeParts);
+        return r.process_status!=='done'||text(r.legacy_barcode)!==text(v.barcode)||parts.some(x=>x.ambiguous||x.modelCode!==p.modelCode||(x.colorCode&&x.colorCode!==color))||!parts.some(x=>x.colorCode===color);
+      })) return null;
+    }
+    const refs=(await client.query(`/* aif_empty_legacy_dependencies */ SELECT
+      EXISTS(SELECT 1 FROM aif_stock WHERE variant_id=ANY($1::uuid[]) AND (COALESCE(qty,0)<>0 OR COALESCE(reserved_qty,0)<>0)) AS stock,
+      EXISTS(SELECT 1 FROM aif_variant_supplier_codes WHERE variant_id=ANY($1::uuid[]) OR supplier_barcode=ANY($2::text[])) AS supplier,
+      EXISTS(SELECT 1 FROM aif_import_rows WHERE variant_id=ANY($1::uuid[]) OR normalized->>'barcode'=ANY($2::text[])) AS receipt,
+      EXISTS(SELECT 1 FROM aif_variant_barcode_aliases WHERE source_variant_id=ANY($1::uuid[]) OR target_variant_id=ANY($1::uuid[]) OR barcode=ANY($2::text[])) AS alias,
+      EXISTS(SELECT 1 FROM aif_variant_identity_merges WHERE source_variant_id=ANY($1::uuid[]) OR target_variant_id=ANY($1::uuid[])) AS merge`,[ids,codes])).rows[0];
+    if(!refs||Object.values(refs).some(v=>v!==false)) return null;
+    // These optional operational tables are checked when installed. Historical
+    // sales/documents are left intact; open inventory/order/transfer work is not ignored.
+    const guards=[
+      [['aif_shopify_variant_map'],`SELECT 1 FROM aif_shopify_variant_map WHERE variant_id=ANY($1::uuid[]) LIMIT 1`],
+      [['aif_shopify_sync_outbox'],`SELECT 1 FROM aif_shopify_sync_outbox WHERE variant_id=ANY($1::uuid[]) LIMIT 1`],
+      [['aif_shopify_product_export_items'],`SELECT 1 FROM aif_shopify_product_export_items WHERE variant_id=ANY($1::uuid[]) LIMIT 1`],
+      [['aif_shopify_price_sync_state'],`SELECT 1 FROM aif_shopify_price_sync_state WHERE variant_id=ANY($1::uuid[]) LIMIT 1`],
+      [['aif_stock_retail_book'],`SELECT 1 FROM aif_stock_retail_book WHERE variant_id=ANY($1::uuid[]) AND (qty<>0 OR book_value<>0) LIMIT 1`],
+      [['aif_stock_retail_transfer_buffer'],`SELECT 1 FROM aif_stock_retail_transfer_buffer WHERE variant_id=ANY($1::uuid[]) AND (qty<>0 OR book_value<>0) LIMIT 1`],
+      [['aif_inventory_count_lines','aif_inventory_counts'],`SELECT 1 FROM aif_inventory_count_lines l JOIN aif_inventory_counts p ON p.id=l.count_id WHERE l.variant_id=ANY($1::uuid[]) AND p.status IN ('draft','counting','review') LIMIT 1`],
+      [['aif_opening_inventory_lines','aif_opening_inventory_sessions'],`SELECT 1 FROM aif_opening_inventory_lines l JOIN aif_opening_inventory_sessions p ON p.id=l.session_id WHERE l.variant_id=ANY($1::uuid[]) AND p.status IN ('draft','counting','review') LIMIT 1`],
+      [['aif_shop_reservation_lines','aif_shop_reservations'],`SELECT 1 FROM aif_shop_reservation_lines l JOIN aif_shop_reservations p ON p.id=l.reservation_id WHERE l.variant_id=ANY($1::uuid[]) AND p.status NOT IN ('fulfilled','released','cancelled','expired') LIMIT 1`],
+      [['aif_purchase_order_lines','aif_purchase_orders'],`SELECT 1 FROM aif_purchase_order_lines l JOIN aif_purchase_orders p ON p.id=l.order_id WHERE (l.variant_id=ANY($1::uuid[]) OR l.barcode=ANY($2::text[])) AND p.status IN ('draft','ordered','partially_received') LIMIT 1`,true],
+      [['aif_stock_transfer_document_lines','aif_stock_transfer_documents'],`SELECT 1 FROM aif_stock_transfer_document_lines l JOIN aif_stock_transfer_documents p ON p.id=l.document_id WHERE (l.variant_id::text=ANY($1::text[]) OR l.barcode=ANY($2::text[])) AND p.status IN ('draft','preparation') LIMIT 1`,true]
+    ];
+    const names=[...new Set(guards.flatMap(g=>g[0]))];
+    const installed=new Set((await client.query(`/* aif_empty_legacy_tables */ SELECT name FROM unnest($1::text[]) AS t(name) WHERE to_regclass('public.'||name) IS NOT NULL`,[names])).rows.map(r=>r.name));
+    for(const [tables,sql,withCodes] of guards) {
+      if(tables.every(t=>!installed.has(t))) continue;
+      if(!tables.every(t=>installed.has(t))) return null;
+      if((await client.query(`/* aif_empty_legacy_open_reference */ ${sql}`,withCodes?[ids,codes]:[ids])).rowCount) return null;
+    }
+    return blockers.map(v=>({variantId:String(v.id),barcode:text(v.barcode),modelCode:v.model_code,reason:'verified_current_ean_empty_legacy_record_not_merged'}));
+  }
+
+  async function aifReceiptExpandIdentityTarget(client, target, { normalized, supplierId, supplierCode, lockForWrite=false }) {
     if (!target) return null;
     const n = normalized || {};
     const modelCode = aifReceiptCanonicalModelCode(n,supplierCode);
@@ -4551,6 +4654,11 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         (text(anchor.barcode)&&text(anchor.barcode).toLowerCase()===text(v.barcode).toLowerCase()) ||
         (!aifReceiptKnownDifferentModel(anchor,v) && aifReceiptPotentialSameColor(anchor,v))));
     if(physicalCandidates.some(v=>String(v.id)!==String(anchor.id) && !aifReceiptMergeSameProduct(anchor,v))) {
+      const others=physicalCandidates.filter(v=>String(v.id)!==String(anchor.id));
+      // Do not mix the empty-label exception with any automatic identity merge.
+      const historical=others.every(v=>!aifReceiptMergeSameProduct(anchor,v))
+        ? await aifReceiptEmptyLegacyBypass(client,anchor,others,{normalized:n,supplierId,supplierCode,lockForWrite,receiptMatch:target.receiptMatch}) : null;
+      if(historical) return {...anchor,receiptMatch:target.receiptMatch,receiptMergeMembers:[anchor],receiptMergeSources:[],receiptHistoricalCandidates:historical};
       throw aifReceiptIdentityError('Azonos méretű és színű régi készlet is található, de a teljes termékazonosító-kapcsolat nem bizonyított. Nem hagyunk külön készletet és nem vonjuk össze találomra.','receipt_identity_ambiguous',n.barcode);
     }
     const members = result.rows.filter(v => String(v.id)===String(anchor.id) || aifReceiptMergeSameProduct(anchor,v));
@@ -4933,7 +5041,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
   }
   // AIF_RECEPTION_STOCK_MERGE_V4_END
 
-  async function findAifReceiptIdentityTarget(client, { normalized, supplierId = null, supplierCode = '' }) {
+  async function findAifReceiptIdentityTarget(client, { normalized, supplierId = null, supplierCode = '', lockForWrite=false }) {
     const n = normalized || {};
     const barcode = text(n.barcode || n.supplierBarcode);
     const size = text(n.size || n.supplierSize);
@@ -4985,7 +5093,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
             });
         }
       }
-      return aifReceiptExpandIdentityTarget(client,{ ...owner, receiptMatch: 'barcode_or_alias' },{normalized:n,supplierId,supplierCode});
+      return aifReceiptExpandIdentityTarget(client,{ ...owner, receiptMatch: 'barcode_or_alias' },{normalized:n,supplierId,supplierCode,lockForWrite});
     }
 
     const modelCode = aifReceiptCanonicalModelCode(n, supplierCode);
@@ -11422,6 +11530,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           }
         }
         delete normalized.aifReceiptStockMerges;
+        delete normalized.aifReceiptHistoricalCandidates;
         const rowSnCod = emptyToNull(row.sn_cod);
         if (rowSnCod && !emptyToNull(normalized.snCod ?? normalized.sn_cod)) {
           normalized.snCod = rowSnCod;
@@ -11508,8 +11617,11 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         delete normalized.status;
 
         let receiptTarget = await findAifReceiptIdentityTarget(client, {
-          normalized, supplierId: batch.supplier_id, supplierCode: batch.supplier_code,
+          normalized, supplierId: batch.supplier_id, supplierCode: batch.supplier_code, lockForWrite:true,
         });
+        if(receiptTarget?.receiptHistoricalCandidates?.length) {
+          normalized.aifReceiptHistoricalCandidates=receiptTarget.receiptHistoricalCandidates;
+        }
         receiptTarget = await mergeAifReceiptIdentityStock(client, {
           target:receiptTarget,normalized,supplierId:batch.supplier_id,supplierCode:batch.supplier_code,
           priceChoices,rowId:row.id,priceChangeContext,
@@ -11651,6 +11763,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           colorName: normalized.colorName || null,
           size: normalized.size || null,
           stockMerges: normalized.aifReceiptStockMerges || [],
+          historicalCandidates: normalized.aifReceiptHistoricalCandidates || [],
         });
 
         await client.query(`RELEASE SAVEPOINT ${savepointName}`);
