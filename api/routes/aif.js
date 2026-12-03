@@ -19,7 +19,7 @@ import createAifShopModulesRouter from "./aif/shopModules.js";
 import createAifShopifyWarehouseReadRouter from "./aif/shopifyWarehouseRead.js";
 import createAifLegacyExportRouter from "./aif/legacyExport.js";
 import createAifGiveawaysRouter from "./aif/giveaways.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { aifImageGallery, aifImageUrl, aifValidatedGallery, aifGalleryFamilyKey } from "../lib/aifImageGallery.js";
 import { ensureAifShopifyImageSchema, enqueueAifShopifyImagesForVariant } from "../lib/aifShopifyImages.js";
 import fs from "node:fs";
@@ -6628,7 +6628,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       lineCount: toInt(src.lineCount ?? src.line_count ?? body.lineCount ?? body.line_count) || 0,
       totalQty: toInt(src.totalQty ?? src.total_qty ?? body.totalQty ?? body.total_qty) || 0,
       note: emptyToNull(src.note || body.note),
-      rawMeta: src && typeof src === "object" ? src : {},
+      rawMeta: Object.fromEntries(Object.entries(src).filter(([key]) => key !== "aifReceptionForeignNoteV1")),
     };
   }
 
@@ -7499,7 +7499,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       if (src.note !== undefined) add("note", emptyToNull(src.note));
       if (src && typeof src === "object") {
         sets.push(`raw_meta=COALESCE(raw_meta,'{}'::jsonb) || $${i++}::jsonb`);
-        args.push(JSON.stringify(src));
+        const { aifReceptionForeignNoteV1: _foreignNote, ...headerMeta } = src;
+        args.push(JSON.stringify(headerMeta));
       }
 
       if (sets.length) {
@@ -7663,6 +7664,190 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
   }
 
 
+
+  // AIF_RECEPTION_FOREIGN_NOTE_V31_20261203_BEGIN
+  // Independent, informational metadata. Never pass these fields to the
+  // accounting header update, import calculation, stock or Shopify code.
+  const AIF_RECEPTION_FOREIGN_KEY = 'aifReceptionForeignNoteV1';
+  const AIF_RECEPTION_FOREIGN_CURRENCIES = new Set(['EUR','USD','HUF','GBP','PLN','CHF']);
+
+  function aifReceptionForeignAmount(value) {
+    if (value == null || value === '') return null;
+    if (typeof value !== 'string' || value.length > 64) throw new Error('Érvénytelen devizaösszeg.');
+    let s = value.trim().replace(/[\s\u00a0\u202f]/g, '');
+    if (!s) return null;
+    const negative = s.startsWith('-');
+    if (negative) s = s.slice(1);
+    if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(s)) s = s.replace(/\./g, '').replace(',', '.');
+    else if (/^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(s)) s = s.replace(/,/g, '');
+    else s = s.replace(',', '.');
+    if (!/^\d{1,15}(?:\.\d{1,2})?$/.test(s)) throw new Error('Érvénytelen devizaösszeg.');
+    const [whole, fraction=''] = s.split('.');
+    const canonical = whole.replace(/^0+(?=\d)/, '') + '.' + fraction.padEnd(2, '0');
+    return negative && canonical !== '0.00' ? '-' + canonical : canonical;
+  }
+
+  router.patch('/receptions/:id/foreign-note', requireAdminOrSecret, async (req, res) => {
+    const id = text(req.params.id);
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) return res.status(400).json({error:'Érvénytelen receptióazonosító.'});
+    const body = req.body;
+    let amount, currency, expectedVersion;
+    try {
+      if (!body || typeof body !== 'object' || Array.isArray(body) ||
+          Object.keys(body).some(k => !['amount','currency','expectedVersion'].includes(k)) ||
+          !Object.hasOwn(body,'amount') || !Object.hasOwn(body,'currency') || !Object.hasOwn(body,'expectedVersion')) throw new Error('Érvénytelen devizaadat.');
+      amount = aifReceptionForeignAmount(body.amount);
+      if (body.currency !== null && typeof body.currency !== 'string') throw new Error('Érvénytelen deviza.');
+      currency = text(body.currency).toUpperCase() || null;
+      if (currency && !AIF_RECEPTION_FOREIGN_CURRENCIES.has(currency)) throw new Error('Érvénytelen deviza.');
+      if (amount !== null && !currency) throw new Error('Válaszd ki a devizát.');
+      expectedVersion = body.expectedVersion;
+      if (expectedVersion !== null && (typeof expectedVersion !== 'string' || !/^[0-9a-f-]{36}$/i.test(expectedVersion))) throw new Error('Érvénytelen mentési verzió.');
+    } catch (error) { return res.status(400).json({error:error.message}); }
+
+    const note = { amount, currency, version: randomUUID(), updatedAt: new Date().toISOString(), updatedBy: actorFrom(req) };
+    let client;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+      await client.query("SET LOCAL lock_timeout='1500ms'");
+      await client.query("SET LOCAL statement_timeout='5000ms'");
+      const before = await client.query(`SELECT raw_meta,
+          (to_jsonb(r)-'raw_meta'-'updated_at') AS protected_fields
+        FROM aif_receptions r WHERE id=$1::uuid FOR UPDATE`, [id]);
+      if (!before.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({error:'Receptió nem található.'});
+      }
+      const old = before.rows[0];
+      if (old.raw_meta !== null && (typeof old.raw_meta !== 'object' || Array.isArray(old.raw_meta))) throw new Error('A receptió metaadata ellenőrzést igényel.');
+      const raw = old.raw_meta || {};
+      const currentVersion = raw[AIF_RECEPTION_FOREIGN_KEY]?.version ?? null;
+      if (currentVersion !== expectedVersion) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({error:'A devizaadatot közben más módosította. Nyisd meg újra a receptiót.'});
+      }
+      // Only this one JSON property is written, even for committed receptions.
+      const saved = await client.query(`UPDATE aif_receptions AS r
+        SET raw_meta=jsonb_set(COALESCE(raw_meta,'{}'::jsonb), ARRAY[$2]::text[], $3::jsonb, true)
+        WHERE id=$1::uuid
+        RETURNING raw_meta, (to_jsonb(r)-'raw_meta'-'updated_at') AS protected_fields`,
+        [id, AIF_RECEPTION_FOREIGN_KEY, JSON.stringify(note)]);
+      const row = saved.rows[0];
+      if (saved.rowCount !== 1 || JSON.stringify(row.protected_fields) !== JSON.stringify(old.protected_fields)) throw new Error('Nem tervezett receptióváltozás.');
+      const { [AIF_RECEPTION_FOREIGN_KEY]: oldNote, ...oldOther } = raw;
+      const { [AIF_RECEPTION_FOREIGN_KEY]: newNote, ...newOther } = row.raw_meta;
+      if (JSON.stringify(oldOther) !== JSON.stringify(newOther) || newNote?.version !== note.version || newNote?.amount !== amount || newNote?.currency !== currency) throw new Error('Nem tervezett metaadatváltozás.');
+      await client.query('COMMIT');
+      res.json({ok:true, foreignNote:newNote});
+    } catch (error) {
+      if (client) try { await client.query('ROLLBACK'); } catch {}
+      console.error('AIF foreign note save failed',error);
+      res.status(500).json({error:'A devizaadat mentése nem sikerült. Nyisd meg újra a receptiót a mentett állapot ellenőrzéséhez.'});
+    } finally { client?.release(); }
+  });
+
+  // Official BNR XML. The quotation is a display value (including the
+  // published multiplier), not a rate used in any reception calculation.
+  const aifBnrCache = new Map();
+  const aifBnrInflight = new Map();
+  const aifBnrFailures = new Map();
+  function aifBnrToday() {
+    const parts = new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Bucharest',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+    return ['year','month','day'].map(k=>parts.find(p=>p.type===k).value).join('-');
+  }
+  function aifBnrValidDate(s) {
+    if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const d = new Date(s+'T12:00:00Z');
+    return Number.isFinite(d.getTime()) && d.toISOString().slice(0,10) === s;
+  }
+  function aifBnrParseXml(xml) {
+    if (typeof xml !== 'string' || /<!DOCTYPE|<!ENTITY/i.test(xml) || !/<(?:\w+:)?DataSet\b/.test(xml) ||
+        !/<(?:\w+:)?OrigCurrency>\s*RON\s*<\/(?:\w+:)?OrigCurrency>/.test(xml)) throw new Error('Invalid BNR XML');
+    const days = new Map();
+    const attr = (s,k) => s.match(new RegExp('(?:^|\\s)'+k+'\\s*=\\s*["\']([^"\']+)["\']'))?.[1];
+    for (const cube of xml.matchAll(/<(?:\w+:)?Cube\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?Cube\s*>/g)) {
+      const date = attr(cube[1],'date');
+      if (!aifBnrValidDate(date) || days.has(date)) throw new Error('Invalid BNR quotation date');
+      const rates = new Map();
+      for (const rate of cube[2].matchAll(/<(?:\w+:)?Rate\b([^>]*)>\s*([^<]+?)\s*<\/(?:\w+:)?Rate\s*>/g)) {
+        const currency = attr(rate[1],'currency');
+        const multiplier = attr(rate[1],'multiplier') || '1';
+        const value = rate[2].trim();
+        if (!/^[A-Z]{3}$/.test(currency || '') || !/^\d{1,7}$/.test(multiplier) || Number(multiplier)<1 || !/^\d{1,10}(?:\.\d{1,10})?$/.test(value) || Number(value)<=0 || rates.has(currency)) throw new Error('Invalid BNR rate');
+        rates.set(currency,{rate:value,multiplier:Number(multiplier)});
+      }
+      if (!rates.size) throw new Error('Empty BNR day');
+      days.set(date,rates);
+    }
+    if (!days.size) throw new Error('Empty BNR archive');
+    return days;
+  }
+  async function aifBnrFeed(key) {
+    const cached = aifBnrCache.get(key);
+    if (cached && cached.until > Date.now()) return cached.days;
+    if (aifBnrInflight.has(key)) return aifBnrInflight.get(key);
+    if ((aifBnrFailures.get(key)||0)>Date.now() || aifBnrInflight.size>=5) throw new Error('BNR temporarily unavailable');
+    const today = aifBnrToday();
+    if (key !== 'daily' && (!/^\d{4}$/.test(key) || Number(key)<2005 || key>today.slice(0,4))) throw new Error('Invalid BNR archive');
+    const url = key === 'daily' ? 'https://curs.bnr.ro/nbrfxrates.xml' : `https://curs.bnr.ro/files/xml/years/nbrfxrates${key}.xml`;
+    const task = (async()=>{
+      const response = await fetch(url,{headers:{Accept:'application/xml,text/xml;q=0.9'},redirect:'error',signal:AbortSignal.timeout(8000)});
+      if (!response.ok || !response.body) throw new Error('BNR HTTP '+response.status);
+      let bytes=0;
+      const chunks=[];
+      for await (const chunk of response.body) {
+        bytes += chunk.length;
+        if (bytes>2_000_000) throw new Error('BNR response too large');
+        chunks.push(Buffer.from(chunk));
+      }
+      const days=aifBnrParseXml(Buffer.concat(chunks).toString('utf8'));
+      if (key!=='daily' && [...days.keys()].some(d=>!d.startsWith(key+'-'))) throw new Error('BNR archive year mismatch');
+      if (key==='daily' && days.size!==1) throw new Error('BNR daily format mismatch');
+      const ttl=key==='daily' || key===today.slice(0,4) ? 5*60_000 : 24*60*60_000;
+      aifBnrCache.delete(key);
+      aifBnrCache.set(key,{days,until:Date.now()+ttl});
+      while(aifBnrCache.size>8) aifBnrCache.delete(aifBnrCache.keys().next().value);
+      aifBnrFailures.delete(key);
+      return days;
+    })();
+    aifBnrInflight.set(key,task);
+    try { return await task; }
+    catch (error) { aifBnrFailures.set(key,Date.now()+30_000); throw error; }
+    finally { aifBnrInflight.delete(key); }
+  }
+  async function aifBnrQuote(date,currency) {
+    const year=date.slice(0,4), today=aifBnrToday();
+    let days=new Map(await aifBnrFeed(year));
+    const latest=[...days.keys()].sort().at(-1);
+    // The yearly file may not include today's publication yet.
+    if (year===today.slice(0,4) && date>latest) {
+      const daily=await aifBnrFeed('daily');
+      for (const [d,rates] of daily) days.set(d,rates);
+    }
+    let actual=[...days.keys()].filter(d=>d<=date).sort().at(-1);
+    if (!actual && Number(year)>2005) {
+      days=await aifBnrFeed(String(Number(year)-1));
+      actual=[...days.keys()].filter(d=>d<=date).sort().at(-1);
+    }
+    if (!actual || (Date.parse(date)-Date.parse(actual))/86400000>10) return null;
+    const rate=days.get(actual)?.get(currency);
+    return rate ? {currency,requestedDate:date,rateDate:actual,exactDate:actual===date,...rate,source:'BNR'} : null;
+  }
+  router.get('/receptions/bnr-reference', requireAuthed, async (req,res)=>{
+    const date=typeof req.query.date==='string'?req.query.date:'';
+    const currency=typeof req.query.currency==='string'?req.query.currency.toUpperCase():'';
+    if (!aifBnrValidDate(date) || date<'2005-07-01' || date>aifBnrToday() || !AIF_RECEPTION_FOREIGN_CURRENCIES.has(currency)) return res.status(400).json({error:'Érvénytelen számladátum vagy deviza.'});
+    try {
+      const quote=await aifBnrQuote(date,currency);
+      if (!quote) return res.status(404).json({error:'Nincs BNR-jegyzés erre a dátumra.'});
+      res.json({ok:true,...quote});
+    } catch (error) {
+      console.warn('AIF BNR reference unavailable',error?.message);
+      res.status(503).json({error:'A BNR árfolyam jelenleg nem érhető el.'});
+    }
+  });
+  // AIF_RECEPTION_FOREIGN_NOTE_V31_20261203_END
 
   router.patch("/receptions/:id", requireAuthed, handleReceptionHeaderUpdate);
   router.post("/receptions/:id/update", requireAuthed, handleReceptionHeaderUpdate);
