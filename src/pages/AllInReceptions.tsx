@@ -23,6 +23,7 @@ import {
   Settings,
   MoveRight,
   MoreVertical,
+  Lock,
   Trash2,
   X,
 } from "lucide-react";
@@ -284,7 +285,6 @@ const statCard = "rounded-2xl border border-white/12 bg-white/[0.06] p-4 shadow-
 const lightPanel = "rounded-2xl border border-white/14 bg-[#404a5b] p-4 text-white shadow-lg";
 const lightLabel = "grid gap-1.5 text-xs text-white/70 font-normal";
 const lightInput = "h-10 rounded-xl border border-white/18 bg-[#3f4959] px-3 text-sm text-white caret-white outline-none placeholder:text-white/45 selection:bg-[#2a8d8b]/35 focus:border-white/45 disabled:opacity-55 font-normal";
-const lightSelect = `${lightInput} pr-8`;
 const rowLabel = "grid gap-1 text-[10px] uppercase tracking-[0.05em] text-white/52 font-normal";
 const rowInput = "h-8 w-full min-w-0 rounded-md border border-white/16 bg-[#303b4e] px-2 text-[11px] text-white caret-white outline-none transition placeholder:text-white/35 focus:border-[#2a8d8b]/80 focus:ring-1 focus:ring-[#2a8d8b]/20 disabled:opacity-45 font-normal";
 const rowRead = "flex h-8 min-w-0 items-center justify-end rounded-md border border-white/12 bg-white/[0.05] px-2 text-[11px] tabular-nums text-white/72 font-normal";
@@ -307,12 +307,18 @@ function SmartSelect({
   onChange,
   placeholder = "Válassz",
   disabled = false,
+  shortLabel = false,
+  compact = false,
+  ariaLabel,
 }: {
   value: string;
   options: UiSelectOption[];
   onChange: (value: string) => void;
   placeholder?: string;
   disabled?: boolean;
+  shortLabel?: boolean;
+  compact?: boolean;
+  ariaLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState<{ left: number; width: number; top?: number; bottom?: number } | null>(null);
@@ -358,12 +364,18 @@ function SmartSelect({
     };
   }, [open, updatePosition]);
 
+  function focusOption() {
+    const menu = menuRef.current;
+    (menu?.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]:not(:disabled)') || menu?.querySelector<HTMLButtonElement>('[role="option"]:not(:disabled)'))?.focus();
+  }
   return (
     <div className="min-w-0">
       <button
         ref={triggerRef}
         type="button"
         disabled={disabled}
+        aria-label={ariaLabel}
+        title={selected?.label || placeholder}
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => {
@@ -371,13 +383,19 @@ function SmartSelect({
           if (!open) updatePosition();
           setOpen((current) => !current);
         }}
-        className={`flex h-10 w-full min-w-0 items-center justify-between gap-2 rounded-xl border px-3 text-left text-xs text-white outline-none transition ${
+        onKeyDown={(event) => {
+          if (disabled || !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+          event.preventDefault();
+          if (!open) { updatePosition(); setOpen(true); window.requestAnimationFrame(focusOption); }
+          else focusOption();
+        }}
+        className={`flex ${compact ? "h-9 px-2.5 rounded-lg" : "h-10 px-3 rounded-xl"} w-full min-w-0 items-center justify-between gap-1.5 border text-left text-xs text-white outline-none transition ${
           open
             ? "border-[#7bd7d4]/55 bg-[#465264] ring-2 ring-[#7bd7d4]/18"
             : "border-white/22 bg-[#3f4959] hover:bg-[#465264]"
         } disabled:cursor-not-allowed disabled:opacity-45`}
       >
-        <span className={`truncate ${selected ? "text-white" : "text-white/48"}`}>{selected?.label || placeholder}</span>
+        <span className={`truncate ${selected ? "text-white" : "text-white/48"}`}>{shortLabel ? (value || "–") : (selected?.label || placeholder)}</span>
         <ChevronDown size={14} className={`shrink-0 text-white/55 transition-transform ${open ? "rotate-180" : ""}`} />
       </button>
 
@@ -385,6 +403,18 @@ function SmartSelect({
         <div
           ref={menuRef}
           role="listbox"
+          aria-label={ariaLabel || placeholder}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") { event.stopPropagation(); setOpen(false); triggerRef.current?.focus(); return; }
+            if (event.key === "Tab") { setOpen(false); return; }
+            if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+            const buttons = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]:not(:disabled)') || []);
+            if (!buttons.length) return;
+            event.preventDefault();
+            const index = buttons.findIndex((button) => button === document.activeElement);
+            const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
+            buttons[next]?.focus();
+          }}
           className="overflow-hidden rounded-xl border border-[#7bd7d4]/48 bg-[#26364c] p-1 shadow-[0_18px_46px_rgba(2,6,23,0.58)]"
           style={{ position: "fixed", zIndex: 900, left: position.left, width: position.width, top: position.top, bottom: position.bottom }}
         >
@@ -402,12 +432,13 @@ function SmartSelect({
                     if (option.disabled) return;
                     onChange(option.value);
                     setOpen(false);
+                    triggerRef.current?.focus();
                   }}
                   className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition disabled:opacity-40 ${
                     active ? "bg-[#2a8d8b] text-white" : "bg-[#354153] text-white/90 hover:bg-[#415064]"
                   }`}
                 >
-                  <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                  <span className="min-w-0 flex-1 whitespace-normal break-words leading-4">{option.label}</span>
                   {active ? (
                     <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[#d8fffd] text-[#176b69]">
                       <Check size={15} strokeWidth={2.8} />
@@ -426,6 +457,94 @@ function SmartSelect({
 
 // AIF_RECEPTION_PAYMENT_BADGE_V29: nincs pasztell szin es vastag keret.
 // Zold = sajat #108D8B, piros = #E21C2A, sarga = #FACC15.
+// AIF_RECEPTION_FOREIGN_NOTE_V31_20261203: informational only.
+const RECEPTION_FOREIGN_KEY = "aifReceptionForeignNoteV1";
+const RECEPTION_FOREIGN_OPTIONS: UiSelectOption[] = [
+  { value: "", label: "Nincs megadva" },
+  { value: "EUR", label: "EUR · Euró" },
+  { value: "USD", label: "USD · USA-dollár" },
+  { value: "HUF", label: "HUF · Magyar forint" },
+  { value: "GBP", label: "GBP · Angol font" },
+  { value: "PLN", label: "PLN · Lengyel zloty" },
+  { value: "CHF", label: "CHF · Svájci frank" },
+];
+type ReceptionForeignNote = { amount: string | null; currency: string | null; version: string | null };
+type ReceptionBnrReference = { ok: true; currency: string; requestedDate: string; rateDate: string; rate: string; multiplier: number; exactDate: boolean; source: "BNR" };
+function readReceptionForeignNote(item: AifReceptionSummary): ReceptionForeignNote {
+  const note = (item as any)?.raw_meta?.[RECEPTION_FOREIGN_KEY];
+  return {
+    amount: typeof note?.amount === "string" ? note.amount : null,
+    currency: typeof note?.currency === "string" && RECEPTION_FOREIGN_OPTIONS.some(o => o.value === note.currency) ? note.currency : null,
+    version: typeof note?.version === "string" ? note.version : null,
+  };
+}
+function compactReceptionDecimal(value: unknown): string {
+  const s = String(value ?? "").trim();
+  // Only strip redundant fractional zeroes. Do not round a saved rate.
+  return /^-?\d+[.,]\d+$/.test(s) ? s.replace(/0+$/, "").replace(/[.,]$/, "") : s;
+}
+function receptionForeignAmount(value: string): string | null {
+  let s = value.trim().replace(/[\s\u00a0\u202f]/g, "");
+  if (!s) return null;
+  if (value.length > 64) throw new Error("Érvénytelen devizaösszeg.");
+  const negative = s.startsWith("-");
+  if (negative) s = s.slice(1);
+  if (/^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(s)) s = s.replace(/\./g, "").replace(",", ".");
+  else if (/^\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?$/.test(s)) s = s.replace(/,/g, "");
+  else s = s.replace(",", ".");
+  if (!/^\d{1,15}(?:\.\d{1,2})?$/.test(s)) throw new Error("Érvénytelen devizaösszeg.");
+  const [whole, fraction = ""] = s.split(".");
+  const result = whole.replace(/^0+(?=\d)/, "") + "." + fraction.padEnd(2, "0");
+  return negative && result !== "0.00" ? "-" + result : result;
+}
+function formatReceptionForeignAmount(value: string | null): string {
+  if (!value) return "";
+  const [whole, fraction] = value.split(".");
+  return whole.replace(/\B(?=(\d{3})+(?!\d))/g, ".") + (fraction === undefined ? "" : "," + fraction);
+}
+function useReceptionBnrReference(date: string, currency: string, receptionId: string) {
+  const key = `${receptionId}|${date}|${currency}`;
+  const [state, setState] = useState<{key:string; loading:boolean; quote:ReceptionBnrReference|null; error:string}>({key:"",loading:false,quote:null,error:""});
+  useEffect(() => {
+    if (!receptionId || !currency || !date) return;
+    if (!isoParts(date) || date > receptionQuickDate(0)) {
+      setState({key,loading:false,quote:null,error:"Nincs jegyzés"});
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    setState({key,loading:true,quote:null,error:""});
+    void fetchAifJsonLocal<ReceptionBnrReference>(`/receptions/bnr-reference?date=${encodeURIComponent(date)}&currency=${encodeURIComponent(currency)}`, {signal:controller.signal})
+      .then(quote => {
+        if (!active) return;
+        if (quote?.source !== "BNR" || quote.currency !== currency || quote.requestedDate !== date || !isoParts(quote.rateDate) || quote.rateDate > date || !/^\d+(?:\.\d+)?$/.test(quote.rate) || Number(quote.rate) <= 0 || !Number.isInteger(quote.multiplier) || quote.multiplier <= 0) throw new Error("Érvénytelen BNR-adat");
+        setState({key,loading:false,quote,error:""});
+      })
+      .catch(() => { if (active) setState({key,loading:false,quote:null,error:"Nem elérhető"}); });
+    return () => {active=false;controller.abort();};
+  }, [key,date,currency,receptionId]);
+  return receptionId && date && currency && state.key === key ? state : {key,loading:Boolean(receptionId && date && currency),quote:null,error:""};
+}
+const receptionHeaderGridCss = `
+  .aif-rec-head-layout { container-type:inline-size; min-width:0; }
+  .aif-rec-head-row1 { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:12px; align-items:end; }
+  .aif-rec-head-row2 { display:grid; grid-template-columns:90px 90px minmax(160px,1.3fr) 64px 90px minmax(195px,1.5fr) minmax(170px,1.05fr); gap:10px; align-items:end; }
+  .aif-rec-head-row3 { display:grid; grid-template-columns:minmax(160px,220px) minmax(0,1fr); gap:12px; }
+  .aif-rec-head-layout label,.aif-rec-head-layout input { min-width:0; }
+  .aif-rec-head-layout input { width:100%; }
+  @container (max-width:980px) {
+    .aif-rec-head-row1 { grid-template-columns:repeat(3,minmax(0,1fr)); }
+    .aif-rec-head-row2 { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  }
+  @container (max-width:650px) {
+    .aif-rec-head-row1,.aif-rec-head-row2,.aif-rec-head-row3 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .aif-rec-foreign-group,.aif-rec-bnr { grid-column:1/-1; }
+  }
+  @container (max-width:360px) {
+    .aif-rec-head-row1,.aif-rec-head-row2,.aif-rec-head-row3 { grid-template-columns:minmax(0,1fr); }
+  }
+`;
+
 type ReceptionPaymentStatus = "unpaid" | "partial" | "paid";
 const RECEPTION_PAYMENT_COLORS: Record<ReceptionPaymentStatus, string> = {
   unpaid: "#E21C2A", partial: "#FACC15", paid: "#108D8B",
@@ -637,11 +756,15 @@ function HungarianDatePicker({
   onChange,
   ariaLabel,
   maxDate,
+  compact = false,
+  disabled = false,
 }: {
   value: string;
   onChange: (value: string) => void;
   ariaLabel: string;
   maxDate?: string;
+  compact?: boolean;
+  disabled?: boolean;
 }) {
   const parsed = isoParts(value);
   const [open, setOpen] = useState(false);
@@ -689,10 +812,11 @@ function HungarianDatePicker({
       <button
         type="button"
         aria-label={ariaLabel}
+        disabled={disabled}
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
-        className={`flex h-11 w-full items-center justify-between rounded-xl border px-3 text-left text-[14px] font-semibold text-white outline-none transition ${
+        className={`flex ${compact ? "h-10 text-xs font-normal" : "h-11 text-[14px] font-semibold"} w-full min-w-0 items-center justify-between rounded-xl border px-3 text-left text-white outline-none transition disabled:opacity-50 ${
           open ? "border-[#7bd7d4]/55 bg-[#465264] ring-2 ring-[#7bd7d4]/18" : "border-white/22 bg-[#3f4959] hover:bg-[#465264]"
         }`}
       >
@@ -2089,6 +2213,7 @@ export default function AllInReceptions(_props: Props) {
   const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
   const [rowDrafts, setRowDrafts] = useState<Record<string, Record<string, unknown>>>({});
   const [receptionDraft, setReceptionDraft] = useState<Record<string, string>>({});
+  const bnrReference = useReceptionBnrReference(receptionDraft.invoiceDate || "", receptionDraft.foreignCurrency || "", detail?.item?.id || "");
   const [rowStatusFilter, setRowStatusFilter] = useState("all");
   const [rowNumberDescending, setRowNumberDescending] = useState(true);
   const [receptionListNumberDescending, setReceptionListNumberDescending] = useState(true);
@@ -2558,12 +2683,14 @@ export default function AllInReceptions(_props: Props) {
       invoiceDate: dateText(item.invoice_date) === "-" ? "" : dateText(item.invoice_date),
       receptionDate: dateText(item.reception_date) === "-" ? "" : dateText(item.reception_date),
       currencyCode: String(item.currency_code || ""),
-      exchangeRateToRon: String(item.exchange_rate_to_ron || ""),
+      exchangeRateToRon: compactReceptionDecimal(item.exchange_rate_to_ron ?? ""),
       tvaMode: mode,
-      tvaRate: String(item.tva_rate ?? ""),
+      tvaRate: compactReceptionDecimal(item.tva_rate ?? ""),
       shippingCost: String(item.shipping_cost ?? ""),
       invoiceGross: String(enteredInvoiceAmount),
       note: String((item as any).note || ""),
+      foreignAmount: formatReceptionForeignAmount(readReceptionForeignNote(item).amount),
+      foreignCurrency: readReceptionForeignNote(item).currency || "",
     };
   }
 
@@ -2631,58 +2758,65 @@ export default function AllInReceptions(_props: Props) {
   }
 
   async function saveReceptionHeader() {
-    if (!detail) return;
+    if (!detail || savingHeader) return;
+    const currentItem = detail.item;
+    const id = currentItem.id;
+    const original = buildReceptionDraft(currentItem);
+    const draft = { ...receptionDraft };
+    const originalNote = readReceptionForeignNote(currentItem);
+    const headerKeys = ["invoiceNumber", "avizNumber", "uitCode", "invoiceDate", "receptionDate", "currencyCode", "exchangeRateToRon", "tvaMode", "tvaRate", "shippingCost", "invoiceGross", "note"] as const;
+    const financialKeys = new Set(["exchangeRateToRon", "tvaRate", "shippingCost", "invoiceGross"]);
+    const headerChanged = headerKeys.some(key => financialKeys.has(key)
+      ? compactReceptionDecimal(draft[key]).replace(",", ".") !== compactReceptionDecimal(original[key]).replace(",", ".")
+      : (draft[key] || "") !== (original[key] || ""));
+    let headerSaved = false;
+    let foreignSaved = false;
     setSavingHeader(true);
     setMessage("");
     try {
-      const financials = receptionFinancialsFromEnteredAmount(
-        receptionDraft.invoiceGross,
-        receptionDraft.tvaMode,
-        receptionDraft.tvaMode === "no_tva" ? 0 : receptionDraft.tvaRate,
-      );
-      const saved = await apiAifUpdateReception(detail.item.id, {
-        invoiceNumber: receptionDraft.invoiceNumber,
-        avizNumber: receptionDraft.avizNumber,
-        uitCode: receptionDraft.uitCode,
-        invoiceDate: receptionDraft.invoiceDate,
-        receptionDate: receptionDraft.receptionDate,
-        currencyCode: receptionDraft.currencyCode,
-        exchangeRateToRon: receptionDraft.exchangeRateToRon,
-        tvaMode: receptionDraft.tvaMode,
-        tvaRate: receptionDraft.tvaMode === "no_tva" ? 0 : receptionDraft.tvaRate,
-        shippingCost: receptionDraft.shippingCost,
-        invoiceNet: financials.net,
-        invoiceVat: financials.vat,
-        invoiceGross: financials.gross,
-        note: receptionDraft.note,
-      } as any);
-      if (saved?.item) {
-        setDetail((prev) => prev ? { ...prev, item: { ...prev.item, ...saved.item } } : prev);
-        setReceptionDraft((prev) => ({
-          ...prev,
-          invoiceNumber: String(saved.item?.invoice_number ?? prev.invoiceNumber ?? ""),
-          avizNumber: String(saved.item?.aviz_number ?? saved.item?.avizNumber ?? prev.avizNumber ?? ""),
-          uitCode: String(saved.item?.uit_code ?? saved.item?.uitCode ?? prev.uitCode ?? ""),
-          invoiceDate: dateOnly(saved.item?.invoice_date) || prev.invoiceDate,
-          receptionDate: dateOnly(saved.item?.reception_date) || prev.receptionDate,
-          currencyCode: String(saved.item?.currency_code ?? prev.currencyCode ?? ""),
-          exchangeRateToRon: String(saved.item?.exchange_rate_to_ron ?? prev.exchangeRateToRon ?? ""),
-          tvaMode: String(saved.item?.tva_mode ?? prev.tvaMode ?? ""),
-          tvaRate: String(saved.item?.tva_rate ?? prev.tvaRate ?? ""),
-          shippingCost: String(saved.item?.shipping_cost ?? prev.shippingCost ?? ""),
-          invoiceGross: String(
-            String(saved.item?.tva_mode ?? prev.tvaMode ?? "") === "without_tva"
-              ? (saved.item?.invoice_net ?? prev.invoiceGross ?? "")
-              : (saved.item?.invoice_gross ?? prev.invoiceGross ?? "")
-          ),
-          note: String(saved.item?.note ?? prev.note ?? ""),
-        }));
+      const foreignAmount = receptionForeignAmount(draft.foreignAmount || "");
+      const foreignCurrency = draft.foreignCurrency || null;
+      if (foreignAmount !== null && !foreignCurrency) throw new Error("Válaszd ki a devizát.");
+      const foreignChanged = foreignAmount !== originalNote.amount || foreignCurrency !== originalNote.currency;
+      // Note-only saves never call the existing accounting handler.
+      if (headerChanged) {
+        const financials = receptionFinancialsFromEnteredAmount(draft.invoiceGross, draft.tvaMode, draft.tvaMode === "no_tva" ? 0 : draft.tvaRate);
+        const saved = await apiAifUpdateReception(id, {
+          invoiceNumber: draft.invoiceNumber,
+          avizNumber: draft.avizNumber,
+          uitCode: draft.uitCode,
+          invoiceDate: draft.invoiceDate,
+          receptionDate: draft.receptionDate,
+          currencyCode: draft.currencyCode,
+          exchangeRateToRon: draft.exchangeRateToRon,
+          tvaMode: draft.tvaMode,
+          tvaRate: draft.tvaMode === "no_tva" ? 0 : draft.tvaRate,
+          shippingCost: draft.shippingCost,
+          invoiceNet: financials.net,
+          invoiceVat: financials.vat,
+          invoiceGross: financials.gross,
+          note: draft.note,
+        } as any);
+        headerSaved = true;
+        if (saved?.item) {
+          setDetail(prev => prev?.item.id === id ? {...prev,item:{...prev.item,...saved.item}} : prev);
+          setReceptionDraft(prev => ({...prev,...buildReceptionDraft({...currentItem,...saved.item}),foreignAmount:draft.foreignAmount,foreignCurrency:draft.foreignCurrency}));
+        }
       }
-      await reloadDetail(detail.item.id);
-      await load();
-      setMessage("Receptió fejadatai mentve.");
+      if (foreignChanged) {
+        const saved = await fetchAifJsonLocal<{ok:true;foreignNote:ReceptionForeignNote}>(`/receptions/${encodeURIComponent(id)}/foreign-note`, {
+          method:"PATCH",
+          body:JSON.stringify({amount:foreignAmount,currency:foreignCurrency,expectedVersion:originalNote.version}),
+        });
+        if (!saved?.ok || !saved.foreignNote) throw new Error("A devizaadat mentése nem igazolt.");
+        foreignSaved = true;
+        setDetail(prev => prev?.item.id === id ? {...prev,item:{...prev.item,raw_meta:{...(prev.item as any).raw_meta,[RECEPTION_FOREIGN_KEY]:saved.foreignNote}}} : prev);
+        setReceptionDraft(prev => ({...prev,foreignAmount:formatReceptionForeignAmount(saved.foreignNote.amount),foreignCurrency:saved.foreignNote.currency || ""}));
+      }
+      if (headerChanged) { await reloadDetail(id); await load(); }
+      setMessage(headerChanged || foreignChanged ? "Receptió fejadatai mentve." : "Nincs mentendő változás.");
     } catch (e: any) {
-      showError(e?.message || "A receptió fejadatai nem menthetők.");
+      showError(`${headerSaved ? "A számlafejadatok mentve. " : ""}${foreignSaved ? "A devizaadat mentve. " : ""}${e?.message || "A receptió fejadatai nem menthetők."}`);
     } finally {
       setSavingHeader(false);
     }
@@ -3414,7 +3548,7 @@ export default function AllInReceptions(_props: Props) {
 
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   {String(detail.item.status || "").toLowerCase() === "committed" ? (
-                    <button className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/16 bg-black/10 px-3 text-xs text-white/90 transition hover:bg-white/[0.09]" type="button" disabled={busy} onClick={() => void (async () => { try { await reloadDetail(detail.item.id); await load(); } catch (error: any) { showError(error?.message || "Az aktuális árak frissítése nem sikerült."); } })()} title="A Raktárban jóváhagyott eladási árak újraolvasása"><RefreshCw size={15} /> Árak frissítése</button>
+                    <button className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/16 bg-black/10 px-3 text-xs text-white/90 transition hover:bg-white/[0.09]" type="button" disabled={busy || savingHeader} onClick={() => void (async () => { try { await reloadDetail(detail.item.id); await load(); } catch (error: any) { showError(error?.message || "Az aktuális árak frissítése nem sikerült."); } })()} title="A Raktárban jóváhagyott eladási árak újraolvasása"><RefreshCw size={15} /> Árak frissítése</button>
                   ) : null}
                   <button
                     className="inline-flex h-10 items-center gap-2 rounded-xl border border-[#9be9e5]/36 bg-[#2a8d8b] px-3 text-xs text-white shadow-[0_8px_20px_rgba(42,141,139,0.18)] transition hover:bg-[#319c99]"
@@ -3431,7 +3565,7 @@ export default function AllInReceptions(_props: Props) {
                   <button className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/16 bg-black/10 px-3 text-xs text-white/90 transition hover:bg-white/[0.09]" onClick={() => exportReceptionPdf(detail.item.id)} disabled={busy} type="button">
                     <FileText size={15} /> PDF
                   </button>
-                  <button className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/20 bg-white/[0.08] px-3 text-xs text-white transition hover:bg-white/[0.13]" onClick={() => setDetail(null)} type="button">
+                  <button className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/20 bg-white/[0.08] px-3 text-xs text-white transition hover:bg-white/[0.13]" onClick={() => setDetail(null)} disabled={savingHeader} type="button">
                     <X size={15} /> Bezárás
                   </button>
                 </div>
@@ -3448,7 +3582,7 @@ export default function AllInReceptions(_props: Props) {
                     <span className="rounded-full border border-white/15 bg-black/10 px-2.5 py-1">Nettó {money((detail.item as any).invoice_net ?? receptionNetInvoiceValue(detail.item), detail.item.currency_code)}</span>
                     {n((detail.item as any).invoice_vat) > 0 ? <span className="rounded-full border border-white/15 bg-black/10 px-2.5 py-1">TVA {money((detail.item as any).invoice_vat, detail.item.currency_code)}</span> : null}
                     <span className="rounded-full border border-white/15 bg-black/10 px-2.5 py-1">{cell(detail.item.currency_code)}</span>
-                    <span className="rounded-full border border-white/15 bg-black/10 px-2.5 py-1">Árfolyam {cell(detail.item.exchange_rate_to_ron)}</span>
+                    <span className="rounded-full border border-white/15 bg-black/10 px-2.5 py-1">Árfolyam {compactReceptionDecimal(detail.item.exchange_rate_to_ron) || "-"}</span>
                     {detail.item.purchase_order_id ? (
                       <button className="rounded-full border border-orange-100/25 bg-orange-300/12 px-2.5 py-1 text-orange-50 transition hover:bg-orange-300/18" onClick={() => openLinkedPurchaseOrder(detail.item.purchase_order_id)} type="button">
                         {detail.item.purchase_order_number || "Kapcsolt rendelés"}
@@ -3538,28 +3672,30 @@ export default function AllInReceptions(_props: Props) {
                   </div>
                 </summary>
                 <div className="border-t border-white/8 bg-[#2b3749]/76 p-4">
-                  <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
-                    <label className={lightLabel}>Számlaszám<input className={lightInput} value={receptionDraft.invoiceNumber || ""} onChange={(e) => updateReceptionDraft("invoiceNumber", e.target.value)} /></label>
-                    <label className={lightLabel}>Aviz szám
-                      <input
-                        className={`${lightInput} font-mono tracking-[0.03em]`}
-                        value={receptionDraft.avizNumber || ""}
-                        onChange={(e) => updateReceptionDraft("avizNumber", e.target.value.toUpperCase().replace(/\s+/g, "").slice(0, 80))}
-                        placeholder={avizSettings.previewNumber || "pl. AVZ/2026/000001"}
-                      />
-                    </label>
-                    <label className={lightLabel}>UIT kód<input className={`${lightInput} font-mono tracking-[0.04em]`} maxLength={64} value={receptionDraft.uitCode || ""} onChange={(e) => updateReceptionDraft("uitCode", e.target.value.toUpperCase().replace(/\s+/g, "").slice(0, 64))} placeholder="UIT kód" /></label>
-                    <label className={lightLabel}>Számla dátuma<input className={lightInput} type="date" value={receptionDraft.invoiceDate || ""} onChange={(e) => updateReceptionDraft("invoiceDate", e.target.value)} /></label>
-                    <label className={lightLabel}>Receptió dátuma<input className={lightInput} type="date" value={receptionDraft.receptionDate || ""} onChange={(e) => updateReceptionDraft("receptionDate", e.target.value)} /><span className="mt-1 flex gap-2"><button type="button" className={neutralBtn} disabled={savingHeader || committingRows} onClick={() => updateReceptionDraft("receptionDate", receptionQuickDate(-1))}>Tegnap</button><button type="button" className={neutralBtn} disabled={savingHeader || committingRows} onClick={() => updateReceptionDraft("receptionDate", receptionQuickDate(0))}>Ma</button></span></label>
-                    <label className={lightLabel}>Pénznem<select className={lightSelect} value={receptionDraft.currencyCode || ""} onChange={(e) => updateReceptionDraft("currencyCode", e.target.value)}>{(meta?.currencies || []).map((c) => <option key={c.code} value={c.code}>{c.code} - {c.name}</option>)}</select></label>
-                    <label className={lightLabel}>Árfolyam RON<input className={lightInput} value={receptionDraft.exchangeRateToRon || ""} onChange={(e) => updateReceptionDraft("exchangeRateToRon", e.target.value)} /></label>
-                    <label className={lightLabel}>Beszerzési TVA<select className={lightSelect} value={receptionDraft.tvaMode || "no_tva"} onChange={(e) => updateReceptionDraft("tvaMode", e.target.value)}><option value="no_tva">Nincs beszerzési TVA</option><option value="without_tva">Nettó vételár + TVA</option><option value="with_tva">Bruttó vételár, TVA benne van</option></select></label>
-                    <label className={lightLabel}>TVA %<input className={lightInput} disabled={receptionDraft.tvaMode === "no_tva"} value={receptionDraft.tvaMode === "no_tva" ? "0" : (receptionDraft.tvaRate || "")} onChange={(e) => updateReceptionDraft("tvaRate", e.target.value)} /></label>
-                    <label className={lightLabel}>Szállítás<input className={lightInput} value={receptionDraft.shippingCost || ""} onChange={(e) => updateReceptionDraft("shippingCost", e.target.value)} /></label>
-                    <label className={lightLabel}>{receptionDraft.tvaMode === "without_tva" ? "Számla nettó összege" : receptionDraft.tvaMode === "with_tva" ? "Számla bruttó összege" : "Számla összege"}<input className={lightInput} value={receptionDraft.invoiceGross || ""} onChange={(e) => updateReceptionDraft("invoiceGross", e.target.value)} /></label>
-                    <label className={`${lightLabel} md:col-span-2 xl:col-span-4`}>Megjegyzés<input className={lightInput} value={receptionDraft.note || ""} onChange={(e) => updateReceptionDraft("note", e.target.value)} /></label>
+                  <style>{receptionHeaderGridCss}</style>
+                  <fieldset disabled={savingHeader} className="aif-rec-head-layout space-y-3.5 border-0 p-0 m-0">
+                    <div className="aif-rec-head-row1">
+                      <label className={lightLabel}>Számlaszám<input className={lightInput} value={receptionDraft.invoiceNumber || ""} onChange={(e) => updateReceptionDraft("invoiceNumber", e.target.value)} /></label>
+                      <label className={lightLabel}>Aviz szám<input className={`${lightInput} font-mono tracking-[0.03em]`} value={receptionDraft.avizNumber || ""} onChange={(e) => updateReceptionDraft("avizNumber", e.target.value.toUpperCase().replace(/\s+/g, "").slice(0, 80))} placeholder={avizSettings.previewNumber || "pl. AVZ/2026/000001"} /></label>
+                      <label className={lightLabel}>UIT kód<input className={`${lightInput} font-mono tracking-[0.04em]`} maxLength={64} value={receptionDraft.uitCode || ""} onChange={(e) => updateReceptionDraft("uitCode", e.target.value.toUpperCase().replace(/\s+/g, "").slice(0, 64))} placeholder="UIT kód" /></label>
+                      <div className={lightLabel}><span>Számla dátuma</span><HungarianDatePicker compact disabled={savingHeader} value={receptionDraft.invoiceDate || ""} ariaLabel="Számla dátuma" onChange={(v)=>updateReceptionDraft("invoiceDate",v)} /></div>
+                      <div className={lightLabel}><span>Receptió dátuma</span><div className="flex min-w-0 flex-wrap items-center gap-1"><div className="min-w-[118px] flex-1"><HungarianDatePicker compact disabled={savingHeader} value={receptionDraft.receptionDate || ""} ariaLabel="Receptió dátuma" onChange={(v)=>updateReceptionDraft("receptionDate",v)} /></div><button type="button" className={`${tinyBtn} h-10 px-2`} disabled={savingHeader || committingRows} onClick={() => updateReceptionDraft("receptionDate", receptionQuickDate(-1))}>Tegnap</button><button type="button" className={`${tinyBtn} h-10 px-2`} disabled={savingHeader || committingRows} onClick={() => updateReceptionDraft("receptionDate", receptionQuickDate(0))}>Ma</button></div></div>
+                    </div>
+                    <div className="aif-rec-head-row2">
+                      <div className={lightLabel}><span>Pénznem</span><SmartSelect shortLabel ariaLabel="Pénznem" disabled={savingHeader} value={receptionDraft.currencyCode || ""} onChange={(v)=>updateReceptionDraft("currencyCode",v)} options={(meta?.currencies || []).map(c=>({value:c.code,label:`${c.code} · ${c.name}`}))} /></div>
+                      <label className={lightLabel}>Árfolyam RON<input className={`${lightInput} text-right tabular-nums`} inputMode="decimal" value={receptionDraft.exchangeRateToRon || ""} onBlur={()=>updateReceptionDraft("exchangeRateToRon",compactReceptionDecimal(receptionDraft.exchangeRateToRon))} onChange={(e) => updateReceptionDraft("exchangeRateToRon", e.target.value)} /></label>
+                      <div className={lightLabel}><span>Beszerzési TVA</span><SmartSelect ariaLabel="Beszerzési TVA" disabled={savingHeader} value={receptionDraft.tvaMode || "no_tva"} onChange={(v)=>updateReceptionDraft("tvaMode",v)} options={[{value:"no_tva",label:"Nincs beszerzési TVA"},{value:"without_tva",label:"Nettó vételár + TVA"},{value:"with_tva",label:"Bruttó vételár, TVA benne van"}]} /></div>
+                      <label className={lightLabel}>TVA %<input className={`${lightInput} text-right tabular-nums !px-2`} inputMode="decimal" disabled={receptionDraft.tvaMode === "no_tva"} value={receptionDraft.tvaMode === "no_tva" ? "0" : (receptionDraft.tvaRate || "")} onBlur={()=>updateReceptionDraft("tvaRate",compactReceptionDecimal(receptionDraft.tvaRate))} onChange={(e) => updateReceptionDraft("tvaRate", e.target.value)} /></label>
+                      <label className={lightLabel}>Szállítás<input className={`${lightInput} text-right tabular-nums`} inputMode="decimal" value={receptionDraft.shippingCost || ""} onChange={(e) => updateReceptionDraft("shippingCost", e.target.value)} /></label>
+                      <div className={`${lightLabel} aif-rec-foreign-group`}><span className="text-[#d5eeed]">Számla devizaösszege</span><div className="flex min-w-0 gap-1.5"><input aria-label="Számla devizaösszege" className={`${lightInput} !w-0 flex-1 text-right tabular-nums`} inputMode="decimal" maxLength={64} placeholder="" value={receptionDraft.foreignAmount || ""} onChange={(e)=>updateReceptionDraft("foreignAmount",e.target.value)} onBlur={()=>{try{updateReceptionDraft("foreignAmount",formatReceptionForeignAmount(receptionForeignAmount(receptionDraft.foreignAmount || "")));}catch{}}} /><div className="w-[78px] shrink-0"><SmartSelect shortLabel ariaLabel="Deviza" disabled={savingHeader} value={receptionDraft.foreignCurrency || ""} options={RECEPTION_FOREIGN_OPTIONS} onChange={(v)=>updateReceptionDraft("foreignCurrency",v)} /></div></div></div>
+                      <div className={`${lightLabel} aif-rec-bnr`}><span className="truncate text-[#d5eeed]" title={bnrReference.quote ? `BNR · ${bnrReference.quote.rateDate}${bnrReference.quote.exactDate ? "" : " · utolsó elérhető jegyzés"}` : "BNR árfolyam"}>BNR árfolyam{bnrReference.quote ? ` · ${huDate(bnrReference.quote.rateDate)}` : ""}</span><div role="status" aria-live="polite" className="flex h-10 min-w-0 items-center justify-between gap-1.5 rounded-xl border border-[#7bd7d4]/24 bg-[#243747] px-2.5 text-xs tabular-nums text-[#ddfafa]" title={bnrReference.quote ? `${bnrReference.quote.multiplier} ${bnrReference.quote.currency} = ${bnrReference.quote.rate.replace(".",",")} RON · ${bnrReference.quote.rateDate}` : undefined}><span className="min-w-0 truncate">{bnrReference.loading ? "Betöltés…" : bnrReference.quote ? `${bnrReference.quote.multiplier} ${bnrReference.quote.currency} = ${bnrReference.quote.rate.replace(".", ",")} RON` : bnrReference.error || "–"}</span><Lock size={13} className="shrink-0 text-[#91d6d3]" /></div></div>
+                    </div>
+                    <div className="aif-rec-head-row3">
+                      <label className={lightLabel}>{receptionDraft.tvaMode === "without_tva" ? "Számla nettó összege" : receptionDraft.tvaMode === "with_tva" ? "Számla bruttó összege" : "Számla összege"}<input className={`${lightInput} text-right tabular-nums`} value={receptionDraft.invoiceGross || ""} onChange={(e) => updateReceptionDraft("invoiceGross", e.target.value)} /></label>
+                      <label className={lightLabel}>Megjegyzés<input className={lightInput} value={receptionDraft.note || ""} onChange={(e) => updateReceptionDraft("note", e.target.value)} /></label>
+                    </div>
                     <div className="flex items-end sm:hidden"><button className={primaryBtn} onClick={saveReceptionHeader} disabled={busy || savingHeader} type="button"><Save size={14} /> Mentés</button></div>
-                  </div>
+                  </fieldset>
                 </div>
               </details>
 
@@ -3579,13 +3715,7 @@ export default function AllInReceptions(_props: Props) {
                       onClick={() => setRowStatusFilter(rowStatusFilter === 'error' ? 'all' : 'error')}>
                       <AlertTriangle size={14} /> Csak hibás sorok ({errorRowCount})
                     </button>
-                    <select className={`${lightSelect} h-9 min-w-[178px]`} value={rowStatusFilter} onChange={(e) => setRowStatusFilter(e.target.value)}>
-                      <option value="active">Még dolgozandó sorok</option>
-                      <option value="all">Minden sor</option>
-                      <option value="committed">Készletre vett</option>
-                      <option value="error">Hibás ({errorRowCount})</option>
-                      <option value="ignored">Kihagyott</option>
-                    </select>
+                    <div className="w-[190px] min-w-0"><SmartSelect compact ariaLabel="Terméksorok szűrése" value={rowStatusFilter} onChange={setRowStatusFilter} options={[{value:"active",label:"Még dolgozandó sorok"},{value:"all",label:"Minden sor"},{value:"committed",label:"Készletre vett"},{value:"error",label:`Hibás (${errorRowCount})`},{value:"ignored",label:"Kihagyott"}]} /></div>
                     <button className="inline-flex h-9 items-center gap-2 rounded-xl border border-white/12 bg-white/[0.05] px-3 text-[11px] text-white/78 hover:bg-white/[0.08]" onClick={selectReadyRows} disabled={busy || savingRows || committingRows} type="button">Kész sorok kijelölése</button>
                     <button className="inline-flex h-9 items-center gap-2 rounded-xl border border-white/12 bg-white/[0.05] px-3 text-[11px] text-white/78 hover:bg-white/[0.08]" onClick={saveRowEdits} disabled={busy || savingRows || committingRows || !visibleRows.length} type="button"><Save size={13} /> Sorok mentése</button>
                     <button className="inline-flex h-9 items-center gap-2 rounded-xl border border-[#9be9e5]/36 bg-[#2a8d8b] px-3 text-[11px] text-white shadow-[0_8px_20px_rgba(42,141,139,0.18)] hover:bg-[#319c99] disabled:opacity-40" onClick={commitSelectedRows} disabled={busy || savingRows || committingRows || !selectedVisibleCount} type="button"><CheckCircle size={14} /> Kijelöltek készletre</button>
@@ -3987,7 +4117,7 @@ export default function AllInReceptions(_props: Props) {
                 </label>
                 <label className={lightLabel}>
                   Receptió dátuma
-                  <input className={lightInput} type="date" value={receptionDraft.receptionDate || ""} onChange={(e) => updateReceptionDraft("receptionDate", e.target.value)} /><span className="mt-1 flex gap-2"><button type="button" className={neutralBtn} disabled={savingHeader || committingRows} onClick={() => updateReceptionDraft("receptionDate", receptionQuickDate(-1))}>Tegnap</button><button type="button" className={neutralBtn} disabled={savingHeader || committingRows} onClick={() => updateReceptionDraft("receptionDate", receptionQuickDate(0))}>Ma</button></span>
+                  <HungarianDatePicker compact disabled={savingHeader} value={receptionDraft.receptionDate || ""} ariaLabel="Receptió dátuma" onChange={(v)=>updateReceptionDraft("receptionDate",v)} /><span className="mt-1 flex gap-2"><button type="button" className={neutralBtn} disabled={savingHeader || committingRows} onClick={() => updateReceptionDraft("receptionDate", receptionQuickDate(-1))}>Tegnap</button><button type="button" className={neutralBtn} disabled={savingHeader || committingRows} onClick={() => updateReceptionDraft("receptionDate", receptionQuickDate(0))}>Ma</button></span>
                 </label>
               </div>
               <div className="rounded-2xl border border-[#7bd7d4]/24 bg-[#2a8d8b]/10 px-4 py-3 text-xs leading-5 text-white/72">
