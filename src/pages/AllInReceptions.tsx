@@ -528,16 +528,21 @@ function useReceptionBnrReference(date: string, currency: string, receptionId: s
 const receptionHeaderGridCss = `
   .aif-rec-head-layout { container-type:inline-size; min-width:0; }
   .aif-rec-head-row1 { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:12px; align-items:end; }
-  .aif-rec-head-row2 { display:grid; grid-template-columns:90px 90px minmax(160px,1.3fr) 64px 90px minmax(195px,1.5fr) minmax(170px,1.05fr); gap:10px; align-items:end; }
-  .aif-rec-head-row3 { display:grid; grid-template-columns:minmax(160px,220px) minmax(0,1fr); gap:12px; }
+  .aif-rec-head-row2 { display:grid; grid-template-columns:minmax(90px,.75fr) minmax(100px,.85fr) minmax(205px,1.7fr) minmax(62px,.55fr) minmax(100px,.85fr) minmax(155px,1.35fr) minmax(220px,1.65fr) minmax(205px,1.55fr); gap:10px; align-items:end; }
+  .aif-rec-head-row3 { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
   .aif-rec-head-layout label,.aif-rec-head-layout input { min-width:0; }
   .aif-rec-head-layout input { width:100%; }
+  @container (max-width:1239px) {
+    .aif-rec-head-row2 { grid-template-columns:repeat(4,minmax(0,1fr)); }
+  }
   @container (max-width:980px) {
     .aif-rec-head-row1 { grid-template-columns:repeat(3,minmax(0,1fr)); }
-    .aif-rec-head-row2 { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  }
+  @container (max-width:849px) {
+    .aif-rec-head-row2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
   }
   @container (max-width:650px) {
-    .aif-rec-head-row1,.aif-rec-head-row2,.aif-rec-head-row3 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .aif-rec-head-row1,.aif-rec-head-row2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
     .aif-rec-foreign-group,.aif-rec-bnr { grid-column:1/-1; }
   }
   @container (max-width:360px) {
@@ -3687,11 +3692,11 @@ export default function AllInReceptions(_props: Props) {
                       <div className={lightLabel}><span>Beszerzési TVA</span><SmartSelect ariaLabel="Beszerzési TVA" disabled={savingHeader} value={receptionDraft.tvaMode || "no_tva"} onChange={(v)=>updateReceptionDraft("tvaMode",v)} options={[{value:"no_tva",label:"Nincs beszerzési TVA"},{value:"without_tva",label:"Nettó vételár + TVA"},{value:"with_tva",label:"Bruttó vételár, TVA benne van"}]} /></div>
                       <label className={lightLabel}>TVA %<input className={`${lightInput} text-right tabular-nums !px-2`} inputMode="decimal" disabled={receptionDraft.tvaMode === "no_tva"} value={receptionDraft.tvaMode === "no_tva" ? "0" : (receptionDraft.tvaRate || "")} onBlur={()=>updateReceptionDraft("tvaRate",compactReceptionDecimal(receptionDraft.tvaRate))} onChange={(e) => updateReceptionDraft("tvaRate", e.target.value)} /></label>
                       <label className={lightLabel}>Szállítás<input className={`${lightInput} text-right tabular-nums`} inputMode="decimal" value={receptionDraft.shippingCost || ""} onChange={(e) => updateReceptionDraft("shippingCost", e.target.value)} /></label>
+                      <label className={lightLabel}>{receptionDraft.tvaMode === "without_tva" ? "Számla nettó összege" : receptionDraft.tvaMode === "with_tva" ? "Számla bruttó összege" : "Számla összege"}<input className={`${lightInput} text-right tabular-nums`} value={receptionDraft.invoiceGross || ""} onChange={(e) => updateReceptionDraft("invoiceGross", e.target.value)} /></label>
                       <div className={`${lightLabel} aif-rec-foreign-group`}><span className="text-[#d5eeed]">Számla devizaösszege</span><div className="flex min-w-0 gap-1.5"><input aria-label="Számla devizaösszege" className={`${lightInput} !w-0 flex-1 text-right tabular-nums`} inputMode="decimal" maxLength={64} placeholder="" value={receptionDraft.foreignAmount || ""} onChange={(e)=>updateReceptionDraft("foreignAmount",e.target.value)} onBlur={()=>{try{updateReceptionDraft("foreignAmount",formatReceptionForeignAmount(receptionForeignAmount(receptionDraft.foreignAmount || "")));}catch{}}} /><div className="w-[78px] shrink-0"><SmartSelect shortLabel ariaLabel="Deviza" disabled={savingHeader} value={receptionDraft.foreignCurrency || ""} options={RECEPTION_FOREIGN_OPTIONS} onChange={(v)=>updateReceptionDraft("foreignCurrency",v)} /></div></div></div>
                       <div className={`${lightLabel} aif-rec-bnr`}><span className="truncate text-[#d5eeed]" title={bnrReference.quote ? `BNR · ${bnrReference.quote.rateDate}${bnrReference.quote.exactDate ? "" : " · utolsó elérhető jegyzés"}` : "BNR árfolyam"}>BNR árfolyam{bnrReference.quote ? ` · ${huDate(bnrReference.quote.rateDate)}` : ""}</span><div role="status" aria-live="polite" className="flex h-10 min-w-0 items-center justify-between gap-1.5 rounded-xl border border-[#7bd7d4]/24 bg-[#243747] px-2.5 text-xs tabular-nums text-[#ddfafa]" title={bnrReference.quote ? `${bnrReference.quote.multiplier} ${bnrReference.quote.currency} = ${bnrReference.quote.rate.replace(".",",")} RON · ${bnrReference.quote.rateDate}` : undefined}><span className="min-w-0 truncate">{bnrReference.loading ? "Betöltés…" : bnrReference.quote ? `${bnrReference.quote.multiplier} ${bnrReference.quote.currency} = ${bnrReference.quote.rate.replace(".", ",")} RON` : bnrReference.error || "–"}</span><Lock size={13} className="shrink-0 text-[#91d6d3]" /></div></div>
                     </div>
                     <div className="aif-rec-head-row3">
-                      <label className={lightLabel}>{receptionDraft.tvaMode === "without_tva" ? "Számla nettó összege" : receptionDraft.tvaMode === "with_tva" ? "Számla bruttó összege" : "Számla összege"}<input className={`${lightInput} text-right tabular-nums`} value={receptionDraft.invoiceGross || ""} onChange={(e) => updateReceptionDraft("invoiceGross", e.target.value)} /></label>
                       <label className={lightLabel}>Megjegyzés<input className={lightInput} value={receptionDraft.note || ""} onChange={(e) => updateReceptionDraft("note", e.target.value)} /></label>
                     </div>
                     <div className="flex items-end sm:hidden"><button className={primaryBtn} onClick={saveReceptionHeader} disabled={busy || savingHeader} type="button"><Save size={14} /> Mentés</button></div>
