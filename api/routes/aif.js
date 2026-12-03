@@ -3100,7 +3100,74 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
   // A szükséges sémát a migrációk, illetve az érintett író route-ok saját
   // ensure-függvényei kezelik. A raktár olvasási végpontjai így tisztán SELECT-ek.
 
-  function splitBrandProductCode(value) {
+  // AIF_IMPORT_IDENTITY_GUARD_V1_20261203
+  // FUNDANGO: only the evidenced article token is a model, and only the
+  // three-digit token immediately after it (or AF/AH/AJ) is a coded colour.
+  // Keep the entire supplier code and the S/N/COD separately. Never infer
+  // a brand-wide colour or a season from the final token of a legacy code.
+  function aifIsFundango(value) {
+    const n = value && typeof value === 'object' ? value : { brandCode:value };
+    return [n.brandCode,n.brand_code,n.brandName,n.brand_name,n.brand?.code,n.brand?.name]
+      .some(v=>normCode(v)==='fundango');
+  }
+  function aifFundangoCodeParts(value) {
+    const fullCode=text(value);
+    const upper=fullCode.toUpperCase();
+    const matches=[...upper.matchAll(/(?:^|[^A-Z0-9])([1-9][A-Z]{2,5}[0-9]{2,3})(?=$|[^A-Z0-9])/g)];
+    const models=[...new Set(matches.map(m=>m[1]))];
+    if(models.length!==1) return {fullCode:fullCode||null,modelCode:null,colorCode:null,ambiguous:models.length>1};
+    const colors=new Set();
+    for(const m of matches) {
+      const tail=upper.slice(m.index+m[0].length);
+      const color=tail.match(/^\s*-\s*(?:(?:AF|AH|AJ)\s*-\s*)?([0-9]{3})(?=$|[^A-Z0-9])/);
+      if(color) colors.add(color[1]);
+    }
+    return {fullCode,modelCode:models[0],colorCode:colors.size===1?[...colors][0]:null,ambiguous:colors.size>1};
+  }
+  function aifFundangoNonColorToken(value) {
+    return /^(?:AF|AH|AJ|[0-9]{4})$/i.test(text(value));
+  }
+  function aifPrepareFundangoImport(n, raw, split) {
+    delete n.aifFundangoCodeConflict;
+    if(!split.modelCode || split.ambiguous) {
+      n.aifFundangoCodeConflict='FUNDANGO: a teljes gyártói modellkód nem azonosítható egyértelműen. Ellenőrizd a termékkódot; az S/N/COD nem modellkód.';
+      return;
+    }
+    const prior=aifFundangoCodeParts(n.modelCode || n.model_code);
+    if(prior.modelCode && prior.modelCode!==split.modelCode) {
+      n.aifFundangoCodeConflict=`FUNDANGO: a modellkód eltér a beszállítói kódtól (${prior.modelCode} / ${split.modelCode}).`;
+      return;
+    }
+    n.modelCode=split.modelCode;
+    n.model_code=split.modelCode;
+    // Capture before the generic mapping can confuse a suffix with an explicit code.
+    aifCaptureColorSource(n,raw,split.colorCode);
+    const rawCode=aifColorInput(rawValueByHeaders(raw,AIF_SOURCE_COLOR_CODE_HEADERS));
+    let source=aifColorInput(n.aifSourceColorCode);
+    const name=aifColorInput(n.aifSourceColorName);
+    // For old compact rows the parser may already have copied a season/date into
+    // the colour field. Do not treat it as a new explicit Excel colour.
+    const trailing=text(split.fullCode).match(/-([A-Z0-9]+)\s*$/i)?.[1]||'';
+    const legacyInferred=Boolean(n.aifColorSourceUnverified || !rawCode && /suffix/.test(text(n.aifColorIdentitySource)) || !rawCode && text(raw?.source||n.source)==='aif_compact_import');
+    if(!rawCode && (legacyInferred||Boolean(split.colorCode)) && aifFundangoNonColorToken(source) && normCode(source)===normCode(trailing)) {
+      source=''; n.aifColorSourceUnverified=false;
+    }
+    if(aifFundangoNonColorToken(source)) {
+      n.aifFundangoCodeConflict=`FUNDANGO: ${source} nem igazolt színkód. A szezon/dátum nem használható színként.`;
+      return;
+    }
+    // A name-derived CREM/NEGRU is not an independent numeric colour code.
+    if(split.colorCode && source && name && normCode(source)===normCode(name) && !/^\d+$/.test(source)) source='';
+    if(split.colorCode && source && normCode(source)!==normCode(split.colorCode)) {
+      n.aifFundangoCodeConflict=`FUNDANGO: eltérő színkód a termékkódban és a színmezőben (${split.colorCode} / ${source}).`;
+      return;
+    }
+    n.aifSourceColorCode=source||split.colorCode||'';
+    if(n.aifSourceColorCode) n.aifColorSourceUnverified=false;
+  }
+
+  function splitBrandProductCode(value, brand = null) {
+    if(aifIsFundango(brand)) return aifFundangoCodeParts(value);
     const raw = text(value);
     if (!raw) return { fullCode: null, modelCode: null, colorCode: null };
     const match = raw.match(/^(.+)-([A-Za-z0-9]{1,16})$/);
@@ -3169,9 +3236,18 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
   function applyProductCodeSplit(normalized, sourceRaw = null) {
     if (!normalized || typeof normalized !== 'object') return normalized;
     correctConfirmedMayoModelCode(normalized);
-    const split=splitBrandProductCode(normalized.supplierProductCode || normalized.productCode || normalized.modelCode);
+    let split=splitBrandProductCode(normalized.supplierProductCode || normalized.productCode || normalized.modelCode,normalized);
+    if(aifIsFundango(normalized) && !split.modelCode && !split.ambiguous) {
+      const rawProduct=rawValueByHeaders(sourceRaw,['CODPRODUS','COD PRODUS','COD_PRODUS','product code']);
+      const original=aifFundangoCodeParts(rawProduct);
+      if(original.modelCode&&!original.ambiguous) {
+        split=original;
+        normalized.supplierProductCode=original.fullCode;
+      }
+    }
     if (split.fullCode) normalized.supplierProductCode=normalized.supplierProductCode || split.fullCode;
-    if (split.modelCode && (!normalized.modelCode || String(normalized.modelCode)===String(split.fullCode))) normalized.modelCode=split.modelCode;
+    if(aifIsFundango(normalized)) aifPrepareFundangoImport(normalized,sourceRaw,split);
+    else if (split.modelCode && (!normalized.modelCode || String(normalized.modelCode)===String(split.fullCode))) normalized.modelCode=split.modelCode;
     const suffix=aifColorInput(split.colorCode);
     aifCaptureColorSource(normalized,sourceRaw,suffix);
     const mode=aifColorMode(normalized.aifColorImportMode,normalized);
@@ -3180,7 +3256,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const sourceNameIsCode=sourceName && (explicit || suffix) && normCode(sourceName)===normCode(explicit || suffix) && /\d/.test(sourceName);
     const name=sourceNameIsCode ? '' : sourceName;
     let code='', identity='missing';
-    if (mode==='name') {
+    if (aifIsFundango(normalized) && explicit) { code=explicit; identity='explicit_supplier_color_code'; }
+    else if (mode==='name') {
       if (name) { code=aifNameColorIdentity(name); identity='color_name_without_explicit_code'; }
     } else if (explicit) { code=explicit; identity='explicit_supplier_color_code'; }
     else if (mode==='code') { /* explicit code required */ }
@@ -3371,7 +3448,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       normalized.supplierProductCode || normalized.supplier_product_code || normalized.productCode || normalized.product_code ||
       row.supplier_product_code || row.product_code || normalized.modelCode || normalized.model_code
     );
-    const split = splitBrandProductCode(productCode);
+    const split = splitBrandProductCode(productCode, normalized);
     const color = text(normalized.colorCode || normalized.color_code || normalized.supplierColorCode || normalized.supplier_color_code || normalized.colorName || normalized.color_name || row.supplier_color_code || split.colorCode || "");
     const size = text(normalized.supplierSize || normalized.supplier_size || normalized.size || row.supplier_size || "");
     const code = text(split.fullCode || productCode || split.modelCode || normalized.modelCode || normalized.model_code || "");
@@ -3967,7 +4044,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const supplierProductCodeRaw = emptyToNull(
       src.supplierProductCode || src.supplier_product_code || src.productCode || src.product_code || src.code || input?.product_code || rawProductCode
     );
-    const productSplit = splitBrandProductCode(supplierProductCodeRaw);
+    const productSplit = splitBrandProductCode(supplierProductCodeRaw,{brandCode:src.brandCode||src.brand_code,brandName:src.brandName||src.brand_name||src.brand||rawBrand});
     const supplierProductCode = productSplit.fullCode || supplierProductCodeRaw;
     const supplierVariantCode = emptyToNull(
       src.supplierVariantCode || src.supplier_variant_code || src.variantCode || src.variant_code || input?.variant_code
@@ -4200,8 +4277,13 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const oldCode = normCode(owner?.color_code);
     const newCode = normCode(normalized?.colorCode || normalized?.supplierColorCode);
     if (oldName && newName && oldName !== newName) return false;
+    if(aifIsFundango(owner)||aifIsFundango(normalized)) {
+      const evidence=aifReceiptFundangoEvidence({...owner,brandCode:'fundango'}).colors;
+      if(/^\d{3}$/.test(newCode) && evidence.length) return evidence.length===1 && evidence[0]===newCode;
+      if(/^\d+$/.test(oldCode) && /^\d+$/.test(newCode) && oldCode!==newCode) return false;
+    }
     if (oldCode && newCode && oldCode !== newCode) {
-      const suffix=normCode(splitBrandProductCode(normalized?.supplierProductCode).colorCode);
+      const suffix=normCode(splitBrandProductCode(normalized?.supplierProductCode,normalized).colorCode);
       if (!(normalized?._aifColorCodeFromName===true && oldName && oldName===newName && suffix && oldCode===suffix)) return false;
     }
     return Boolean((oldName && newName && oldName === newName) ||
@@ -4243,6 +4325,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         v.sell_price, v.buy_price, v.status, v.attributes,
         m.model_code, m.title_ro AS model_title_ro, m.shopify_title, m.status AS model_status, m.brand_id,
         b.code AS brand_code, b.name AS brand_name,
+        COALESCE((SELECT jsonb_agg(DISTINCT (sc.supplier_id::text || ':' || lower(btrim(sc.supplier_product_code))))
+          FROM aif_variant_supplier_codes sc WHERE sc.variant_id=v.id AND COALESCE(sc.is_active,true)=true
+            AND NULLIF(btrim(sc.supplier_product_code),'') IS NOT NULL),'[]'::jsonb) AS receipt_supplier_keys,
         EXISTS (SELECT 1 FROM aif_stock st WHERE st.variant_id=v.id
           AND (COALESCE(st.qty,0)<>0 OR COALESCE(st.reserved_qty,0)<>0)) AS has_stock
       FROM aif_product_variants v
@@ -4283,19 +4368,145 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     return Boolean(a?.brand_id && b?.brand_id && String(a.brand_id)===String(b.brand_id));
   }
 
+  function aifReceiptIndependentCodes(v) {
+    const attrs=v?.attributes||{};
+    const keys=Array.isArray(v?.receipt_supplier_keys)?v.receipt_supplier_keys:[];
+    const supplierCodes=keys.map(k=>String(k).slice(String(k).indexOf(':')+1));
+    return [...new Set([attrs.legacyProductCode,attrs.legacyOriginalProductCode,
+      ...supplierCodes].map(text).filter(v=>v && !/^(?:AIF|FORIT)[-_]/i.test(v)))];
+  }
+  function aifReceiptFundangoEvidence(v) {
+    if(!aifIsFundango(v)) return {models:[],colors:[],ambiguous:false};
+    const parts=[...aifReceiptIndependentCodes(v),v?.attributes?.legacyOriginalTitle]
+      .map(aifFundangoCodeParts);
+    const models=[...new Set(parts.map(p=>p.modelCode).filter(Boolean))];
+    const colors=[...new Set(parts.filter(p=>!p.ambiguous && models.length===1 && p.modelCode===models[0])
+      .map(p=>p.colorCode).filter(Boolean))];
+    const current=text(v?.color_code);
+    if(/^\d{3}$/.test(current) && !colors.includes(current)) colors.push(current);
+    return {models,colors,ambiguous:parts.some(p=>p.ambiguous)||models.length>1};
+  }
+  function aifReceiptFundangoSearchPattern(n) {
+    if(!aifIsFundango(n)) return '';
+    const p=aifFundangoCodeParts(n?.supplierProductCode||n?.modelCode);
+    return p.modelCode&&!p.ambiguous?`(^|[^a-z0-9])${p.modelCode}($|[^a-z0-9])`:'';
+  }
+  function aifReceiptKnownDifferentModel(a,b) {
+    if(!aifIsFundango(a)||!aifIsFundango(b)) return false;
+    const ac=aifReceiptFundangoEvidence(a), bc=aifReceiptFundangoEvidence(b);
+    return !ac.ambiguous&&!bc.ambiguous&&ac.models.length===1&&bc.models.length===1&&ac.models[0]!==bc.models[0];
+  }
+  function aifReceiptKnownDifferentColor(a,b) {
+    if(aifIsFundango(a)&&aifIsFundango(b)) {
+      const x=aifReceiptFundangoEvidence(a),y=aifReceiptFundangoEvidence(b);
+      if(x.ambiguous||y.ambiguous||x.colors.length>1||y.colors.length>1) return false;
+      if(x.colors.length===1 && y.colors.length===1) return x.colors[0]!==y.colors[0];
+    }
+    const x=normCode(a?.color_code),y=normCode(b?.color_code);
+    return /^\d+$/.test(x)&&/^\d+$/.test(y)&&x!==y;
+  }
+  function aifReceiptPotentialSameColor(a,b) {
+    if(aifReceiptKnownDifferentColor(a,b)) return false;
+    if(aifReceiptSameColor(a,{colorName:b.color_name,colorCode:b.color_code,brandCode:b.brand_code})) return true;
+    if(aifIsFundango(a)&&aifIsFundango(b)) {
+      const x=aifReceiptFundangoEvidence(a).colors,y=aifReceiptFundangoEvidence(b).colors;
+      if(x.length===1 && y.length===1) return x[0]===y[0];
+      // A legacy unknown/non-numeric colour is not proof of a separate colour.
+      if(aifReceiptFundangoEvidence(a).models.length===1 &&
+         aifReceiptFundangoEvidence(b).models.length===1 && !aifReceiptKnownDifferentModel(a,b)) return true;
+    }
+    const x=normCode(a?.color_name),y=normCode(b?.color_name);
+    return Boolean(x&&y&&x===y);
+  }
+  function aifReceiptExactIndependentProduct(owner,n,supplierId=null) {
+    const product=text(n?.supplierProductCode||n?.productCode||n?.modelCode).toLowerCase();
+    if(!product) return false;
+    const keys=Array.isArray(owner?.receipt_supplier_keys)?owner.receipt_supplier_keys:[];
+    const scoped=keys.filter(k=>!supplierId||String(k).startsWith(String(supplierId)+':'))
+      .map(k=>String(k).slice(String(k).indexOf(':')+1).toLowerCase());
+    const legacy=[owner?.attributes?.legacyProductCode,owner?.attributes?.legacyOriginalProductCode].map(v=>text(v).toLowerCase()).filter(Boolean);
+    return [...scoped,...legacy].includes(product);
+  }
+  function aifReceiptIncomingProductRelation(owner,n,supplierId=null) {
+    const product=text(n?.supplierProductCode||n?.productCode||n?.modelCode);
+    if(!product) return 'unknown';
+    if(aifIsFundango(owner)||aifIsFundango(n)) {
+      const incoming=aifFundangoCodeParts(product), evidence=aifReceiptFundangoEvidence({...owner,brandCode:'fundango'});
+      if(incoming.ambiguous||!incoming.modelCode||evidence.ambiguous) return 'conflict';
+      if(evidence.models.length===1) return evidence.models[0]===incoming.modelCode?'match':'conflict';
+      // A canonical, correctly shaped model key may support an EXACT barcode,
+      // but is not independent proof for a model-only match or a merge.
+      const model=aifFundangoCodeParts(text(owner?.model_code).split(':').pop().split('__')[0]);
+      return model.modelCode && model.modelCode!==incoming.modelCode?'conflict':'unknown';
+    }
+    const keys=Array.isArray(owner?.receipt_supplier_keys)?owner.receipt_supplier_keys:[];
+    const scoped=keys.filter(k=>!supplierId||String(k).startsWith(String(supplierId)+':'))
+      .map(k=>String(k).slice(String(k).indexOf(':')+1));
+    const legacy=[owner?.attributes?.legacyProductCode,owner?.attributes?.legacyOriginalProductCode].map(text).filter(Boolean);
+    const comparable=x=>normCode(splitBrandProductCode(x,n).modelCode);
+    const incomingBase=comparable(product);
+    const exact=x=>text(x).toLowerCase()===product.toLowerCase();
+    if([...scoped,...legacy].some(exact)) return 'match';
+    // Different full codes can be a legitimate supplier-code revision. Only
+    // treat a different stem as contradictory if the old supplier's stem
+    // independently agrees with the existing canonical model key.
+    const ownBase=normCode(text(owner?.model_code).split(':').pop().split('__')[0]);
+    if(supplierId && scoped.length && incomingBase && ownBase && ownBase!==incomingBase &&
+       scoped.some(x=>comparable(x)===ownBase) && !scoped.some(x=>comparable(x)===incomingBase)) return 'conflict';
+    if(incomingBase && scoped.some(x=>comparable(x)===incomingBase)) return 'match';
+    return 'unknown';
+  }
+  function aifAssertReceiptProduct(owner,n,supplierId,{exactBarcode=false}={}) {
+    const relation=aifReceiptIncomingProductRelation(owner,n,supplierId);
+    if(relation==='conflict') throw aifReceiptIdentityError(
+      'Az eredeti gyártói/beszállítói modellkód eltér vagy ellentmondásos. A terméket és az árat nem módosítjuk automatikusan.',
+      'receipt_product_code_conflict',n.barcode);
+    if(!exactBarcode && (relation!=='match'||!aifReceiptExactIndependentProduct(owner,n,supplierId))) throw aifReceiptIdentityError(
+      'A modell, szín és méret egyezik, de nincs független termékkód-bizonyíték. Kézi egyeztetés szükséges.',
+      'receipt_identity_ambiguous',n.barcode);
+    if(exactBarcode && aifIsFundango(n) && relation==='unknown') {
+      const expected=aifFundangoCodeParts(n.supplierProductCode||n.modelCode).modelCode;
+      const old=aifFundangoCodeParts(text(owner.model_code).split(':').pop().split('__')[0]).modelCode;
+      if(!expected||expected!==old) throw aifReceiptIdentityError(
+        'A FUNDANGO vonalkód régi modellhez tartozik, de az eredeti gyártói kód nem igazolható.',
+        'receipt_identity_ambiguous',n.barcode);
+    }
+  }
+  function aifReceiptDifferentColor(owner,n) {
+    const oldName=normCode(owner?.color_name), newName=normCode(n?.colorName);
+    const oldCode=normCode(owner?.color_code), newCode=normCode(n?.colorCode||n?.supplierColorCode);
+    // Two explicit numeric colour codes remain different even if both are black.
+    if(/^\d+$/.test(oldCode) && /^\d+$/.test(newCode) && oldCode!==newCode) return true;
+    if(aifIsFundango(owner)||aifIsFundango(n)) {
+      const evidence=aifReceiptFundangoEvidence({...owner,brandCode:'fundango'}).colors;
+      if(/^\d{3}$/.test(newCode) && evidence.length) {
+        if(evidence.length!==1||evidence[0]!==newCode) return true;
+        return Boolean(oldName&&newName&&oldName!==newName);
+      }
+    }
+    return oldName&&newName?oldName!==newName:Boolean(oldCode&&newCode&&oldCode!==newCode);
+  }
+
   function aifReceiptMergeSameProduct(a, b) {
     if (!aifReceiptMergeSameBrand(a,b) || !sameAifVariantSize(a.size,b.size) ||
-        !aifReceiptSameColor(a,{ colorName:b.color_name, colorCode:b.color_code })) return false;
-    if (String(a.model_id)===String(b.model_id)) return true;
-    // A modellnév önmagában nem bizonyít azonosságot. A beszállító teljes
-    // termékkódja vagy az egzakt történeti modellazonosító is szükséges.
+        !aifReceiptSameColor(a,{ colorName:b.color_name, colorCode:b.color_code,brandCode:b.brand_code })) return false;
+    // Distinct live barcodes are never an automatic stock-merge proof, even
+    // if brand, model, colour, size and supplier product code all coincide.
+    // Previously reviewed aliases remain usable through the barcode resolver.
+    const ab=text(a.barcode).toLowerCase(),bb=text(b.barcode).toLowerCase();
+    if(!ab||ab!==bb) return false;
+    if(aifIsFundango(a)||aifIsFundango(b)) {
+      const x=aifReceiptFundangoEvidence(a),y=aifReceiptFundangoEvidence(b);
+      return !x.ambiguous&&!y.ambiguous&&x.models.length===1 && y.models.length===1 && x.models[0]===y.models[0] &&
+        x.colors.length<=1 && y.colors.length<=1 && (!x.colors.length||!y.colors.length||x.colors[0]===y.colors[0]);
+    }
     const ac = (a.receipt_supplier_keys || []).map(String);
     const bc = new Set((b.receipt_supplier_keys || []).map(String));
-    if (ac.some(key => bc.has(key))) return true;
-    const ab=text(a.barcode).toLowerCase(),bb=text(b.barcode).toLowerCase();
-    // A névalapú __ alt-modell két külön dizájnt is jelenthet. A puszta
-    // kódtörzs / legacy jelző nem jogosít fel ezek automatikus összevonására.
-    return Boolean(ab && bb && ab===bb);
+    const al=[a.attributes?.legacyProductCode,a.attributes?.legacyOriginalProductCode].map(v=>text(v).toLowerCase()).filter(Boolean);
+    const bl=new Set([b.attributes?.legacyProductCode,b.attributes?.legacyOriginalProductCode].map(v=>text(v).toLowerCase()).filter(Boolean));
+    const sameLegacy=al.some(key=>bl.has(key));
+    if(al.length && bl.size && !sameLegacy) return false; // conflicting historical evidence needs review
+    return sameLegacy || ac.some(key=>bc.has(key));
   }
 
   async function aifReceiptExpandIdentityTarget(client, target, { normalized, supplierId, supplierCode }) {
@@ -4322,14 +4533,23 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           WHERE sc.variant_id=v.id AND sc.supplier_id::text=$5 AND COALESCE(sc.is_active,true)=true
             AND NULLIF(btrim($6),'') IS NOT NULL
             AND lower(btrim(COALESCE(sc.supplier_product_code,'')))=lower(btrim($6)))
+         OR ($8::text<>'' AND lower(br.code)='fundango' AND (
+           m.model_code ~* $8 OR COALESCE(v.attributes->>'legacyProductCode','') ~* $8
+           OR COALESCE(v.attributes->>'legacyOriginalProductCode','') ~* $8
+           OR COALESCE(v.attributes->>'legacyOriginalTitle','') ~* $8
+           OR EXISTS (SELECT 1 FROM aif_variant_supplier_codes sc WHERE sc.variant_id=v.id
+             AND COALESCE(sc.is_active,true)=true AND COALESCE(sc.supplier_product_code,'') ~* $8)))
       ) AND NULLIF(v.attributes->>'mergedIntoVariantId','') IS NULL
       ORDER BY v.created_at,v.id LIMIT 501`,
-      [target.brand_id,String(target.id),String(target.model_id),modelCode,text(supplierId),productCode,text(n.titleRo)]);
+      [target.brand_id,String(target.id),String(target.model_id),modelCode,text(supplierId),productCode,text(n.titleRo),aifReceiptFundangoSearchPattern(n)]);
     if (result.rows.length>500) throw aifReceiptIdentityError('Túl sok összevonási jelölt. Kézi termékazonosítás szükséges.','receipt_identity_ambiguous',n.barcode);
     const anchor = result.rows.find(v => String(v.id)===String(target.id));
     if (!anchor) throw aifReceiptIdentityError('A termékazonosítás időközben megváltozott. Frissítsd a receptiót.','receipt_identity_stale',n.barcode);
+    aifAssertReceiptProduct(anchor,n,supplierId,{exactBarcode:target.receiptMatch!=='model_color_size'});
     const physicalCandidates=result.rows.filter(v=>aifReceiptMergeSameBrand(anchor,v) &&
-      sameAifVariantSize(anchor.size,v.size) && aifReceiptSameColor(anchor,{colorName:v.color_name,colorCode:v.color_code}));
+      sameAifVariantSize(anchor.size,v.size) && (
+        (text(anchor.barcode)&&text(anchor.barcode).toLowerCase()===text(v.barcode).toLowerCase()) ||
+        (!aifReceiptKnownDifferentModel(anchor,v) && aifReceiptPotentialSameColor(anchor,v))));
     if(physicalCandidates.some(v=>String(v.id)!==String(anchor.id) && !aifReceiptMergeSameProduct(anchor,v))) {
       throw aifReceiptIdentityError('Azonos méretű és színű régi készlet is található, de a teljes termékazonosító-kapcsolat nem bizonyított. Nem hagyunk külön készletet és nem vonjuk össze találomra.','receipt_identity_ambiguous',n.barcode);
     }
@@ -4720,6 +4940,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const brandId = text(n.brandId || n.brand_id);
     const brandKeys = new Set([n.brandCode, n.brandName].map(normCode).filter(Boolean));
     if (!size || (!brandId && !brandKeys.size)) return null;
+    if(n.aifFundangoCodeConflict) throw aifReceiptIdentityError(n.aifFundangoCodeConflict,'receipt_product_code_conflict',barcode);
     const sameBrand = owner => brandId
       ? String(owner.brand_id || '')===brandId
       : [owner.brand_code, owner.brand_name].some(value => brandKeys.has(normCode(value)));
@@ -4728,6 +4949,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       if (owners.some(owner=>!sameBrand(owner) || !sameAifVariantSize(owner.size,size) || !aifReceiptSameColor(owner,n))) {
         throw aifReceiptIdentityError('Ugyanaz a vonalkód eltérő márkához, színhez vagy mérethez kapcsolódik. Az összevonás nem biztonságos.','receipt_barcode_ambiguous',barcode);
       }
+      for(const owner of owners) aifAssertReceiptProduct(owner,n,supplierId,{exactBarcode:true});
       const anchor=owners.find(owner=>text(owner.status)!=='archived' && text(owner.model_status)!=='archived');
       if (!anchor) throw aifReceiptIdentityError('A vonalkódnak csak archivált tulajdonosai vannak. Kézi egyeztetés szükséges.','receipt_archived_barcode',barcode);
       const expanded=await aifReceiptExpandIdentityTarget(client,{...anchor,receiptMatch:'verified_duplicate_barcode'}, {normalized:n,supplierId,supplierCode});
@@ -4746,12 +4968,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           `A vonalkód márkája vagy mérete eltér. Meglévő: ${owner.brand_name || '-'} / ${owner.size || '-'}; érkező: ${n.brandName || n.brandCode || '-'} / ${size}.`,
           'barcode_conflict', barcode);
       }
-      const oldName = normCode(owner.color_name);
-      const newName = normCode(n.colorName);
-      const oldCode = normCode(owner.color_code);
-      const newCode = normCode(n.colorCode || n.supplierColorCode);
-      const differentColor = oldName && newName ? oldName!==newName :
-        Boolean(oldCode && newCode && oldCode!==newCode);
+      aifAssertReceiptProduct(owner,n,supplierId,{exactBarcode:true});
+      const differentColor = aifReceiptDifferentColor(owner,n);
       if (differentColor) {
         const choice = normCode(n.barcodeColorResolution || n.barcode_color_resolution);
         const choiceId = text(n.barcodeColorResolutionVariantId || n.barcode_color_resolution_variant_id);
@@ -4778,6 +4996,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         v.sell_price, v.buy_price, v.status, v.attributes,
         m.model_code, m.title_ro AS model_title_ro, m.shopify_title, m.status AS model_status, m.brand_id,
         b.code AS brand_code, b.name AS brand_name,
+        COALESCE((SELECT jsonb_agg(DISTINCT (sc.supplier_id::text || ':' || lower(btrim(sc.supplier_product_code))))
+          FROM aif_variant_supplier_codes sc WHERE sc.variant_id=v.id AND COALESCE(sc.is_active,true)=true
+            AND NULLIF(btrim(sc.supplier_product_code),'') IS NOT NULL),'[]'::jsonb) AS receipt_supplier_keys,
         EXISTS (SELECT 1 FROM aif_variant_supplier_codes sx WHERE sx.variant_id=v.id AND sx.supplier_id::text=$2
           AND COALESCE(sx.is_active,true)=true AND lower(btrim(COALESCE(sx.supplier_product_code,'')))=lower(btrim($3))) AS same_supplier_product
       FROM aif_product_variants v
@@ -4789,17 +5010,37 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           WHERE sc.variant_id=v.id AND sc.supplier_id::text=$2
             AND COALESCE(sc.is_active,true)=true
             AND lower(btrim(COALESCE(sc.supplier_product_code,'')))=lower(btrim($3))
-        ))
-      ORDER BY v.id LIMIT 501`, [modelCode, text(supplierId), productCode]);
+        ) OR ($4::text<>'' AND lower(b.code)='fundango' AND (
+          m.model_code ~* $4 OR COALESCE(v.attributes->>'legacyProductCode','') ~* $4
+          OR COALESCE(v.attributes->>'legacyOriginalProductCode','') ~* $4
+          OR COALESCE(v.attributes->>'legacyOriginalTitle','') ~* $4
+          OR EXISTS (SELECT 1 FROM aif_variant_supplier_codes sc WHERE sc.variant_id=v.id
+            AND COALESCE(sc.is_active,true)=true AND COALESCE(sc.supplier_product_code,'') ~* $4))))
+      ORDER BY v.id LIMIT 501`, [modelCode, text(supplierId), productCode,aifReceiptFundangoSearchPattern(n)]);
     if (possible.rows.length > 500) {
       throw aifReceiptIdentityError('Túl sok lehetséges variáns. Pontos termékazonosítás szükséges.', 'receipt_identity_ambiguous', barcode);
     }
     const matches = possible.rows.filter(owner => sameBrand(owner) &&
-      sameAifVariantSize(owner.size, size) && aifReceiptSameColor(owner, n));
+      sameAifVariantSize(owner.size, size) && aifReceiptSameColor(owner, n) &&
+      !(aifIsFundango(n)&&aifReceiptKnownDifferentModel(owner,{brand_code:'fundango',attributes:{legacyProductCode:productCode}}) && owner.model_code!==modelCode));
+    for(const owner of matches) {
+      aifAssertReceiptProduct(owner,n,supplierId);
+      if(barcode && text(owner.barcode) && text(owner.barcode).toLowerCase()!==barcode.toLowerCase()) {
+        throw aifReceiptIdentityError('Azonosnak látszó modell/szín/méret már más vonalkóddal létezik. Kézi azonosság-ellenőrzés szükséges; a régi vonalkódot nem írjuk át.', 'receipt_identity_ambiguous',barcode);
+      }
+    }
     if (!matches.length) {
+      if(aifIsFundango(n)) {
+        const incoming={brand_code:'fundango',color_code:n.colorCode||n.supplierColorCode,color_name:n.colorName,
+          attributes:{legacyProductCode:productCode}};
+        if(possible.rows.some(owner=>sameBrand(owner)&&sameAifVariantSize(owner.size,size)&&
+          !aifReceiptKnownDifferentModel(owner,incoming)&&aifReceiptPotentialSameColor(owner,incoming))) {
+          throw aifReceiptIdentityError('A FUNDANGO termékhez régi, nem egyértelmű színű variáns tartozik. Új variáns helyett előbb egyeztetni kell.','receipt_identity_ambiguous',barcode);
+        }
+      }
       // A legacy suffix may be the very incorrectly classified physical item.
       // With no proven separate barcode, do not create another variant silently.
-      const suffix=normCode(splitBrandProductCode(n.supplierProductCode).colorCode);
+      const suffix=normCode(splitBrandProductCode(n.supplierProductCode,n).colorCode);
       if(n._aifColorCodeFromName===true && suffix && possible.rows.some(owner=>
         owner.same_supplier_product && sameBrand(owner) && sameAifVariantSize(owner.size,size) &&
         normCode(owner.color_code)===suffix && normCode(owner.color_name)!==normCode(n.colorName) &&
@@ -4878,12 +5119,39 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       OR COALESCE(${variantAlias}.attributes->'receptionPreviousBarcodes','[]'::jsonb)::text ILIKE ${pattern})`;
   }
 
+  async function aifAssertReceiptModelFamily(client,modelId,normalized,brandId) {
+    const result=await client.query(`/* aif_receipt_family_guard */ SELECT v.id,v.attributes,v.color_code,v.color_name,v.barcode,
+      m.model_code,m.title_ro AS model_title_ro,m.brand_id,b.code AS brand_code,
+      COALESCE((SELECT jsonb_agg(DISTINCT (sc.supplier_id::text || ':' || lower(btrim(sc.supplier_product_code))))
+          FROM aif_variant_supplier_codes sc WHERE sc.variant_id=v.id AND COALESCE(sc.is_active,true)=true
+            AND NULLIF(btrim(sc.supplier_product_code),'') IS NOT NULL),'[]'::jsonb) AS receipt_supplier_keys
+      FROM aif_product_models m JOIN aif_product_variants v ON v.model_id=m.id
+      LEFT JOIN aif_brands b ON b.id=m.brand_id
+      WHERE m.id=$1 AND COALESCE(v.status,'active')<>'archived' ORDER BY v.id`,[modelId]);
+    const members=result.rows;
+    const renaming=members.some(v=>normCode(v.model_title_ro)!==normCode(normalized.titleRo));
+    for(const v of members) {
+      if(String(v.brand_id)!==String(brandId)) throw aifReceiptIdentityError('A célmodell márkája eltér.','receipt_product_code_conflict',normalized.barcode);
+      const relation=aifReceiptIncomingProductRelation(v,normalized);
+      if(relation==='conflict' || (renaming && members.length>1 && relation!=='match')) {
+        throw aifReceiptIdentityError('A célmodell más vagy nem igazolt gyártói kódú variánst is tartalmaz. A közös modellnevet nem írjuk át; előbb a katalógust kell rendezni.','receipt_model_family_conflict',normalized.barcode);
+      }
+    }
+  }
+
   async function upsertModel(client, { supplierCode, normalized, createStatus = "active", updateStatus = "active", preserveExistingClassification = false, receiptTarget = null, receiptNames = false }) {
     const safeNormalized = { ...normalized, gender: normalized.gender ? normCode(normalized.gender) : "unisex" };
     const brandId = await ensureBrand(client, safeNormalized, supplierCode);
     const categoryId = await findCategoryId(client, safeNormalized);
     const subcategoryId = await findSubcategoryId(client, safeNormalized);
-    const productSplit=splitBrandProductCode(safeNormalized.supplierProductCode || safeNormalized.productCode || safeNormalized.modelCode);
+    let productSplit=splitBrandProductCode(safeNormalized.supplierProductCode || safeNormalized.productCode || safeNormalized.modelCode,safeNormalized);
+    if(aifIsFundango(safeNormalized)) {
+      if(!productSplit.modelCode&&!productSplit.ambiguous&&safeNormalized.attributes?.legacySourceSystem) {
+        productSplit=aifFundangoCodeParts(safeNormalized.attributes.legacyOriginalProductCode||safeNormalized.modelCode);
+      }
+      if(safeNormalized.aifFundangoCodeConflict || !productSplit.modelCode || productSplit.ambiguous) throw aifReceiptIdentityError(safeNormalized.aifFundangoCodeConflict||'FUNDANGO modellkód nem igazolható.','receipt_product_code_conflict',safeNormalized.barcode);
+      if(!safeNormalized.attributes?.legacySourceSystem || !/_+FORIT_+/i.test(text(safeNormalized.modelCode))) safeNormalized.modelCode=productSplit.modelCode;
+    }
     if(productSplit.fullCode) safeNormalized.supplierProductCode=safeNormalized.supplierProductCode || productSplit.fullCode;
     if(productSplit.modelCode && (!safeNormalized.modelCode || String(safeNormalized.modelCode)===String(productSplit.fullCode))) safeNormalized.modelCode=productSplit.modelCode;
     const baseModelCode = safeNormalized.modelCode || safeNormalized.supplierProductCode || safeNormalized.titleRo;
@@ -4913,7 +5181,15 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     // Az ár itt nem azonossági feltétel és nem is módosul: az upsertVariant
     // változatlan applyIncomingPriceDecision ellenőrzése után dől el.
     let existingBarcodeIdentityVerified = Boolean(receiptModel);
-    if (!receiptModel && baseModel.rowCount && safeNormalized.titleRo && baseModel.rows[0].title_ro &&
+    // The verified FUNDANGO article token, not a changing translated title,
+    // is the family key. Never create a title-based alternate for this pattern
+    // until the existing family has been checked against original evidence.
+    if(!receiptModel && aifIsFundango(safeNormalized) && baseModel.rowCount &&
+       text(safeNormalized.titleRo) && normCode(baseModel.rows[0].title_ro)!==normCode(safeNormalized.titleRo)) {
+      await aifAssertReceiptModelFamily(client,baseModel.rows[0].id,safeNormalized,brandId);
+      existingBarcodeIdentityVerified=true;
+    }
+    if (!receiptModel && !existingBarcodeIdentityVerified && baseModel.rowCount && safeNormalized.titleRo && baseModel.rows[0].title_ro &&
         normCode(baseModel.rows[0].title_ro) !== normCode(safeNormalized.titleRo)) {
       const incomingBarcode = emptyToNull(safeNormalized.barcode);
       const incomingSize = text(safeNormalized.size || safeNormalized.supplierSize);
@@ -4968,12 +5244,14 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       : cleanModelLifecycleStatus(safeNormalized.modelStatus || safeNormalized.model_status || updateStatus, "active");
 
     const existing = await client.query(
-      `SELECT id FROM aif_product_models WHERE model_code=$1 LIMIT 1`,
+      `SELECT id,brand_id,title_ro FROM aif_product_models WHERE model_code=$1 LIMIT 1 FOR UPDATE`,
       [modelCode]
     );
 
     if (existing.rowCount) {
       const id = existing.rows[0].id;
+      if(brandId && existing.rows[0].brand_id && String(existing.rows[0].brand_id)!==String(brandId)) throw aifReceiptIdentityError('A célmodell másik márkához tartozik.','receipt_product_code_conflict',safeNormalized.barcode);
+      if(aifIsFundango(safeNormalized) || (receiptNames && text(safeNormalized.titleRo) && normCode(existing.rows[0].title_ro)!==normCode(safeNormalized.titleRo))) await aifAssertReceiptModelFamily(client,id,safeNormalized,brandId);
       if (receiptNames) await rememberAifReceiptModelNames(client, id, safeNormalized.titleRo);
       await client.query(
         `UPDATE aif_product_models SET
@@ -5209,6 +5487,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       const incomingCode = normCode(colorCode || "");
       const incomingName = normCode(colorName || "");
       // Az egyező, ismert színnév erősebb az örökölt (régen rosszul kinyert) színkódnál.
+      if (/^\d+$/.test(ownerCode) && /^\d+$/.test(incomingCode) && ownerCode!==incomingCode) return true;
       if (ownerName && incomingName) return ownerName !== incomingName;
       return Boolean(ownerCode && incomingCode && ownerCode !== incomingCode);
     };
@@ -5328,7 +5607,11 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     };
 
     const findIdentityCandidate = async () => {
-      const pickEquivalentSize = (rows = []) => rows.find((row) => sameAifVariantSize(row?.size, size)) || null;
+      const pickEquivalentSize = (rows = []) => {
+        const same=rows.filter(row=>sameAifVariantSize(row?.size,size));
+        if(same.length>1) throw aifReceiptIdentityError('Több variáns egyezik a színnel és mérettel; kézi egyeztetés szükséges.','variant_identity_ambiguous',barcode);
+        return same[0]||null;
+      };
       let result;
       if (colorCode) {
         result = await client.query(
@@ -5368,7 +5651,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           }
           if (equivalent.length === 1) {
             const old=normCode(equivalent[0].color_code);
-            const suffix=normCode(splitBrandProductCode(normalized.supplierProductCode).colorCode);
+            const suffix=normCode(splitBrandProductCode(normalized.supplierProductCode,normalized).colorCode);
             if(old && old!==normCode(colorCode) && old!==suffix) throw aifReceiptIdentityError('A meglévő variáns színkódja eltér; kézi egyeztetés szükséges.','supplier_variant_color_code_conflict',barcode);
             return equivalent[0];
           }
@@ -5413,8 +5696,12 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     };
 
     const resolveMatchingBarcodeOwner = async (barcodeOwner) => {
+      if(priceChangeContext?.sourceType==='incoming_reception' && !receiptVariantId) throw aifReceiptIdentityError('A vonalkód tulajdonosa az egyeztetés óta megváltozott. Frissítsd az egyeztetést.','receipt_identity_stale',barcode);
       if (!barcodeOwnerMatchesIncomingVariant(barcodeOwner)) throwBarcodeConflict(barcodeOwner);
-      if (!barcodeOwnerColorDiffers(barcodeOwner)) {
+      const resolutionMatchesOwner = barcodeColorResolutionVariantId===String(barcodeOwner.id) &&
+        (!barcodeColorResolutionBarcode || barcodeColorResolutionBarcode.toLowerCase()===String(barcode||'').toLowerCase());
+      const explicitResolution=resolutionMatchesOwner&&['keep_existing','use_incoming'].includes(barcodeColorResolution);
+      if (!barcodeOwnerColorDiffers(barcodeOwner) && !explicitResolution) {
         if(normalized._aifColorCodeFromName===true && normCode(barcodeOwner.color_code)!==normCode(colorCode)) {
           const other=await findIdentityCandidate();
           if(other && String(other.id)!==String(barcodeOwner.id)) throw aifReceiptIdentityError('A színnévhez már külön variáns tartozik; kézi egyeztetés szükséges.','barcode_color_target_conflict',barcode);
@@ -5422,12 +5709,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         return updateVariantById(barcodeOwner.id);
       }
 
-      const resolutionMatchesOwner =
-        barcodeColorResolutionVariantId &&
-        barcodeColorResolutionVariantId === String(barcodeOwner.id) &&
-        (!barcodeColorResolutionBarcode || barcodeColorResolutionBarcode.toLowerCase() === String(barcode || '').toLowerCase());
-
-      if (!resolutionMatchesOwner || !["keep_existing", "use_incoming"].includes(barcodeColorResolution)) {
+      if (!explicitResolution) {
         throwBarcodeColorChoiceRequired(barcodeOwner);
       }
 
@@ -5468,8 +5750,14 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       if (barcodeOwner) return resolveMatchingBarcodeOwner(barcodeOwner);
     }
 
+    const assertFallbackCandidate = (candidate) => {
+      if(priceChangeContext?.sourceType==='incoming_reception' && !receiptVariantId) throw aifReceiptIdentityError('A készletre vétel olyan meglévő variánst talált, amelyet az azonossági egyeztetés nem igazolt. Frissítsd az egyeztetést.','receipt_identity_ambiguous',barcode);
+      if(barcode && text(candidate?.barcode) && text(candidate.barcode).toLowerCase()!==barcode.toLowerCase()) throw aifReceiptIdentityError('A meglévő variáns másik vonalkódot használ. Kézi egyeztetés nélkül nem írjuk át.','receipt_identity_ambiguous',barcode);
+      if(text(candidate?.status)==='archived') throw aifReceiptIdentityError('Archivált variáns nem aktiválható automatikus modell/szín/méret találattal.','receipt_archived_barcode',barcode);
+    };
     const existing = await findIdentityCandidate();
     if (existing) {
+      assertFallbackCandidate(existing);
       if (existing.color_name && colorName && normCode(existing.color_name) !== normCode(colorName)) {
         const error = new Error(`Színütközés! A ${size} méretű variáns ${existing.color_name} színű, az import ${colorName} színt tartalmaz. Két színt nem vonunk össze.`);
         error.statusCode = 409;
@@ -5514,6 +5802,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       // a nyertes sort, és arra vezetjük rá az importot. Vonalkód nélkül nem gyártunk másolatot.
       const concurrentExisting = await findIdentityCandidate();
       if (concurrentExisting) {
+        assertFallbackCandidate(concurrentExisting);
         if (concurrentExisting.color_name && colorName && normCode(concurrentExisting.color_name) !== normCode(colorName)) {
           const error = new Error(`Azonos modell/színkód/méret alatt eltérő szín található: ${concurrentExisting.color_name} / ${colorName}.`);
           error.statusCode = 409;
@@ -5570,7 +5859,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const candidate=unique[0] || null;
     if(candidate && colorCode && normCode(candidate.color_code) &&
        normCode(candidate.color_code)!==normCode(colorCode) &&
-       !(normalized._aifColorCodeFromName===true && normCode(candidate.color_code)===normCode(splitBrandProductCode(productCode).colorCode))) {
+       !(normalized._aifColorCodeFromName===true && normCode(candidate.color_code)===normCode(splitBrandProductCode(productCode,normalized).colorCode))) {
       const err=new Error('A meglévő beszállítói termék színkódja eltér az érkezőétől. Nem egyesíthető automatikusan.');
       err.statusCode=409;err.code='supplier_variant_color_code_conflict';throw err;
     }
@@ -5608,13 +5897,12 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
                 END,
                 COALESCE(is_active,true) DESC,
                 updated_at DESC NULLS LAST,
-                created_at DESC NULLS LAST
-       LIMIT 1`,
+                created_at DESC NULLS LAST`,
       [supplierId, supplierProductCode, supplierColorCode, supplierSize, supplierVariantCode, variantId]
     );
 
     if (existing.rowCount) {
-      if (String(existing.rows[0].variant_id)!==String(variantId)) {
+      if (existing.rows.some(r=>String(r.variant_id)!==String(variantId))) {
         throw aifReceiptIdentityError('A beszállítói kód már másik variánshoz tartozik. A kapcsolatot nem írjuk át automatikusan.', 'supplier_variant_target_conflict', normalized.barcode);
       }
       await client.query(
@@ -5928,6 +6216,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       const brand=await client.query(`SELECT b.code,b.name,s.value FROM aif_brands b
         LEFT JOIN aif_app_settings s ON s.key=$2 WHERE b.id=$1`,[brandId,AIF_COLOR_MODE_PREFIX+String(brandId)]);
       const info=brand.rows[0] || {};
+      if(aifIsFundango({brandCode:info.code,brandName:info.name})) { normalized.brandCode=info.code; normalized.brandName=normalized.brandName||info.name; }
       mode=aifColorMode(info.value?.mode,{brandCode:info.code,brandName:info.name});
     }
     normalized.aifColorImportMode=mode;
@@ -5936,7 +6225,15 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     normalized.colorHex=null;
     applyProductCodeSplit(normalized);
     delete normalized.aifColorConflict;
-    const suffix=aifColorInput(splitBrandProductCode(normalized.supplierProductCode).colorCode);
+    if(normalized.aifFundangoCodeConflict) {
+      normalized.aifColorConflict=normalized.aifFundangoCodeConflict;
+      return false;
+    }
+    if(aifIsFundango(normalized) && !text(normalized.colorCode) && !text(normalized.colorName)) {
+      normalized.aifColorConflict='FUNDANGO: hiányzik a színkód vagy színnév. Az AF/AH/AJ és a dátum nem szín.';
+      return false;
+    }
+    const suffix=aifColorInput(splitBrandProductCode(normalized.supplierProductCode,normalized).colorCode);
     const name=text(normalized.colorName);
     const nameIdentity=normalized._aifColorCodeFromName===true;
     const canonicalName=name ? await normalizeColorName(client,name) : null;
@@ -5989,7 +6286,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
 
   function applyLegacyProductCodeSplit(normalized, sourceRaw = null) {
     if (!normalized || typeof normalized !== "object") return normalized;
-    const split = splitBrandProductCode(normalized.supplierProductCode || normalized.productCode || normalized.modelCode);
+    if(aifIsFundango(normalized)) return normalized; // Already derived from original ForIT fields.
+    const split = splitBrandProductCode(normalized.supplierProductCode || normalized.productCode || normalized.modelCode,normalized);
     if (split.fullCode) normalized.supplierProductCode = normalized.supplierProductCode || split.fullCode;
     if (split.modelCode && (!normalized.modelCode || String(normalized.modelCode) === String(split.fullCode))) normalized.modelCode = split.modelCode;
 
@@ -10798,18 +11096,33 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     return owner;
   }
 
+  function aifLegacyReceiptMayRefreshColor(owner,normalized) {
+    const choice=normCode(normalized?.barcodeColorResolution||normalized?.barcode_color_resolution);
+    const choiceId=text(normalized?.barcodeColorResolutionVariantId||normalized?.barcode_color_resolution_variant_id);
+    const choiceBarcode=text(normalized?.barcodeColorResolutionBarcode||normalized?.barcode_color_resolution_barcode);
+    const barcode=text(normalized?.barcode||normalized?.supplierBarcode);
+    const validChoice=choiceId===String(owner?.id)&&(!choiceBarcode||choiceBarcode.toLowerCase()===barcode.toLowerCase());
+    if(validChoice&&choice==='keep_existing') return false;
+    if(validChoice&&choice==='use_incoming') return true;
+    return aifIsFundango(normalized)&&/^\d{3}$/.test(text(normalized?.colorCode||normalized?.supplierColorCode))&&
+      Boolean(barcode)&&!aifReceiptDifferentColor(owner,normalized);
+  }
   async function findLegacyCanonicalVariantCollision(client, { targetModelId, owner, normalized }) {
     const size = text(normalized?.size || owner?.size || "");
     if (!size) return null;
 
     const candidates = await client.query(
-      `SELECT id, barcode, size, color_code, color_name, internal_sku
-       FROM aif_product_variants
-       WHERE model_id=$1
-         AND id<>$2
-       ORDER BY CASE WHEN COALESCE(status,'active')='archived' THEN 1 ELSE 0 END,
-                created_at ASC,
-                id::text ASC`,
+      `SELECT v.id, v.barcode, v.size, v.color_code, v.color_name, v.internal_sku,v.attributes,
+          b.code AS brand_code, COALESCE((SELECT jsonb_agg(DISTINCT (sc.supplier_id::text || ':' || lower(btrim(sc.supplier_product_code))))
+            FROM aif_variant_supplier_codes sc WHERE sc.variant_id=v.id AND COALESCE(sc.is_active,true)=true
+              AND NULLIF(btrim(sc.supplier_product_code),'') IS NOT NULL),'[]'::jsonb) AS receipt_supplier_keys
+       FROM aif_product_variants v JOIN aif_product_models m ON m.id=v.model_id
+       LEFT JOIN aif_brands b ON b.id=m.brand_id
+       WHERE v.model_id=$1
+         AND v.id<>$2
+       ORDER BY CASE WHEN COALESCE(v.status,'active')='archived' THEN 1 ELSE 0 END,
+                v.created_at ASC,
+                v.id::text ASC`,
       [targetModelId, owner.id]
     );
 
@@ -10817,11 +11130,19 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const incomingName = normCode(normalized?.colorName || "");
     const ownerCode = normCode(owner?.color_code || "");
     const ownerName = normCode(owner?.color_name || "");
+    const refreshColor=aifLegacyReceiptMayRefreshColor(owner,normalized);
+    const finalColor={...owner,brand_code:owner.brand_code||(aifIsFundango(normalized)?'fundango':null),
+      color_code:refreshColor?(normalized.colorCode||normalized.supplierColorCode||owner.color_code):owner.color_code,
+      color_name:refreshColor?(normalized.colorName||owner.color_name):owner.color_name};
 
     for (const candidate of candidates.rows || []) {
       if (!sameAifVariantSize(candidate?.size, size)) continue;
       const candidateCode = normCode(candidate?.color_code || "");
       const candidateName = normCode(candidate?.color_name || "");
+      // A different proven colour code may share a display name. Check the
+      // actual final unique key first, then independent physical evidence.
+      if(candidateCode && candidateCode===normCode(finalColor.color_code)) return candidate;
+      if(aifReceiptKnownDifferentColor(candidate,finalColor)) continue;
       const codeMatches =
         Boolean(candidateCode && incomingCode && candidateCode === incomingCode) ||
         Boolean(candidateCode && ownerCode && candidateCode === ownerCode);
@@ -10838,6 +11159,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const oldModelId = owner.model_id;
     const oldModelCode = owner.model_code || null;
     const oldModelTitle = owner.model_title_ro || null;
+    const refreshColor=aifLegacyReceiptMayRefreshColor(owner,normalized);
 
     // upsertModel gives us the same canonical model that a brand-new/current import row would use.
     // It also refreshes the model name/description/category/product type with the current import data.
@@ -10957,6 +11279,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
          weight_grams=COALESCE($7, weight_grams),
          image_url=COALESCE($8, image_url),
          attributes=COALESCE(attributes,'{}'::jsonb) || $9::jsonb,
+         color_code=CASE WHEN $11::boolean THEN COALESCE(NULLIF($12,''),color_code) ELSE color_code END,
+         color_name=CASE WHEN $11::boolean THEN COALESCE(NULLIF($13,''),color_name) ELSE color_name END,
+         color_hex=CASE WHEN $11::boolean THEN COALESCE($14,color_hex) ELSE color_hex END,
          status='active',
          updated_at=now()
        WHERE id=$1`,
@@ -10970,31 +11295,13 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         normalized?.weightGrams ?? null,
         normalized?.imageUrl ?? null,
         JSON.stringify(attributesToMerge),
-        text(normalized?.barcode),
+        text(normalized?.barcode),refreshColor,
+        text(normalized?.colorCode||normalized?.supplierColorCode),text(normalized?.colorName),emptyToNull(normalized?.colorHex),
       ]
     );
 
-    // Ha az egyeztetésnél az új színt választották, a meglévő fizikai variáns
-    // kanonikus színadata is frissül. A keep_existing választás érintetlenül hagyja.
-    const legacyBarcodeColorResolution = normCode(
-      normalized?.barcodeColorResolution || normalized?.barcode_color_resolution || ""
-    );
-    if (legacyBarcodeColorResolution === "use_incoming") {
-      await client.query(
-        `UPDATE aif_product_variants
-         SET color_code=COALESCE(NULLIF($2,''), color_code),
-             color_name=COALESCE(NULLIF($3,''), color_name),
-             color_hex=COALESCE($4, color_hex),
-             updated_at=now()
-         WHERE id=$1`,
-        [
-          owner.id,
-          text(normalized?.colorCode || normalized?.supplierColorCode || ""),
-          text(normalized?.colorName || ""),
-          emptyToNull(normalized?.colorHex),
-        ]
-      );
-    }
+    // Colour and model keys were changed in one UPDATE above. No transient
+    // legacy colour key can collide with another size/colour record.
 
     // If a one-variant legacy model became empty, archive it instead of leaving another zombie
     // in the model table. Shared old buckets (e.g. fundango:ah) remain active while variants use them.
@@ -11210,9 +11517,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         const receiptTargetOnCurrentModel = receiptTarget &&
           (receiptTarget.model_code===aifReceiptCanonicalModelCode(normalized,batch.supplier_code) ||
            receiptTarget.model_code?.startsWith(`${aifReceiptCanonicalModelCode(normalized,batch.supplier_code)}__`));
-        const legacyBarcodeTarget = receiptTarget
-          ? (receiptTargetOnCurrentModel ? null : receiptTarget)
-          : await findLegacyBarcodeStockTarget(client, { normalized, supplierCode: batch.supplier_code });
+        const legacyBarcodeTarget = receiptTarget && !receiptTargetOnCurrentModel ? receiptTarget : null;
 
         let variantId;
         if (legacyBarcodeTarget) {
@@ -11253,9 +11558,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
             receiptTarget: receiptTargetOnCurrentModel ? receiptTarget : null,
             receiptNames: true,
           });
-          const previousSupplierVariant = receiptTarget || await findExactExistingSupplierVariant(client, {
-            supplierId: batch.supplier_id, normalized, newModelId: modelId,
-          });
+          const previousSupplierVariant = receiptTarget; // No secondary, unreviewed price target.
           variantId = await upsertVariant(client, {
             modelId: previousSupplierVariant?.model_id || modelId,
             normalized,
@@ -11463,7 +11766,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     }
     const uniqueRowIds = [...new Set(rowIds.map(String))];
     const found = await client.query(
-      `SELECT rw.id, rw.row_no, rw.status, rw.normalized, rw.qty, rw.sell_price_ron,
+      `SELECT rw.id, rw.row_no, rw.status, rw.normalized, rw.raw, rw.qty, rw.sell_price_ron,
               rw.supplier_product_code, rw.supplier_color_code, rw.supplier_size,
               b.supplier_id, sp.code AS supplier_code
        FROM aif_import_rows rw
@@ -11486,7 +11789,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const identificationWarnings = [];
     for (const row of found.rows) {
       const normalized = row.normalized && typeof row.normalized === 'object' ? { ...row.normalized } : {};
-      applyProductCodeSplit(normalized);
+      applyProductCodeSplit(normalized,row.raw);
       const qty = Math.max(0, Math.floor(Number(row.qty ?? normalized.qty ?? 0)));
       selectedQty += qty;
       const incomingPrice = aifPriceNumber(row.sell_price_ron ?? normalized.sellPriceRon ?? normalized.sellPrice);
@@ -11497,9 +11800,16 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       try {
         await applyBrandColorCodeMapping(client,normalized);
         if(normalized.aifColorConflict) throw aifReceiptIdentityError(normalized.aifColorConflict,'import_color_source_conflict',normalized.barcode);
+        const standard=aifStandardApparelSize(normalized.supplierSize||normalized.supplier_size||normalized.size);
+        if(standard&&!aifIsSockProduct(normalized)) normalized.size=standard;
         target = await findAifReceiptIdentityTarget(client, {
           normalized, supplierId: row.supplier_id, supplierCode: row.supplier_code,
         });
+        if(target && (target.model_code===aifReceiptCanonicalModelCode(normalized,row.supplier_code) ||
+          target.model_code?.startsWith(`${aifReceiptCanonicalModelCode(normalized,row.supplier_code)}__`)) &&
+          (aifIsFundango(normalized)||normCode(target.model_title_ro)!==normCode(normalized.titleRo))) {
+          await aifAssertReceiptModelFamily(client,target.model_id,normalized,target.brand_id);
+        }
       } catch (error) {
         if (Number(error?.statusCode)!==409) throw error;
         identificationWarnings.push({ rowId: String(row.id), rowNo: row.row_no, code: error.code, error: error.message });
@@ -12224,6 +12534,20 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         }
         nr.normalized.supplierColorCode=storedColors.supplierColorCode ?? row.supplier_color_code ?? null;
       }
+      if(isCommitted && nr.normalized.aifFundangoCodeConflict && (colorEdited ||
+          text(nextNormalized.supplierProductCode)!==text(row.normalized?.supplierProductCode) ||
+          text(nextNormalized.titleRo)!==text(row.normalized?.titleRo))) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({error:nr.normalized.aifFundangoCodeConflict,code:'receipt_product_code_conflict'});
+      }
+      if(isCommitted && text(nextNormalized.supplierProductCode)===text(row.normalized?.supplierProductCode) &&
+          text(nextNormalized.modelCode)===text(row.normalized?.modelCode)) {
+        // Metadata save is not a new import. Do not silently rewrite the historical product identity.
+        for(const key of ['supplierProductCode','supplier_product_code','modelCode','model_code','aifFundangoCodeConflict']) {
+          if(Object.prototype.hasOwnProperty.call(row.normalized||{},key)) nr.normalized[key]=row.normalized[key];
+          else delete nr.normalized[key];
+        }
+      }
       if(isCommitted && colorEdited && nr.normalized.aifColorConflict) {
         await client.query('ROLLBACK');
         return res.status(409).json({error:nr.normalized.aifColorConflict,code:'import_color_source_conflict'});
@@ -12331,7 +12655,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
             colorEdited,
           ]
         );
-        if (nr.normalized.titleRo) {
+        if (nr.normalized.titleRo && text(nr.normalized.titleRo)!==text(row.normalized?.titleRo)) {
+          const model=await client.query(`SELECT m.id,m.brand_id FROM aif_product_models m JOIN aif_product_variants v ON v.model_id=m.id WHERE v.id=$1 FOR UPDATE OF m`,[row.variant_id]);
+          if(model.rowCount!==1) throw aifReceiptIdentityError('A korábbi receptió modellje nem azonosítható.','receipt_identity_stale');
+          await aifAssertReceiptModelFamily(client,model.rows[0].id,nr.normalized,model.rows[0].brand_id);
           await client.query(
             `UPDATE aif_product_models m
              SET title_ro=$2, updated_at=now()
@@ -12834,6 +13161,38 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     return normalizeLegacySupplierCandidate(brandName);
   }
 
+  function aifFundangoLegacyFields(row) {
+    const source={brandName:row.brandName||row.brand_name};
+    if(!aifIsFundango(source)) return null;
+    const original=text(row.originalProductCode||row.legacy_original_code);
+    const product=text(row.productCode||row.legacy_product_code);
+    const primary=[original,product].map(aifFundangoCodeParts);
+    const models=[...new Set(primary.map(p=>p.modelCode).filter(Boolean))];
+    const title=aifFundangoCodeParts(row.originalTitle||row.original_title);
+    if(models.length!==1 || primary.some(p=>p.ambiguous) || (title.modelCode && title.modelCode!==models[0])) {
+      return {error:'FUNDANGO ForIT: az eredeti gyártói modellkód nem egyértelmű.'};
+    }
+    const colors=[...new Set([...primary,title].filter(p=>p.modelCode===models[0]&&!p.ambiguous).map(p=>p.colorCode).filter(Boolean))];
+    let color=text(row.colorCode??row.color_code);
+    if(/^\d{3}$/.test(color) && !colors.includes(color)) colors.push(color);
+    if(colors.length>1 || title.ambiguous) return {error:'FUNDANGO ForIT: ellentmondó eredeti színkódok.'};
+    if(colors.length===1) color=colors[0];
+    else if(aifFundangoNonColorToken(color)) color='';
+    if(!color&&!text(row.colorName??row.color_name)) return {error:'FUNDANGO ForIT: az eredeti szín nem igazolható.'};
+    const rekeyed=/DUPLICATE_FORIT_CODE_REKEYED/i.test(text(row.issues));
+    const sourceRow=text(row.sourceRow||row.source_row||row.row_no);
+    return {modelCode:models[0]+(rekeyed?'__FORIT__'+sourceRow:''),articleCode:models[0],colorCode:color||null};
+  }
+  function aifApplyFundangoLegacyPrepared(row) {
+    const f=aifFundangoLegacyFields(row);
+    if(!f) return row;
+    if(f.error) { row.aifFundangoLegacyConflict=f.error; return row; }
+    row.modelCode=f.modelCode;
+    row.colorCode=f.colorCode;
+    delete row.aifFundangoLegacyConflict;
+    return row;
+  }
+
   function legacyPreparedRow(input, index) {
     const sourceRow = legacyValue(input, 'SOURCE_ROW') || String(index + 1);
     const issues = legacyValue(input, 'ISSUES');
@@ -13086,6 +13445,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         }
       }
       row.brandSource = explicitBrand ? 'explicit_name' : rawBrandSource || (row.brandName ? 'legacy' : 'unknown');
+      aifApplyFundangoLegacyPrepared(row);
     }
 
     // Csak megbízható forrásból tanulunk márka-szignatúrát: név, beszállító vagy explicit név.
@@ -13188,6 +13548,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       }
     }
 
+    for(const row of preparedRows) aifApplyFundangoLegacyPrepared(row);
     return { rows: preparedRows, inferredBrands, correctedBrands, inferredSizes };
   }
 
@@ -13315,15 +13676,15 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           action = 'conflict';
           messages.push(`Azonos modell/szín/méret már létezik másik barcode-dal: ${candidate.barcode}.`);
         } else {
-          match = candidate;
-          action = 'existing';
-          messages.push('Meglévő AllIn variáns modell + szín + méret alapján.');
+          action='conflict';
+          messages.push('A modell/szín/méret egyezése önmagában nem bizonyít azonosságot. Eredeti vonalkód vagy pontos termékkód szükséges.');
         }
       } else if (identityCandidates.length > 1 || skuCandidates.length > 1 || supplierCandidates.length > 1) {
         action = 'conflict';
         messages.push('A sor több meglévő AllIn variánshoz is illeszkedik; automatikusan nem dönthető el.');
       }
 
+      if(row.aifFundangoLegacyConflict) { action='conflict'; match=null; messages.push(row.aifFundangoLegacyConflict); }
       if (match && Number(match.target_reserved_qty || 0) > row.targetQty) {
         action = 'conflict';
         messages.push(`Az AllInban ${match.target_reserved_qty} db foglalt, de a ForIT célkészlet csak ${row.targetQty} db.`);
@@ -14358,6 +14719,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     };
 
     await normalizeLegacyBrandReference(client, normalized);
+    const fundango=aifFundangoLegacyFields(row);
+    if(fundango?.error) throw aifReceiptIdentityError(fundango.error,'legacy_identity_conflict',row.legacy_barcode);
+    if(fundango) { normalized.modelCode=fundango.modelCode; normalized.colorCode=normalized.supplierColorCode=fundango.colorCode; }
     const nr = { normalized, raw: payload.raw || payload, rowNo: row.row_no, errors: [], status: 'parsed' };
     await enrichNormalizedRow(client, nr, {legacyColor:true});
     nr.normalized.attributes = { ...(nr.normalized.attributes || {}), ...legacyAttributes };
@@ -14367,6 +14731,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     let modelId;
     let created = false;
     if (existing) {
+      await aifAssertLegacyFundangoTarget(client,existing.id,row,nr.normalized);
       if (row.legacy_barcode && existing.barcode && text(row.legacy_barcode).toLowerCase() !== text(existing.barcode).toLowerCase()) {
         throw Object.assign(new Error(`A meglévő variáns barcode-ja (${existing.barcode}) nem egyezik a ForIT barcode-dal (${row.legacy_barcode}).`), { code: 'legacy_barcode_mismatch' });
       }
@@ -14523,7 +14888,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
   function legacyFastNormalized(row, migration, context) {
     const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
     const brand = context.brandByKey.get(normCode(row.brand_name || '')) || null;
-    const rawColorCode = emptyToNull(row.color_code);
+    const fundango=aifFundangoLegacyFields(row);
+    if(fundango?.error) throw aifReceiptIdentityError(fundango.error,'legacy_identity_conflict',row.legacy_barcode);
+    const rawColorCode = fundango ? fundango.colorCode : emptyToNull(row.color_code);
     const rawColorName = emptyToNull(row.color_name);
     const brandColor = brand && rawColorCode ? context.brandColorByKey.get(`${brand.id}:${normCode(rawColorCode)}`) : null;
     const genericColor = !brandColor ? context.colorByKey.get(normCode(rawColorName || rawColorCode || '')) : null;
@@ -14568,7 +14935,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       legacySupplierName: emptyToNull(normalizedSupplierName || row.legacy_supplier),
       categoryId,
       subcategoryId,
-      modelCodeRaw: text(row.model_code || row.legacy_product_code || row.source_row),
+      modelCodeRaw: fundango?.modelCode || text(row.model_code || row.legacy_product_code || row.source_row),
       titleRo: text(row.title || row.legacy_product_code || `ForIT ${row.source_row || row.row_no}`),
       gender: canonicalGender(row.gender || 'unisex'),
       productType: emptyToNull(row.subcategory_name),
@@ -14596,6 +14963,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     );
     if (existing.rowCount) {
       const model = existing.rows[0];
+      if(aifIsFundango(normalized)) await aifAssertReceiptModelFamily(client,model.id,{...normalized,brandCode:'fundango',supplierProductCode:normalized.modelCodeRaw},normalized.brand?.id);
       if (!context.modelTouched.has(String(model.id))) {
         await client.query(
           `UPDATE aif_product_models
@@ -14660,7 +15028,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       );
       if (barcodeOwner.rowCount === 1) {
         const owner = barcodeOwner.rows[0];
-        if (String(owner.model_id) === String(modelId) && sameAifVariantSize(owner.size, normalized.size)) return { ...owner, created: false };
+        if (String(owner.model_id) === String(modelId) && sameAifVariantSize(owner.size, normalized.size) && !aifReceiptDifferentColor(owner,normalized) && text(owner.status)!=='archived') return { ...owner, created: false };
         throw Object.assign(new Error(`A ${normalized.barcode} barcode közben egy másik AllIn variánshoz került.`), { code: 'legacy_barcode_conflict' });
       }
       if (barcodeOwner.rowCount > 1) throw Object.assign(new Error(`A ${normalized.barcode} barcode több AllIn variánshoz tartozik.`), { code: 'legacy_barcode_conflict' });
@@ -14681,7 +15049,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     );
     if (identity.rowCount === 1) {
       const owner = identity.rows[0];
-      if (!owner.barcode || !normalized.barcode || text(owner.barcode).toLowerCase() === text(normalized.barcode).toLowerCase()) return { ...owner, created: false };
+      if ((owner.barcode && normalized.barcode && text(owner.barcode).toLowerCase() === text(normalized.barcode).toLowerCase()) ||
+          (owner.internal_sku && normalized.internalSku && text(owner.internal_sku).toLowerCase()===text(normalized.internalSku).toLowerCase() && (!owner.barcode||!normalized.barcode||text(owner.barcode).toLowerCase()===text(normalized.barcode).toLowerCase()))) return { ...owner, created: false };
       throw Object.assign(new Error(`Azonos modell/szín/méret már létezik másik barcode-dal: ${owner.barcode}.`), { code: 'legacy_identity_conflict' });
     }
     if (identity.rowCount > 1) throw Object.assign(new Error('Azonos modell/szín/méret több variánshoz tartozik.'), { code: 'legacy_identity_conflict' });
@@ -14721,7 +15090,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       normalized: {
         supplierProductCode: emptyToNull(row.legacy_product_code || normalized.internalSku),
         supplierVariantCode: null,
-        supplierColorCode: emptyToNull(row.color_code || normalized.colorCode),
+        supplierColorCode: aifIsFundango(normalized) ? emptyToNull(normalized.colorCode) : emptyToNull(row.color_code || normalized.colorCode),
         supplierSize: emptyToNull(row.size || normalized.size),
         colorName: emptyToNull(normalized.colorName),
         barcode: emptyToNull(row.legacy_barcode || normalized.barcode),
@@ -14730,6 +15099,26 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       },
     });
     return true;
+  }
+
+  async function aifAssertLegacyFundangoTarget(client,variantId,row,normalized) {
+    if(!aifIsFundango(normalized)) return;
+    const f=aifFundangoLegacyFields(row);
+    if(!f||f.error) throw aifReceiptIdentityError(f?.error||'FUNDANGO ForIT kód nem igazolt.','legacy_identity_conflict',row.legacy_barcode);
+    const r=await client.query(`SELECT v.id,v.attributes,v.barcode,v.size,v.color_code,v.color_name,v.status,
+      m.id AS model_id,m.brand_id,m.model_code,b.code AS brand_code,
+      COALESCE((SELECT jsonb_agg(DISTINCT (sc.supplier_id::text || ':' || lower(btrim(sc.supplier_product_code))))
+          FROM aif_variant_supplier_codes sc WHERE sc.variant_id=v.id AND COALESCE(sc.is_active,true)=true
+            AND NULLIF(btrim(sc.supplier_product_code),'') IS NOT NULL),'[]'::jsonb) AS receipt_supplier_keys
+      FROM aif_product_variants v JOIN aif_product_models m ON m.id=v.model_id
+      LEFT JOIN aif_brands b ON b.id=m.brand_id WHERE v.id=$1 FOR UPDATE OF v`,[variantId]);
+    const owner=r.rows[0];
+    if(!owner||!aifIsFundango(owner)||owner.status==='archived'||!sameAifVariantSize(owner.size,normalized.size)) throw aifReceiptIdentityError('FUNDANGO ForIT: a meglévő variáns márkája, mérete vagy státusza eltér.','legacy_identity_conflict',row.legacy_barcode);
+    const incoming={brandCode:'fundango',supplierProductCode:f.articleCode,modelCode:f.articleCode,barcode:row.legacy_barcode,titleRo:normalized.titleRo,colorCode:f.colorCode,colorName:normalized.colorName};
+    aifAssertReceiptProduct(owner,incoming,null,{exactBarcode:Boolean(text(owner.barcode)&&text(owner.barcode).toLowerCase()===text(row.legacy_barcode).toLowerCase())});
+    if(aifReceiptDifferentColor(owner,incoming)) throw aifReceiptIdentityError('FUNDANGO ForIT: a meglévő színazonosítás eltér; külön jóváhagyott javítás szükséges.','legacy_identity_conflict',row.legacy_barcode);
+    if(aifFundangoCodeParts(text(owner.model_code).split(':').pop()).modelCode!==f.articleCode) throw aifReceiptIdentityError('FUNDANGO ForIT: a régi modellbesorolás hibás, külön helyreállítás szükséges.','legacy_identity_conflict',row.legacy_barcode);
+    await aifAssertReceiptModelFamily(client,owner.model_id,incoming,owner.brand_id);
   }
 
   async function processLegacyProductFast(client, migration, row, context) {
@@ -14742,6 +15131,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     let created = false;
 
     if (existing) {
+      await aifAssertLegacyFundangoTarget(client,existing.id,row,normalized);
       if (normalized.barcode && existing.barcode && text(normalized.barcode).toLowerCase() !== text(existing.barcode).toLowerCase()) {
         if (!correctionMode) {
           throw Object.assign(new Error(`A meglévő variáns barcode-ja (${existing.barcode}) nem egyezik a ForIT barcode-dal (${normalized.barcode}).`), { code: 'legacy_barcode_mismatch' });
