@@ -23,6 +23,13 @@ import {
 } from "lucide-react";
 import {
   apiAifCompleteShopExchange,
+  apiAifCompleteShopExchangeBatch,
+  apiAifSearchShopReturnMatches,
+  apiAifGetShopReturnReceipt,
+  aifShopReturnSourceKind,
+  aifShopReturnSourceInput,
+  aifShopReturnReceiptKey,
+  aifShopReturnLineKey,
   apiAifRequestShopReturnAuthorization,
   apiAifShopReturnAuthorizationStatus,
   apiAifShopReturnHistory,
@@ -57,6 +64,7 @@ function replacementPrice(line: ReplacementLine) {
 
 type AuthorizationState = {
   saleLineId: string;
+  sourceLineKey: string;
   item: AifShopReturnAuthorizationRequest;
   code: string;
   status: string;
@@ -225,9 +233,10 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
   const receiptMatches = useMemo(() => {
     const grouped = new Map<string, ReceiptSearchMatch[]>();
     for (const item of matches) {
-      const list = grouped.get(item.saleId) || [];
+      const key = aifShopReturnReceiptKey(item);
+      const list = grouped.get(key) || [];
       list.push(item);
-      grouped.set(item.saleId, list);
+      grouped.set(key, list);
     }
     return Array.from(grouped.values());
   }, [matches]);
@@ -306,17 +315,13 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
     setAuthorization(null);
     try {
       const limit = searchDate ? 300 : 150;
-      const params = new URLSearchParams({ location: locationCode, search: query, limit: String(limit) });
-      if (searchDate) {
-        params.set("saleDate", searchDate);
-        params.set("windowDays", String(dateWindowDays));
-      }
-      const response = await receiptReturnRequest<{ ok: true; items: ReceiptSearchMatch[]; count: number }>(
-        `/api/aif/shop-returns/sales?${params.toString()}`,
-      );
+      const response = await apiAifSearchShopReturnMatches({
+        location: locationCode, search: query, limit,
+        saleDate: searchDate || undefined, windowDays: dateWindowDays,
+      });
       if (request !== searchRequestRef.current) return;
       setMatches(response.items || []);
-      setSearchTruncated(Number(response.count || 0) >= limit);
+      setSearchTruncated(response.truncated);
     } catch (caught) {
       if (request !== searchRequestRef.current) return;
       setError(caught instanceof Error ? caught.message : "A korábbi eladások nem tölthetők be.");
@@ -333,11 +338,12 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
     setReceiptLoading(true);
     try {
       const query = new URLSearchParams({ location: locationCode });
-      const [result,funding] = await Promise.all([
-        receiptReturnRequest<{ ok: true; items: AifShopReturnSaleMatch[]; count: number }>(
-          `/api/aif/shop-returns/sales/${encodeURIComponent(item.saleId)}/lines?${query.toString()}`,
-        ),
-        receiptReturnRequest<VoucherFundingPreview>(
+      const chain = aifShopReturnSourceKind(item) === "exchange_line";
+      const [result, funding] = await Promise.all([
+        apiAifGetShopReturnReceipt(item, locationCode),
+        // A csereazonosító nem eladásazonosító. Az eredeti utalványos
+        // fizetést lánccserénél a meglévő szerveroldali guard ellenőrzi.
+        chain ? Promise.resolve(null) : receiptReturnRequest<VoucherFundingPreview>(
           `/api/aif/shop-returns/voucher-funding/${encodeURIComponent(item.saleId)}?${query.toString()}`,
         ),
       ]);
@@ -348,7 +354,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
       // A friss szerverallapot az iranyado, nem a talalati lista korabbi
       // darabszama. Masik uzlet egyszer mar feloldott arat viszont megtartjuk.
       const merged = result.items.map((row) => {
-        if (row.saleLineId !== item.saleLineId || row.priceVisible || !item.priceVisible) return row;
+        if (aifShopReturnLineKey(row) !== aifShopReturnLineKey(item) || row.priceVisible || !item.priceVisible) return row;
         return {
           ...row,
           priceVisible: true,
@@ -359,7 +365,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
       });
       setReceiptLines(merged);
       setVoucherFunding(funding);
-      if(funding.hasVoucher && funding.externalMethod)setSettlementMethod(funding.externalMethod);
+      if(funding?.hasVoucher && funding.externalMethod)setSettlementMethod(funding.externalMethod);
       const currentSource = merged.find((row) => row.saleLineId === item.saleLineId)!;
       setSelectedReturns(currentSource.priceVisible && currentSource.eligible !== false && currentSource.remainingQty > 0 && currentSource.product.variantId
         ? { [item.saleLineId]: 1 } : {});
@@ -390,7 +396,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
     setError("");
     setNotice("");
     try {
-      const response = await apiAifRequestShopReturnAuthorization({ location: locationCode, saleLineId: item.saleLineId });
+      const response = await apiAifRequestShopReturnAuthorization({ location: locationCode, ...aifShopReturnSourceInput(item) });
       if (!response.required || !response.item) {
         if (selectedSource) {
           setReceiptLines((current) => current.map((row) => row.saleLineId === item.saleLineId ? item : row));
@@ -402,6 +408,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
       }
       setAuthorization({
         saleLineId: item.saleLineId,
+        sourceLineKey: aifShopReturnLineKey(item),
         item: response.item,
         code: "",
         status: response.item.status || "pending",
@@ -426,9 +433,15 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
         location: locationCode,
         code: authorization.code,
       });
-      setMatches((current) => current.map((item) => item.saleLineId === response.item.saleLineId ? response.item : item));
+      if (!response.item.priceVisible || aifShopReturnLineKey(response.item) !== authorization.sourceLineKey) {
+        throw new Error("A feloldott ár nem a kiválasztott visszáru-tételhez tartozik.");
+      }
+      if (selectedSource && aifShopReturnReceiptKey(response.item) !== aifShopReturnReceiptKey(selectedSource)) {
+        throw new Error("A feloldás másik bizonylathoz tartozik.");
+      }
+      setMatches((current) => current.map((item) => aifShopReturnLineKey(item) === authorization.sourceLineKey ? { ...item, ...response.item } : item));
       if (selectedSource) {
-        setReceiptLines((current) => current.map((row) => row.saleLineId === response.item.saleLineId ? response.item : row));
+        setReceiptLines((current) => current.map((row) => aifShopReturnLineKey(row) === authorization.sourceLineKey ? response.item : row));
         setAuthorizedReturns((current) => ({ ...current, [response.item.saleLineId]: {
           authorizationId: authorization.item.id, unlockToken: response.unlockToken,
         }}));
@@ -453,7 +466,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
     setVoucherFunding(null);
     setReceiptLines([item]);
     setReceiptReady(false);
-    setSelectedReturns(item.priceVisible && item.eligible !== false && item.remainingQty > 0 && item.product.variantId
+    setSelectedReturns(item.priceVisible && item.remainingQty > 0 && item.product.variantId
       ? { [item.saleLineId]: 1 } : {});
     setAuthorizedReturns(authorizationId && unlockToken ? {
       [item.saleLineId]: { authorizationId, unlockToken },
@@ -588,7 +601,10 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
     }
     for (const line of chosen) {
       const qty = numberValue(selectedReturns[line.saleLineId]);
-      if (!line.priceVisible || line.eligible === false || qty > line.remainingQty || !line.product.variantId) {
+      if (aifShopReturnReceiptKey(line) !== aifShopReturnReceiptKey(selectedSource) ||
+          !Number.isSafeInteger(qty) || qty <= 0 || !line.priceVisible || line.unitPrice == null ||
+          !Number.isFinite(Number(line.unitPrice)) || Number(line.unitPrice) < 0 ||
+          line.eligible === false || qty > line.remainingQty || !line.product.variantId) {
         setError(`${line.product.title}: nem veheto vissza a megadott mennyiseg.`);
         return;
       }
@@ -602,7 +618,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
     setError("");
     if (!requestKeyRef.current) requestKeyRef.current = createRequestKey();
     const returns = chosen.map((item) => ({
-      saleLineId: item.saleLineId,
+      ...aifShopReturnSourceInput(item),
       returnedQty: numberValue(selectedReturns[item.saleLineId]),
       authorizationId: authorizedReturns[item.saleLineId]?.authorizationId || null,
       unlockToken: authorizedReturns[item.saleLineId]?.unlockToken || null,
@@ -619,11 +635,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
       };
       const result: ReceiptReturnResult = returns.length === 1
         ? await apiAifCompleteShopExchange({ ...input, ...returns[0] })
-        : await receiptReturnRequest<ReceiptReturnResult>("/api/aif/shop-returns/exchanges", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "Idempotency-Key": requestKeyRef.current },
-            body: JSON.stringify({ ...input, returns }),
-          });
+        : await apiAifCompleteShopExchangeBatch({ ...input, returns });
       setSuccess(result);
       requestKeyRef.current = "";
       await loadHistory();
@@ -867,14 +879,14 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
               {searchLoading ? <div className="flex min-h-[180px] items-center justify-center gap-3 text-sm text-white/55"><Loader2 className="animate-spin" size={18} /> Eladások keresése…</div> : receiptMatches.length ? (
                 <div className="mt-3 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-white/58">
-                    <span>{receiptMatches.length} korábbi vásárlás</span>
+                    <span>{receiptMatches.length} korábbi vásárlás / csere</span>
                     {searchTruncated ? <span className="text-amber-100">Sok találat. Szűkítsd a dátumot.</span> : null}
                   </div>
                   {receiptMatches.map((group) => {
                     const item = group[0];
                     const visibleTotal = (item as ReceiptSearchMatch).saleTotal;
                     return (
-                      <article key={item.saleId} className={`rounded-[20px] border p-3 transition sm:p-3.5 ${item.sameStore ? "border-white/14 bg-[#374357]" : "border-amber-200/20 bg-[#3d414b]"}`}>
+                      <article key={aifShopReturnReceiptKey(item)} className={`rounded-[20px] border p-3 transition sm:p-3.5 ${item.sameStore ? "border-white/14 bg-[#374357]" : "border-amber-200/20 bg-[#3d414b]"}`}>
                         <div className="flex flex-wrap items-center gap-3 sm:flex-nowrap">
                           <span className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-[13px] border border-white/12 bg-white/95">
                             {item.product.imageUrl ? <img src={item.product.imageUrl} alt="" className="h-full w-full object-contain"/> : <PackageSearch size={23} className="text-[#526173]"/>}
@@ -886,11 +898,12 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
                             </p>
                             <p className="mt-1.5 truncate text-[12px] text-white/88" title={group.map((row) => row.product.title).join(", ")}>{group.map((row) => row.product.title).join(" • ")}</p>
                             <p className="mt-1 text-[10px] text-white/50">{item.actor || "–"} • {group.length > 1 ? `${group.length} egyező terméksor` : `${item.remainingQty} db visszavehető`}</p>
-                            <p className="mt-0.5 truncate text-[10px] text-white/36">Bizonylat: {item.saleNumber}</p>
+                            <p className="mt-0.5 truncate text-[10px] text-white/50">{aifShopReturnSourceKind(item) === "exchange_line" ? "Cserebizonylat" : "Bizonylat"}: {item.saleNumber}</p>
+                            {aifShopReturnSourceKind(item) === "exchange_line" && item.rootSaleNumber ? <p className="mt-0.5 truncate text-[10px] text-white/38">Eredeti eladás: {item.rootSaleNumber}</p> : null}
                           </div>
                           <div className="flex w-full shrink-0 items-center justify-between gap-3 border-t border-white/10 pt-2.5 sm:w-[204px] sm:flex-col sm:items-stretch sm:border-l sm:border-t-0 sm:pl-3 sm:pt-0 sm:text-right">
                             <div className="min-w-0">
-                              <p className="text-[9px] uppercase tracking-[0.07em] text-white/42">Vásárlás összege</p>
+                              <p className="text-[9px] uppercase tracking-[0.07em] text-white/42">{aifShopReturnSourceKind(item) === "exchange_line" ? "Kiadott termékek értéke" : "Vásárlás összege"}</p>
                               <p className="mt-1 text-[17px] tabular-nums text-[#d7fffd]">{visibleTotal == null ? "Védett" : formatMoney(visibleTotal)}</p>
                             </div>
                             <button type="button" disabled={item.eligible === false} onClick={() => selectSource(item)}
@@ -904,7 +917,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
                   })}
                 </div>
               ) : searchRan ? (
-                <div className="mt-4 flex min-h-[320px] flex-col items-center justify-center rounded-[24px] border border-dashed border-white/14 bg-[#273243]/40 text-center text-white/45"><PackageSearch size={40} /><p className="mt-3 text-base text-white/70">Ehhez a kódhoz nincs visszavehető korábbi eladás.</p></div>
+                <div className="mt-4 flex min-h-[320px] flex-col items-center justify-center rounded-[24px] border border-dashed border-white/14 bg-[#273243]/40 text-center text-white/45"><PackageSearch size={40} /><p className="mt-3 text-base text-white/70">{error ? "A keresés nem fejeződött be. Próbáld újra." : "Ehhez a kódhoz nincs visszavehető korábbi eladás vagy csere."}</p></div>
               ) : (
                 <div className="mt-4 flex min-h-[280px] flex-col items-center justify-center rounded-[24px] border border-dashed border-[#7bd7d4]/18 bg-[#273243]/40 text-center"><Barcode size={44} className="text-[#8ee6e2]/55" /><p className="mt-3 text-lg text-white/75">A terméket kell először beolvasni</p><p className="mt-1 text-sm text-white/42">Nem kell bizonylatot keresgélni. A rendszer kilistázza, mikor és hol adták el.</p></div>
               )}
@@ -917,8 +930,9 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
                 <section className="min-w-0 rounded-[24px] border border-[#7bd7d4]/24 bg-[#374357] p-3.5 sm:p-4">
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <p className="text-[10px] uppercase tracking-[0.1em] text-white/42">Eredeti bizonylat</p>
+                      <p className="text-[10px] uppercase tracking-[0.1em] text-white/42">{aifShopReturnSourceKind(selectedSource) === "exchange_line" ? "Korábbi cserebizonylat" : "Eredeti bizonylat"}</p>
                       <h3 className="mt-1 text-base text-white">{selectedSource.saleNumber}</h3>
+                      {aifShopReturnSourceKind(selectedSource) === "exchange_line" && selectedSource.rootSaleNumber ? <p className="mt-1 text-[10px] text-white/45">Eredeti eladás: {selectedSource.rootSaleNumber}</p> : null}
                       <p className="mt-1 text-[11px] text-white/48">{formatDateTime(selectedSource.soldAt)} • {selectedSource.saleLocation.name}</p>
                     </div>
                     <span className="shrink-0 rounded-xl border border-[#9be9e5]/30 bg-[#2a8d8b]/16 px-3 py-1.5 text-[11px] text-[#d7fffd]">{selectedCount} termék • {selectedQty} db</span>
