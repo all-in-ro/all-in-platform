@@ -274,6 +274,20 @@ const receptionListLayoutCss = `
   .aif-reception-list-desktop { display: none; min-width: 0; }
   .aif-reception-list-cards { display: grid; min-width: 0; }
   .aif-reception-list-table { width: 100%; min-width: 0; table-layout: fixed; }
+  .aif-reception-payment-head { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,2.4fr); gap:12px; align-items:center; }
+  .aif-reception-payment-summary { display:flex; flex-wrap:wrap; gap:8px 18px; align-items:center; min-width:0; }
+  .aif-reception-payment-tabs { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; min-width:0; }
+  .aif-reception-payment-tabs button { min-width:0; text-align:left; }
+  @container aif-reception-list (max-width:1020px) {
+    .aif-reception-payment-head { grid-template-columns:minmax(0,1fr); }
+    .aif-reception-payment-summary { justify-content:space-between; }
+  }
+  @container aif-reception-list (max-width:590px) {
+    .aif-reception-payment-tabs { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  }
+  @container aif-reception-list (max-width:300px) {
+    .aif-reception-payment-tabs { grid-template-columns:minmax(0,1fr); }
+  }
   .aif-reception-list-table th,
   .aif-reception-list-table td { overflow-wrap: anywhere; }
   @container aif-reception-list (min-width: 1040px) {
@@ -566,6 +580,70 @@ function receptionPaidAmount(item: AifReceptionSummary) {
 }
 function receptionRemainingAmount(item: AifReceptionSummary) {
   return Math.max(0, Math.round((n(item.invoice_gross) - receptionPaidAmount(item)) * 100) / 100);
+}
+// AIF_RECEPTION_PAYMENT_SUMMARY_V33: actual invoice currency only, never the foreign note.
+type ReceptionPaymentFilter = "all" | ReceptionPaymentStatus;
+type ReceptionListFilters = { search: string; supplier: string; brand: string; location: string; currency: string; status: string; from: string; to: string };
+const EMPTY_RECEPTION_FILTERS: ReceptionListFilters = {search:"",supplier:"",brand:"",location:"",currency:"",status:"",from:"",to:""};
+const RECEPTION_LIST_LIMIT = 5000;
+async function fetchReceptionListV33(filters: ReceptionListFilters): Promise<AifReceptionSummary[]> {
+  const query = new URLSearchParams({limit:String(RECEPTION_LIST_LIMIT)});
+  for (const [key,value] of Object.entries(filters)) if (value.trim()) query.set(key,value.trim());
+  const result = await fetchAifJsonLocal<{items:AifReceptionSummary[];totalCount:number;listVersion:number}>(`/receptions?${query}`, {cache:"no-store"});
+  if (result?.listVersion !== 33 || !Array.isArray(result.items) || !Number.isSafeInteger(result.totalCount) || result.totalCount < result.items.length) {
+    throw new Error("A receptiólista új szerveroldali verziója nem érhető el. Ellenőrizd a backend frissítését.");
+  }
+  if (result.totalCount !== result.items.length) throw new Error(`Túl sok receptió (${result.totalCount}). Szűkítsd az időszakot a teljes és pontos összesítéshez.`);
+  return result.items;
+}
+type ReceptionAmountSum = { currencies: Record<string,number>; missing: number };
+type ReceptionPaymentBucket = { count:number; gross:ReceptionAmountSum; paid:ReceptionAmountSum; due:ReceptionAmountSum };
+function receptionAmountCents(value: unknown): number | null {
+  if (value === null || value === undefined || String(value).trim() === "") return null;
+  const numeric = Number(String(value).trim().replace(",", "."));
+  const cents = Math.round(numeric * 100);
+  return Number.isSafeInteger(cents) ? cents : null;
+}
+function receptionPaymentBuckets(items: AifReceptionSummary[]): Record<ReceptionPaymentFilter,ReceptionPaymentBucket> {
+  const sum = (): ReceptionAmountSum => ({currencies:{},missing:0});
+  const bucket = (): ReceptionPaymentBucket => ({count:0,gross:sum(),paid:sum(),due:sum()});
+  const result = {all:bucket(),unpaid:bucket(),partial:bucket(),paid:bucket()};
+  const add = (target: ReceptionAmountSum, currency:string, cents:number|null) => {
+    if (!/^[A-Z]{3}$/.test(currency) || cents === null || !Number.isSafeInteger((target.currencies[currency] || 0) + cents)) { target.missing++; return; }
+    target.currencies[currency] = (target.currencies[currency] || 0) + cents;
+  };
+  for (const item of items) {
+    const state = receptionPaymentStatus(item);
+    const buckets = [result.all,result[state]];
+    for (const entry of buckets) entry.count++;
+    // Cancelled / ignored documents may remain in the list, but are not payables.
+    if (["cancelled","ignored"].includes(String(item.status || "").toLowerCase())) continue;
+    const currency = String(item.currency_code || "").trim().toUpperCase();
+    const gross = receptionAmountCents(item.invoice_gross);
+    const paid = item.paid_amount == null
+      ? (state === "paid" ? gross : state === "unpaid" ? 0 : null)
+      : receptionAmountCents(item.paid_amount);
+    const validPaid = paid !== null && paid >= 0 ? paid : null;
+    const due = state === "paid" ? 0 : gross === null || validPaid === null ? null : Math.max(0,gross-validPaid);
+    for (const entry of buckets) {
+      add(entry.gross,currency,gross);
+      add(entry.paid,currency,validPaid);
+      add(entry.due,currency,due);
+    }
+  }
+  return result;
+}
+function ReceptionAmountTotals({value,visible,ready=true}: {value:ReceptionAmountSum;visible:boolean;ready?:boolean}) {
+  if (!ready) return <span>–</span>;
+  if (!visible) return <ReceptionPurchaseValue visible={false} value={0} />;
+  const entries = Object.entries(value.currencies).sort(([a],[b]) => a === "RON" ? -1 : b === "RON" ? 1 : a.localeCompare(b));
+  const nonzero = entries.filter(([,cents]) => cents !== 0);
+  const shown = nonzero.length ? nonzero : entries.slice(0,1);
+  return <span className="block min-w-0 tabular-nums [overflow-wrap:anywhere]">
+    {shown.map(([currency,cents]) => <span className="block" key={currency}>{money(cents/100,currency)}</span>)}
+    {!shown.length && !value.missing && <span>0,00</span>}
+    {value.missing > 0 && <span className="block text-[10px] font-normal text-amber-100" title="A hiányos számlaadatok nem szerepelnek a fenti részösszegben.">{value.missing} hiányos adat</span>}
+  </span>;
 }
 function parseReceptionPaymentAmount(value: string): number | null {
   const raw = String(value || "").replace(/[\s\u00a0\u202f]/g, "").trim();
@@ -998,6 +1076,7 @@ function receptionStatusTextRo(value?: string | null) {
 type ReceptionReportFilters = {
   search?: string;
   supplier?: string;
+  brand?: string;
   location?: string;
   currency?: string;
   status?: string;
@@ -1025,6 +1104,7 @@ function buildFilteredReceptionsReportHtml(
   const filterChips = [
     ["Perioadă", periodLabel],
     ["Furnizor", filters.supplier || "Toți furnizorii"],
+    ...(filters.brand ? [["Marcă", filters.brand]] : []),
     ["Gestiune", filters.location || "Toate gestiunile"],
     ["Monedă", filters.currency || "Toate monedele"],
     ["Stare", filters.status || "Toate stările"],
@@ -2240,7 +2320,7 @@ export default function AllInReceptions(_props: Props) {
   const [paymentDraftDate, setPaymentDraftDate] = useState("");
   const [paymentSaving, setPaymentSaving] = useState(false);
   const [paymentError, setPaymentError] = useState("");
-  const [paymentStatusFilter, setPaymentStatusFilter] = useState<"all" | ReceptionPaymentStatus>("all");
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState<ReceptionPaymentFilter>("all");
   const [rowErrorTarget, setRowErrorTarget] = useState<any | null>(null);
   const [rowColorResolution, setRowColorResolution] = useState<any | null>(null);
   const [rowColorResolutionLoading, setRowColorResolutionLoading] = useState(false);
@@ -2266,6 +2346,10 @@ export default function AllInReceptions(_props: Props) {
   const closeOperationError = useCallback(() => setOperationError(""), []);
   const [search, setSearch] = useState("");
   const [supplier, setSupplier] = useState("");
+  const [brand, setBrand] = useState("");
+  const appliedFilters = useRef<ReceptionListFilters>({...EMPTY_RECEPTION_FILTERS});
+  const listRequest = useRef(0);
+  const [listReady,setListReady] = useState(false);
   const [location, setLocation] = useState("");
   const [currency, setCurrency] = useState("");
   const [status, setStatus] = useState("");
@@ -2391,21 +2475,29 @@ export default function AllInReceptions(_props: Props) {
     return patch;
   }
 
-  async function load() {
+  async function load(filters: ReceptionListFilters = appliedFilters.current) {
+    const request = ++listRequest.current;
+    appliedFilters.current = {...filters};
     setBusy(true);
+    setListReady(false);
     setMessage("");
     try {
-      const [m, r] = await Promise.all([
-        apiAifMeta(),
-        apiAifListReceptions({ limit: 200, search, supplier, location, currency, status, from, to }),
-      ]);
+      const [m, rows] = await Promise.all([apiAifMeta(),fetchReceptionListV33(filters)]);
+      if (request !== listRequest.current) return;
       setMeta(m);
-      setItems(r.items || []);
+      setItems(rows);
+      setListReady(true);
     } catch (e: any) {
+      if (request !== listRequest.current) return;
+      setItems([]);
       showError(e?.message || "A receptiók betöltése nem sikerült.");
     } finally {
-      setBusy(false);
+      if (request === listRequest.current) setBusy(false);
     }
+  }
+
+  function applyListFilters() {
+    void load({search,supplier,brand,location,currency,status,from,to});
   }
 
   useEffect(() => {
@@ -2421,29 +2513,19 @@ export default function AllInReceptions(_props: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const totals = useMemo(() => {
-    return items.reduce(
-      (acc, r) => {
-        acc.count += 1;
-        acc.qty += Number(r.total_qty || 0);
-        acc.lines += Number(r.line_count || 0);
-        acc.value += n(r.invoice_gross);
-        acc.salesValueRon += receptionCurrentSalesTotalRon(r);
-        acc.deletable += r.can_delete ? 1 : 0;
-        return acc;
-      },
-      { count: 0, qty: 0, lines: 0, value: 0, salesValueRon: 0, deletable: 0 }
-    );
-  }, [items]);
-
   const salesTvaText = useMemo(() => salesTvaLabel(salesTvaSettings), [salesTvaSettings]);
-
-  const visibleReceptions = useMemo(() => items.filter((item) =>
+  const paymentBuckets = useMemo(() => receptionPaymentBuckets(items),[items]);
+  const visibleReceptions = useMemo(() => listReady ? items.filter((item) =>
     paymentStatusFilter === "all" || receptionPaymentStatus(item) === paymentStatusFilter
-  ), [items, paymentStatusFilter]);
-  const paidReceptionsCount = items.filter((item) => receptionPaymentStatus(item) === "paid").length;
-  const partialReceptionsCount = items.filter((item) => receptionPaymentStatus(item) === "partial").length;
-  const unpaidReceptionsCount = items.filter((item) => receptionPaymentStatus(item) === "unpaid").length;
+  ) : [], [items, paymentStatusFilter, listReady]);
+  const totals = useMemo(() => visibleReceptions.reduce((acc,r) => {
+    acc.count++;
+    acc.qty += Number(r.total_qty || 0);
+    acc.lines += Number(r.line_count || 0);
+    acc.salesValueRon += receptionCurrentSalesTotalRon(r);
+    return acc;
+  },{count:0,qty:0,lines:0,salesValueRon:0}),[visibleReceptions]);
+  const selectedPaymentBucket = paymentBuckets[paymentStatusFilter];
 
   function openReceptionPayment(item: AifReceptionSummary) {
     if (paymentSaving) return;
@@ -2513,31 +2595,35 @@ export default function AllInReceptions(_props: Props) {
     setBusy(true);
     setMessage("");
     try {
-      const result = await apiAifListReceptions({ limit: 5000, search, supplier, location, currency, status, from, to });
-      const reportItems = (result.items || []).filter((item) =>
+      const activeFilters = {...appliedFilters.current};
+      const reportItems = (await fetchReceptionListV33(activeFilters)).filter((item) =>
         paymentStatusFilter === "all" || receptionPaymentStatus(item) === paymentStatusFilter
       );
-      const supplierLabel = supplier
-        ? supplierDisplayName((meta?.suppliers || []).find((item) => item.id === supplier || item.code === supplier)?.name || supplier)
+      const supplierLabel = activeFilters.supplier
+        ? supplierDisplayName((meta?.suppliers || []).find((item) => item.id === activeFilters.supplier || item.code === activeFilters.supplier)?.name || activeFilters.supplier)
         : "";
-      const locationLabel = location
-        ? ((meta?.locations || []).find((item) => item.id === location || item.code === location)?.name || location)
+      const brandLabel = activeFilters.brand
+        ? ((meta?.brands || []).find((item) => item.id === activeFilters.brand || item.code === activeFilters.brand)?.name || activeFilters.brand)
         : "";
-      const currencyLabel = currency || "";
-      const statusLabel = status ? receptionStatusTextRo(status) : "";
+      const locationLabel = activeFilters.location
+        ? ((meta?.locations || []).find((item) => item.id === activeFilters.location || item.code === activeFilters.location)?.name || activeFilters.location)
+        : "";
+      const currencyLabel = activeFilters.currency || "";
+      const statusLabel = activeFilters.status ? receptionStatusTextRo(activeFilters.status) : "";
       const html = buildFilteredReceptionsReportHtml(reportItems, {
-        search: search.trim(),
+        search: activeFilters.search.trim(),
         supplier: supplierLabel,
+        brand: brandLabel,
         location: locationLabel,
         currency: currencyLabel,
         status: statusLabel,
         payment: paymentStatusFilter === "paid" ? "Kifizetve" : paymentStatusFilter === "partial" ? "Részben fizetve" : paymentStatusFilter === "unpaid" ? "Fizetetlen" : "Összes számla",
-        from,
-        to,
+        from:activeFilters.from,
+        to:activeFilters.to,
       }).replace(
         "</head>",
         `<script>
-          document.title=${JSON.stringify(`raport_receptii_${fileSafe(supplierLabel || "toate")}_${fileSafe(from || "inceput")}_${fileSafe(to || "azi")}.pdf`)};
+          document.title=${JSON.stringify(`raport_receptii_${fileSafe(supplierLabel || "toate")}_${fileSafe(activeFilters.from || "inceput")}_${fileSafe(activeFilters.to || "azi")}.pdf`)};
           window.addEventListener('load', function () {
             setTimeout(function () {
               try { window.focus(); window.print(); } catch (e) {}
@@ -2636,12 +2722,14 @@ export default function AllInReceptions(_props: Props) {
   function resetFilters() {
     setSearch("");
     setSupplier("");
+    setBrand("");
     setLocation("");
     setCurrency("");
     setStatus("");
     setFrom("");
     setTo("");
-    setTimeout(() => load(), 0);
+    setPaymentStatusFilter("all");
+    void load({...EMPTY_RECEPTION_FILTERS});
   }
 
   function rowCanWork(row: any) {
@@ -3284,10 +3372,10 @@ export default function AllInReceptions(_props: Props) {
               >
                 {purchaseValuesVisible ? <EyeOff size={15} /> : <Eye size={15} />} {purchaseValuesVisible ? "Beszerzés látszik" : "Beszerzés rejtve"}
               </button>
-              <button className={headerBtnSoft} onClick={() => void exportFilteredReceptionsPdf()} disabled={busy} type="button" title="A jelenlegi szűrés PDF exportja">
+              <button className={headerBtnSoft} onClick={() => void exportFilteredReceptionsPdf()} disabled={busy || !listReady} type="button" title="A jelenlegi szűrés PDF exportja">
                 <img src={RECEPTIONS_PDF_ICON_URL} alt="" className="h-[17px] w-[17px] shrink-0 object-contain" /> PDF
               </button>
-              <button className={headerBtnSoft} onClick={load} disabled={busy} type="button"><RefreshCw size={15} /> Frissítés</button>
+              <button className={headerBtnSoft} onClick={() => void load()} disabled={busy} type="button"><RefreshCw size={15} /> Frissítés</button>
               <button className={headerBtnSoft} onClick={() => setAvizSettingsOpen(true)} disabled={avizSettingsLoading} type="button" title={`Következő Aviz: ${avizSettings.previewNumber || "-"}`}>
                 <Settings size={15} /> Aviz
               </button>
@@ -3306,7 +3394,7 @@ export default function AllInReceptions(_props: Props) {
             <div className="grid gap-3 lg:grid-cols-4">
             <label className={`${label} lg:col-span-2`}>
               Keresés
-              <input className={input} value={search} onChange={(e) => setSearch(e.target.value)} placeholder="számlaszám, UIT kód, beszállító, cél hely" />
+              <input className={input} value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Számlaszám, UIT kód, beszállító, márka, cél hely" onKeyDown={(e)=>{if(e.key === "Enter" && !busy){e.preventDefault();applyListFilters();}}} />
             </label>
             <div className={label}>
               <span>Időszak kezdete</span>
@@ -3316,7 +3404,8 @@ export default function AllInReceptions(_props: Props) {
               <span>Időszak vége</span>
               <HungarianDatePicker value={to} ariaLabel="Időszak vége" onChange={setTo} />
             </div>
-            <label className={label}>
+            <div className="grid min-w-0 gap-3 sm:grid-cols-2 lg:col-span-4 lg:grid-cols-5">
+            <label className={`${label} min-w-0`}>
               Beszállító
               <SmartSelect
                 value={supplier}
@@ -3325,7 +3414,17 @@ export default function AllInReceptions(_props: Props) {
                 options={[{ value: "", label: "Összes beszállító" }, ...(meta?.suppliers || []).map((s) => ({ value: s.id, label: s.name }))]}
               />
             </label>
-            <label className={label}>
+            <label className={`${label} min-w-0`}>
+              Márka
+              <SmartSelect
+                value={brand}
+                onChange={setBrand}
+                ariaLabel="Termék márkája"
+                placeholder="Összes márka"
+                options={[{value:"",label:"Összes márka"},...(meta?.brands || []).map(b=>({value:b.id,label:b.name}))]}
+              />
+            </label>
+            <label className={`${label} min-w-0`}>
               Cél hely
               <SmartSelect
                 value={location}
@@ -3360,9 +3459,10 @@ export default function AllInReceptions(_props: Props) {
               />
             </label>
             </div>
+            </div>
             <div className="flex flex-wrap gap-2">
-              <button className={primaryBtn} onClick={load} disabled={busy} type="button"><Search size={15} /> Keresés</button>
-              <button className={neutralBtn} onClick={resetFilters} type="button"><X size={15} /> Alaphelyzet</button>
+              <button className={primaryBtn} onClick={applyListFilters} disabled={busy} type="button"><Search size={15} /> Keresés</button>
+              <button className={neutralBtn} onClick={resetFilters} disabled={busy} type="button"><X size={15} /> Alaphelyzet</button>
             </div>
           </div>
         </section>
@@ -3370,32 +3470,51 @@ export default function AllInReceptions(_props: Props) {
         <section className={card}>
           <SectionTitle icon={<CalendarDays size={16} />} title="Áttekintés" />
           <div className="grid gap-3 p-4 sm:grid-cols-2 lg:grid-cols-6">
-            <div className={statCard}><p className="text-xs uppercase tracking-[0.06em] text-white/62">Receptiók</p><p className="mt-0.5 text-lg text-white">{totals.count}</p></div>
-            <div className={statCard}><p className="text-xs uppercase tracking-[0.06em] text-white/62">Terméksor</p><p className="mt-0.5 text-lg text-white">{totals.lines}</p></div>
-            <div className={statCard}><p className="text-xs uppercase tracking-[0.06em] text-white/62">Darab</p><p className="mt-0.5 text-lg text-white">{totals.qty}</p></div>
-            <div className={statCard}><p className="text-xs uppercase tracking-[0.06em] text-white/62">Összes érték</p><p className="mt-0.5 text-lg text-white"><ReceptionPurchaseValue visible={purchaseValuesVisible} value={totals.value} /></p></div>
-            <div className={statCard}><p className="text-xs uppercase tracking-[0.06em] text-white/62">Jelenlegi eladási érték</p><p className="mt-0.5 text-lg text-[#d7fffd]">{money(totals.salesValueRon, "RON")}</p></div>
+            <div className={statCard}><p className="text-xs uppercase tracking-[0.06em] text-white/62">Receptiók</p><p className="mt-0.5 text-lg text-white">{listReady ? totals.count : "–"}</p></div>
+            <div className={statCard}><p className="text-xs uppercase tracking-[0.06em] text-white/62">Terméksor</p><p className="mt-0.5 text-lg text-white">{listReady ? totals.lines : "–"}</p></div>
+            <div className={statCard}><p className="text-xs uppercase tracking-[0.06em] text-white/62">Darab</p><p className="mt-0.5 text-lg text-white">{listReady ? totals.qty : "–"}</p></div>
+            <div className={statCard}><p className="text-xs uppercase tracking-[0.06em] text-white/62">Számlák bruttó értéke</p><div className="mt-0.5 text-lg text-white"><ReceptionAmountTotals ready={listReady} visible={purchaseValuesVisible} value={selectedPaymentBucket.gross} /></div></div>
+            <div className={statCard}><p className="text-xs uppercase tracking-[0.06em] text-white/62">Jelenlegi eladási érték</p><p className="mt-0.5 text-lg text-[#d7fffd]">{listReady ? money(totals.salesValueRon, "RON") : "–"}</p></div>
             <div className="rounded-xl border border-[#2a8d8b]/55 bg-[#2a8d8b] px-2.5 py-1.5"><p className="text-xs uppercase tracking-[0.06em] text-white/72">Eladási TVA</p><p className="mt-0.5 text-lg text-white">{salesTvaText}</p></div>
           </div>
         </section>
 
         <section className={`${card} aif-reception-list`}>
           <style>{receptionListLayoutCss}</style>
-          <SectionTitle title="Receptió lista" right={
-            <div className="flex flex-wrap items-center gap-1.5">
-              {([ ["all", "Összes", items.length], ["unpaid", "Fizetetlen", unpaidReceptionsCount], ["partial", "Részben fizetve", partialReceptionsCount], ["paid", "Kifizetve", paidReceptionsCount] ] as const).map(([value, labelText, count]) => {
+          <div className="aif-reception-payment-head border-b border-white/12 bg-[#404a5b] px-4 py-3">
+            <div className="aif-reception-payment-summary">
+              <div className="min-w-0 shrink-0">
+                <p className="text-xs uppercase tracking-[0.18em] text-white/40">AllInFashion</p>
+                <h2 className="mt-1 text-base font-normal text-white">Receptió lista</h2>
+              </div>
+              <div className="min-w-0 border-l-2 pl-3" style={{borderColor:paymentStatusFilter === "paid" ? "#108D8B" : "#E21C2A"}} aria-live="polite">
+                <p className="text-[10px] text-white/68">{paymentStatusFilter === "paid" ? "Kifizetett összeg" : "Fizetendő összesen"}</p>
+                <div className="mt-0.5 text-[18px] font-medium leading-tight text-white">
+                  <ReceptionAmountTotals ready={listReady} visible={purchaseValuesVisible} value={paymentStatusFilter === "paid" ? selectedPaymentBucket.paid : selectedPaymentBucket.due} />
+                </div>
+              </div>
+            </div>
+            <div className="aif-reception-payment-tabs" role="group" aria-label="Fizetési állapot szerinti szűrés">
+              {([ ["all", "Összes"], ["unpaid", "Fizetetlen"], ["partial", "Részben fizetve"], ["paid", "Kifizetve"] ] as const).map(([value,labelText]) => {
                 const active = paymentStatusFilter === value;
                 const accent = value === "all" ? "#108D8B" : RECEPTION_PAYMENT_COLORS[value];
-                return <button key={value} type="button" onClick={() => setPaymentStatusFilter(value)}
-                  aria-pressed={active}
-                  style={active ? {backgroundColor:accent,borderColor:accent,color:value === "partial" ? "#172033" : "#FFFFFF"} : undefined}
-                  className={`inline-flex h-9 items-center gap-2 rounded-lg border px-3 text-[12px] font-semibold transition ${active ? "shadow-sm" : "border-white/25 bg-[#293548] text-white hover:border-white/55 hover:bg-[#3b485a]"}`}>
-                  {value !== "all" && <span className="h-2.5 w-2.5 shrink-0 rounded-full border border-white/35" style={{backgroundColor:active ? value === "partial" ? "#172033" : "#ffffff" : accent}} />}
-                  {labelText}<span className={`ml-0.5 rounded-md px-1.5 py-0.5 tabular-nums ${active ? "bg-black/15" : "bg-white/15"}`}>{count}</span>
+                const bucket = paymentBuckets[value];
+                const amount = value === "all" ? bucket.gross : value === "paid" ? bucket.paid : bucket.due;
+                const hint = value === "all" ? "Bruttó számlaérték" : value === "paid" ? "Kifizetett összeg" : "Fennmaradó tartozás";
+                return <button key={value} type="button" onClick={() => setPaymentStatusFilter(value)} disabled={!listReady || busy}
+                  aria-pressed={active} title={hint}
+                  style={active ? {borderColor:accent,backgroundColor:value === "all" ? "#108D8B" : `${accent}20`,boxShadow:`inset 0 0 0 1px ${accent}44`} : undefined}
+                  className={`flex min-h-[58px] flex-col justify-center gap-1 rounded-xl border px-2.5 py-2 text-white transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#7bd7d4]/60 disabled:opacity-50 ${active ? "" : "border-white/20 bg-[#293548] hover:border-white/55 hover:bg-[#3b485a]"}`}>
+                  <span className="flex w-full min-w-0 items-center gap-1.5 text-[11px] font-medium leading-[1.25]">
+                    {value !== "all" && <span className="h-2 w-2 shrink-0 rounded-full" style={{backgroundColor:accent,boxShadow:`0 0 0 2px ${accent}22`}} />}
+                    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{labelText}</span>
+                    <span className="shrink-0 rounded-md bg-white/12 px-1.5 py-0.5 tabular-nums">{listReady ? bucket.count : "–"}</span>
+                  </span>
+                  <span className="w-full text-[13px] font-medium leading-tight"><ReceptionAmountTotals ready={listReady} visible={purchaseValuesVisible} value={amount} /></span>
                 </button>;
               })}
             </div>
-          } />
+          </div>
           <div className="min-w-0">
             <div className="aif-reception-list-desktop" aria-label="Receptiólista">
               <table className="aif-reception-list-table text-left text-[12px]">
@@ -3453,7 +3572,7 @@ export default function AllInReceptions(_props: Props) {
                       </div></td>
                     </tr>;
                   })}
-                  {!visibleReceptions.length && <tr><td className="px-2 py-8 text-center text-white" colSpan={10}>Nincs receptió a kiválasztott szűrésben.</td></tr>}
+                  {!visibleReceptions.length && <tr><td className="px-2 py-8 text-center text-white" colSpan={10}>{!listReady ? (busy ? "Receptiók betöltése…" : "A lista nem tölthető be. Frissítsd a keresést.") : "Nincs receptió a kiválasztott szűrésben."}</td></tr>}
                 </tbody>
               </table>
             </div>
@@ -3505,7 +3624,7 @@ export default function AllInReceptions(_props: Props) {
                 </div>
                 );
               })}
-              {!visibleReceptions.length && <p className="rounded-xl border border-white/12 bg-[#354153] px-3 py-5 text-center text-sm text-white/65">Nincs receptió a megadott szűrés szerint.</p>}
+              {!visibleReceptions.length && <p className="rounded-xl border border-white/12 bg-[#354153] px-3 py-5 text-center text-sm text-white/65">{!listReady ? (busy ? "Receptiók betöltése…" : "A lista nem tölthető be. Frissítsd a keresést.") : "Nincs receptió a megadott szűrés szerint."}</p>}
             </div>
           </div>
         </section>
