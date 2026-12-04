@@ -1,0 +1,676 @@
+{
+  "V-SZ1-2026/04343": [
+    {
+      "barcode": "5996428542824",
+      "title": "Hubble Padded Jacket",
+      "size": "M",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "449.50",
+      "variantId": "08100e6c-dbb8-562d-ba64-ee527410f4bf"
+    },
+    {
+      "barcode": "5996428542831",
+      "title": "Hubble Padded Jacket",
+      "size": "L",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "449.50",
+      "variantId": "d2ff0e4a-9160-5280-98c4-a0b48de746f3"
+    },
+    {
+      "barcode": "5996428542848",
+      "title": "Hubble Padded Jacket",
+      "size": "XL",
+      "qty": 1,
+      "stock": 3,
+      "max": 1,
+      "price": "449.50",
+      "variantId": "c89254cb-8053-5b7a-a726-9e982f527576"
+    },
+    {
+      "barcode": "5996428642326",
+      "title": "Passat II Padded Jacket",
+      "size": "S",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "399.50",
+      "variantId": "415b8afa-b4e4-5108-af5b-a37fe4000556"
+    },
+    {
+      "barcode": "5996428642333",
+      "title": "Passat II Padded Jacket",
+      "size": "M",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "399.50",
+      "variantId": "73731745-fabd-5171-a9ee-9f6d659314bf"
+    },
+    {
+      "barcode": "5996428642340",
+      "title": "Passat II Padded Jacket",
+      "size": "L",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "399.50",
+      "variantId": "5b9a36b2-b1d6-578c-bc21-b4ab9e008f49"
+    },
+    {
+      "barcode": "5996428642357",
+      "title": "Passat II Padded Jacket",
+      "size": "XL",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "399.50",
+      "variantId": "d0629f4a-7231-59ec-8221-ef636a71be87"
+    },
+    {
+      "barcode": "5996428600012",
+      "title": "Horatio Allmountain Jacket",
+      "size": "S",
+      "qty": 2,
+      "stock": 3,
+      "max": 2,
+      "price": "565.00",
+      "variantId": "6def01ef-9851-50b1-a3b0-170d146ce50e"
+    },
+    {
+      "barcode": "5996428600029",
+      "title": "Horatio Allmountain Jacket",
+      "size": "M",
+      "qty": 2,
+      "stock": 3,
+      "max": 2,
+      "price": "565.00",
+      "variantId": "7ef01aa2-d81b-5c84-b96c-b3cb41599a0f"
+    },
+    {
+      "barcode": "5996428600036",
+      "title": "Horatio Allmountain Jacket",
+      "size": "L",
+      "qty": 2,
+      "stock": 3,
+      "max": 2,
+      "price": "565.00",
+      "variantId": "2cc660da-bb95-5339-b835-a3d533f7623e"
+    },
+    {
+      "barcode": "5996428600043",
+      "title": "Horatio Allmountain Jacket",
+      "size": "XL",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "565.00",
+      "variantId": "920e95db-0d67-50b5-8d75-d7ce39153b90"
+    },
+    {
+      "barcode": "5996428539749",
+      "title": "Puppis Padded Jacket",
+      "size": "XS",
+      "qty": 1,
+      "stock": 1,
+      "max": 1,
+      "price": "469.50",
+      "variantId": "34607371-cceb-55ea-9292-716b9006b85d"
+    },
+    {
+      "barcode": "5996428539756",
+      "title": "Puppis Padded Jacket",
+      "size": "S",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "9f1500f0-34db-5714-b9a5-cb73f9ec4622"
+    },
+    {
+      "barcode": "5996428539763",
+      "title": "Puppis Padded Jacket",
+      "size": "M",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "75f34533-5df3-521c-b83b-76467fb362f0"
+    },
+    {
+      "barcode": "5996428539770",
+      "title": "Puppis Padded Jacket",
+      "size": "L",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "99cbbdb5-eaa7-509f-9d2b-17f2c6a55444"
+    },
+    {
+      "barcode": "5996428539794",
+      "title": "Puppis Padded Jacket",
+      "size": "XS",
+      "qty": 1,
+      "stock": 1,
+      "max": 1,
+      "price": "469.50",
+      "variantId": "88ebd126-6c7e-5df2-833f-bf7c8eb5d7d3"
+    },
+    {
+      "barcode": "5996428539800",
+      "title": "Puppis Padded Jacket",
+      "size": "S",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "233390d4-046c-5dc3-81f4-70d8d40eb179"
+    },
+    {
+      "barcode": "5996428539817",
+      "title": "Puppis Padded Jacket",
+      "size": "M",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "5d8eb164-a3dc-5af3-a2a9-b7fb84671474"
+    },
+    {
+      "barcode": "5996428539824",
+      "title": "Puppis Padded Jacket",
+      "size": "L",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "3004dcb1-89e9-565b-ba98-0907cbb05c02"
+    },
+    {
+      "barcode": "5996428539831",
+      "title": "Puppis Padded Jacket",
+      "size": "XL",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "577e39ad-2909-5030-98a3-8730296b0090"
+    },
+    {
+      "barcode": "5996428588761",
+      "title": "Puppis Padded Jacket",
+      "size": "XS",
+      "qty": 2,
+      "stock": 3,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "8069b061-6f4f-5cb6-a433-8eadd5746b3c"
+    },
+    {
+      "barcode": "5996428588778",
+      "title": "Puppis Padded Jacket",
+      "size": "S",
+      "qty": 3,
+      "stock": 4,
+      "max": 3,
+      "price": "469.50",
+      "variantId": "6a08f8de-d012-5419-b60b-c2c168db94f3"
+    },
+    {
+      "barcode": "5996428588785",
+      "title": "Puppis Padded Jacket",
+      "size": "M",
+      "qty": 1,
+      "stock": 2,
+      "max": 1,
+      "price": "469.50",
+      "variantId": "a5d431d1-12e6-5136-91d4-0ca0ff0dcca5"
+    },
+    {
+      "barcode": "5996428588792",
+      "title": "Puppis Padded Jacket",
+      "size": "L",
+      "qty": 2,
+      "stock": 4,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "73f8b8c7-1375-5b0a-8fa4-465520826419"
+    },
+    {
+      "barcode": "5996428588808",
+      "title": "Puppis Padded Jacket",
+      "size": "XL",
+      "qty": 2,
+      "stock": 3,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "6f2bf0af-9dd9-54f4-b4db-b0380e08b461"
+    },
+    {
+      "barcode": "5996428534409",
+      "title": "Meganne Padded Jacket",
+      "size": "XS",
+      "qty": 1,
+      "stock": 1,
+      "max": 1,
+      "price": "499.50",
+      "variantId": "9a72a5fa-615b-5bed-bcc2-57e6332f5c47"
+    },
+    {
+      "barcode": "5996428534416",
+      "title": "Meganne Padded Jacket",
+      "size": "S",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "499.50",
+      "variantId": "045dc433-4885-5c4d-8b9e-92527b1a3aa7"
+    },
+    {
+      "barcode": "5996428534423",
+      "title": "Meganne Padded Jacket",
+      "size": "M",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "499.50",
+      "variantId": "b634bbaf-7af8-5fb7-8239-3b3d15c5169a"
+    },
+    {
+      "barcode": "5996428534454",
+      "title": "Meganne Padded Jacket",
+      "size": "XS",
+      "qty": 2,
+      "stock": 2,
+      "max": 1,
+      "price": "499.50",
+      "variantId": "b808e4d8-17b0-5064-aa23-7cacb420ba91"
+    },
+    {
+      "barcode": "5996428534461",
+      "title": "Meganne Padded Jacket",
+      "size": "S",
+      "qty": 2,
+      "stock": 3,
+      "max": 2,
+      "price": "499.50",
+      "variantId": "5b65d75a-7809-5e76-9e9e-a2d13ecc7846"
+    },
+    {
+      "barcode": "5996428534485",
+      "title": "Meganne Padded Jacket",
+      "size": "L",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "499.50",
+      "variantId": "b1e15e32-b2c4-5fb5-a21c-4e54eaba09f3"
+    },
+    {
+      "barcode": "5996428534492",
+      "title": "Meganne Padded Jacket",
+      "size": "XL",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "499.50",
+      "variantId": "fe39afd4-11eb-530c-885f-58fc5fa2a04f"
+    },
+    {
+      "barcode": "5996428649165",
+      "title": "Amber Cropped Jacket",
+      "size": "XS",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "429.50",
+      "variantId": "00d3ccdc-92b7-5157-a751-b2d299153b61"
+    },
+    {
+      "barcode": "5996428649172",
+      "title": "Amber Cropped Jacket",
+      "size": "S",
+      "qty": 2,
+      "stock": 3,
+      "max": 2,
+      "price": "429.50",
+      "variantId": "a9ad08e4-2344-424e-b48f-2f5cd88a9b18"
+    },
+    {
+      "barcode": "5996428649189",
+      "title": "Amber Cropped Jacket",
+      "size": "M",
+      "qty": 2,
+      "stock": 3,
+      "max": 2,
+      "price": "429.50",
+      "variantId": "07802d9c-69f9-4f91-8d75-b092dd8cb5e9"
+    },
+    {
+      "barcode": "5996428649196",
+      "title": "Amber Cropped Jacket",
+      "size": "L",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "429.50",
+      "variantId": "dca50529-5130-5084-8442-26347c84d7ce"
+    },
+    {
+      "barcode": "5996428651960",
+      "title": "Celine Allmountain Jacket",
+      "size": "XS",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "509.50",
+      "variantId": "8f86620c-b5ad-5fe0-ab13-79bdb79ea13e"
+    },
+    {
+      "barcode": "5996428651977",
+      "title": "Celine Allmountain Jacket",
+      "size": "S",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "509.50",
+      "variantId": "b6f213de-82e0-513c-91d4-846b69a6d3a2"
+    },
+    {
+      "barcode": "5996428651984",
+      "title": "Celine Allmountain Jacket",
+      "size": "M",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "509.50",
+      "variantId": "26e31c07-6b3f-50e4-a85b-f8e39111ef01"
+    },
+    {
+      "barcode": "5996428651991",
+      "title": "Celine Allmountain Jacket",
+      "size": "L",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "509.50",
+      "variantId": "a8773a65-ecdf-5648-8abc-dff89577a190"
+    },
+    {
+      "barcode": "5996428652004",
+      "title": "Celine Allmountain Jacket",
+      "size": "XL",
+      "qty": 1,
+      "stock": 1,
+      "max": 1,
+      "price": "509.50",
+      "variantId": "beea3b99-d6c5-5116-8786-10517524e796"
+    },
+    {
+      "barcode": "5996428653261",
+      "title": "Galena Pants",
+      "size": "XS",
+      "qty": 1,
+      "stock": 4,
+      "max": 1,
+      "price": "319.50",
+      "variantId": "65d86c83-3ee4-58ea-8779-265f285257ef"
+    },
+    {
+      "barcode": "5996428653278",
+      "title": "Galena Pants",
+      "size": "S",
+      "qty": 1,
+      "stock": 5,
+      "max": 1,
+      "price": "319.50",
+      "variantId": "b77eab2e-acfe-58f9-8935-99011da338f3"
+    },
+    {
+      "barcode": "5996428653285",
+      "title": "Galena Pants",
+      "size": "M",
+      "qty": 2,
+      "stock": 6,
+      "max": 2,
+      "price": "319.50",
+      "variantId": "a825c4e9-a8fe-5d57-977f-c26e4d3c453d"
+    },
+    {
+      "barcode": "5996428653292",
+      "title": "Galena Pants",
+      "size": "L",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "319.50",
+      "variantId": "4a54d796-be42-5b83-bc11-f59809633b74"
+    },
+    {
+      "barcode": "5996428542312",
+      "title": "Galena Pants",
+      "size": "XS",
+      "qty": 4,
+      "stock": 4,
+      "max": 4,
+      "price": "319.50",
+      "variantId": "f5a41a7b-9fab-5ca5-94c5-7968eca59e18"
+    },
+    {
+      "barcode": "5996428542329",
+      "title": "Galena Pants",
+      "size": "S",
+      "qty": 4,
+      "stock": 4,
+      "max": 4,
+      "price": "319.50",
+      "variantId": "ee141479-8deb-5ae7-85fa-d6ecf27ced14"
+    },
+    {
+      "barcode": "5996428542336",
+      "title": "Galena Pants",
+      "size": "M",
+      "qty": 4,
+      "stock": 4,
+      "max": 4,
+      "price": "319.50",
+      "variantId": "d71df889-e5d9-59fa-abef-59000a9dc00d"
+    },
+    {
+      "barcode": "5996428542343",
+      "title": "Galena Pants",
+      "size": "L",
+      "qty": 2,
+      "stock": 3,
+      "max": 2,
+      "price": "319.50",
+      "variantId": "d000be3c-470a-50c2-86dd-28afb06dd9d4"
+    },
+    {
+      "barcode": "5996428542350",
+      "title": "Galena Pants",
+      "size": "XL",
+      "qty": 2,
+      "stock": 2,
+      "max": 2,
+      "price": "319.50",
+      "variantId": "9cb40e68-2593-54c4-9a12-820cec3a8e38"
+    }
+  ],
+  "V-SZ1-2026/04344": [
+    {
+      "barcode": "5996428598739",
+      "title": "Akira II Softshell Pants",
+      "size": "S",
+      "qty": 1,
+      "stock": 3,
+      "max": 1,
+      "price": "259.50",
+      "variantId": "0eb674b2-268c-525e-b908-08fa059a890a"
+    },
+    {
+      "barcode": "5996428598746",
+      "title": "Akira II Softshell Pants",
+      "size": "M",
+      "qty": 1,
+      "stock": 2,
+      "max": 1,
+      "price": "259.50",
+      "variantId": "ab6a363f-0e73-56ba-8491-4a7be2ae6878"
+    },
+    {
+      "barcode": "5996428598753",
+      "title": "Akira II Softshell Pants",
+      "size": "L",
+      "qty": 1,
+      "stock": 3,
+      "max": 1,
+      "price": "259.50",
+      "variantId": "fd012e85-aee7-56a3-9db2-92755ce4760e"
+    },
+    {
+      "barcode": "5996428598838",
+      "title": "Akira II Softshell Pants",
+      "size": "S",
+      "qty": 3,
+      "stock": 6,
+      "max": 3,
+      "price": "259.50",
+      "variantId": "2e5b6202-bf98-5136-b0e6-a5be7ea21bf1"
+    },
+    {
+      "barcode": "5996428598845",
+      "title": "Akira II Softshell Pants",
+      "size": "M",
+      "qty": 4,
+      "stock": 6,
+      "max": 4,
+      "price": "259.50",
+      "variantId": "5ea4841f-4df6-5ffd-9aa0-63fb2c0a84eb"
+    },
+    {
+      "barcode": "5996428598852",
+      "title": "Akira II Softshell Pants",
+      "size": "L",
+      "qty": 4,
+      "stock": 5,
+      "max": 4,
+      "price": "259.50",
+      "variantId": "f9eea735-e3af-58ae-9ed8-6e24d50e3d9e"
+    },
+    {
+      "barcode": "5996428600012",
+      "title": "Horatio Allmountain Jacket",
+      "size": "S",
+      "qty": 1,
+      "stock": 3,
+      "max": 1,
+      "price": "565.00",
+      "variantId": "6def01ef-9851-50b1-a3b0-170d146ce50e"
+    },
+    {
+      "barcode": "5996428600029",
+      "title": "Horatio Allmountain Jacket",
+      "size": "M",
+      "qty": 1,
+      "stock": 3,
+      "max": 1,
+      "price": "565.00",
+      "variantId": "7ef01aa2-d81b-5c84-b96c-b3cb41599a0f"
+    },
+    {
+      "barcode": "5996428600036",
+      "title": "Horatio Allmountain Jacket",
+      "size": "L",
+      "qty": 1,
+      "stock": 3,
+      "max": 1,
+      "price": "565.00",
+      "variantId": "2cc660da-bb95-5339-b835-a3d533f7623e"
+    },
+    {
+      "barcode": "5996428588778",
+      "title": "Puppis Padded Jacket",
+      "size": "S",
+      "qty": 1,
+      "stock": 4,
+      "max": 1,
+      "price": "469.50",
+      "variantId": "6a08f8de-d012-5419-b60b-c2c168db94f3"
+    },
+    {
+      "barcode": "5996428588792",
+      "title": "Puppis Padded Jacket",
+      "size": "L",
+      "qty": 2,
+      "stock": 4,
+      "max": 2,
+      "price": "469.50",
+      "variantId": "73f8b8c7-1375-5b0a-8fa4-465520826419"
+    },
+    {
+      "barcode": "5996428588808",
+      "title": "Puppis Padded Jacket",
+      "size": "XL",
+      "qty": 1,
+      "stock": 3,
+      "max": 1,
+      "price": "469.50",
+      "variantId": "6f2bf0af-9dd9-54f4-b4db-b0380e08b461"
+    },
+    {
+      "barcode": "5996428649172",
+      "title": "Amber Cropped Jacket",
+      "size": "S",
+      "qty": 1,
+      "stock": 3,
+      "max": 1,
+      "price": "429.50",
+      "variantId": "a9ad08e4-2344-424e-b48f-2f5cd88a9b18"
+    },
+    {
+      "barcode": "5996428649189",
+      "title": "Amber Cropped Jacket",
+      "size": "M",
+      "qty": 1,
+      "stock": 3,
+      "max": 1,
+      "price": "429.50",
+      "variantId": "07802d9c-69f9-4f91-8d75-b092dd8cb5e9"
+    },
+    {
+      "barcode": "5996428653261",
+      "title": "Galena Pants",
+      "size": "XS",
+      "qty": 3,
+      "stock": 4,
+      "max": 3,
+      "price": "319.50",
+      "variantId": "65d86c83-3ee4-58ea-8779-265f285257ef"
+    },
+    {
+      "barcode": "5996428653278",
+      "title": "Galena Pants",
+      "size": "S",
+      "qty": 4,
+      "stock": 5,
+      "max": 4,
+      "price": "319.50",
+      "variantId": "b77eab2e-acfe-58f9-8935-99011da338f3"
+    },
+    {
+      "barcode": "5996428653285",
+      "title": "Galena Pants",
+      "size": "M",
+      "qty": 4,
+      "stock": 6,
+      "max": 4,
+      "price": "319.50",
+      "variantId": "a825c4e9-a8fe-5d57-977f-c26e4d3c453d"
+    }
+  ]
+}
