@@ -353,6 +353,87 @@ async function aifReadSettledGrossDiscounts(db, paymentWhere, args) {
 }
 // AIF_SETTLED_GROSS_DISCOUNT_END_20261022
 
+// AIF_EXCHANGE_DISCOUNT_REPORT_V1_BEGIN
+// Signed discount change: newly issued discounts minus returned discounts.
+// This is reporting only. Never change the booked exchange difference,
+// settlement amounts, receipt lines, stock or already saved closure snapshots.
+// Separate source rows in multi-return batches are counted exactly once.
+function aifExchangeDiscountReport(rows) {
+  const cents = (value) => {
+    if (value == null || typeof value === 'boolean' ||
+        !['number', 'string'].includes(typeof value) ||
+        (typeof value === 'string' && !/^\d+(?:\.\d+)?$/.test(value.trim()))) return null;
+    const n = Number(value);
+    const c = Math.round((n + Number.EPSILON) * 100);
+    return Number.isFinite(n) && n >= 0 && Number.isSafeInteger(c) ? c : null;
+  };
+  const qty = (value) => {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  };
+  const validDiscount = (price, quantity, net) => {
+    const p = cents(price), q = qty(quantity), n = cents(net);
+    if (p === null || q === null || n === null || !Number.isSafeInteger(p*q) || p*q < n) return null;
+    return p*q - n;
+  };
+  let returned = 0, replacement = 0;
+  const warnings = [], details = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const snapshot = row.original_snapshot || {};
+    // A chain source is the immediately preceding exchange line, never
+    // the root sale line. Older exchange lines without discounts used unit_price.
+    const chain = Boolean(row.source_exchange_line_id) || snapshot.sourceKind === 'exchange_line';
+    const sourcePrice = chain
+      ? (row.chain_discount?.listPrice ?? row.chain_unit_price)
+      : (snapshot.listPrice ?? row.source_list_price);
+    const returnedDiscount = validDiscount(sourcePrice, row.returned_qty, row.return_credit);
+    if (returnedDiscount === null) warnings.push({exchange: row.exchange_number, kind:'return_price_unverified'});
+    let issuedDiscount = 0;
+    for (const line of Array.isArray(row.replacement_lines) ? row.replacement_lines : []) {
+      const d = validDiscount(line.discount?.listPrice ?? line.unit_price, line.quantity, line.line_total);
+      if (d === null) warnings.push({exchange: row.exchange_number, line:line.id, kind:'replacement_price_unverified'});
+      else issuedDiscount += d;
+    }
+    returned += returnedDiscount ?? 0;
+    replacement += issuedDiscount;
+    details.push({exchange:row.exchange_number,source:row.source_document || null,
+      returnCredit:row.return_credit,returnedQty:row.returned_qty,
+      sourceListPrice:sourcePrice ?? null,returnDiscount:(returnedDiscount ?? 0)/100,
+      replacementDiscount:issuedDiscount/100,delta:(issuedDiscount-(returnedDiscount ?? 0))/100});
+  }
+  return {delta:(replacement-returned)/100,returned:returned/100,replacement:replacement/100,warnings,details};
+}
+
+// Same historic projection for daily and shift reporting. Optional chain FK
+// is read through the real row JSON, so a not-yet-migrated installation also works.
+const AIF_EXCHANGE_DISCOUNT_REPORT_SELECT = `COALESCE(jsonb_agg(jsonb_build_object(
+  'exchange_number',e.exchange_number,
+  'source_document',COALESCE(source_parent.exchange_number,source_sale.sale_number),
+  'returned_qty',e.returned_qty,'return_credit',e.return_credit,
+  'original_snapshot',jsonb_build_object('listPrice',e.original_snapshot->'listPrice',
+    'sourceKind',e.original_snapshot->'sourceKind'),
+  'source_list_price',source_line.list_price,
+  'source_exchange_line_id',to_jsonb(e)->>'source_exchange_line_id',
+  'chain_discount',source_chain.raw->'discount','chain_unit_price',source_chain.unit_price,
+  'replacement_lines',lines.replacement_price_rows
+  ) ORDER BY e.created_at,e.id),'[]'::jsonb) AS exchange_price_rows`;
+const AIF_EXCHANGE_DISCOUNT_REPORT_JOINS = `LEFT JOIN aif_shop_sale_lines source_line
+    ON source_line.id=e.source_sale_line_id AND source_line.sale_id=e.source_sale_id
+    AND source_line.variant_id=e.source_variant_id
+  LEFT JOIN aif_shop_exchange_lines source_chain
+    ON source_chain.id=NULLIF(to_jsonb(e)->>'source_exchange_line_id','')::uuid
+    AND source_chain.variant_id=e.source_variant_id
+  LEFT JOIN aif_shop_exchanges source_parent ON source_parent.id=source_chain.exchange_id
+  LEFT JOIN LATERAL (
+    SELECT COALESCE(sum(el.quantity),0)::numeric AS replacement_qty,
+           COALESCE(jsonb_agg(jsonb_build_object('id',el.id,'quantity',el.quantity,
+             'unit_price',el.unit_price,'line_total',el.line_total,'discount',el.raw->'discount')
+             ORDER BY el.line_no,el.id),'[]'::jsonb) AS replacement_price_rows
+    FROM aif_shop_exchange_lines el WHERE el.exchange_id=e.id
+  ) lines ON true`;
+// AIF_EXCHANGE_DISCOUNT_REPORT_V1_END
+
+
 
 export default function createAifRouter({ pool, requireAuthed, requireAdminOrSecret }) {
   const router = express.Router();
@@ -27963,6 +28044,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         `SELECT
            COALESCE(sum(e.difference),0)::numeric AS revenue,
            COALESCE(sum(e.difference),0)::numeric AS sales_before_discount,
+           ${AIF_EXCHANGE_DISCOUNT_REPORT_SELECT},
            count(*)::int AS transactions,
            COALESCE(sum(COALESCE(lines.replacement_qty,0) - e.returned_qty),0)::numeric AS items_sold,
            COALESCE(sum(e.difference),0)::numeric AS paid_total,
@@ -27971,11 +28053,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            max(e.created_at) AS last_sale_at
          FROM aif_shop_exchanges e
          JOIN aif_shop_sales source_sale ON source_sale.id=e.source_sale_id
-         LEFT JOIN LATERAL (
-           SELECT COALESCE(sum(el.quantity),0)::numeric AS replacement_qty
-           FROM aif_shop_exchange_lines el
-           WHERE el.exchange_id=e.id
-         ) lines ON true
+         ${AIF_EXCHANGE_DISCOUNT_REPORT_JOINS}
          WHERE e.location_id=$1
            AND e.status='completed'
            AND source_sale.sale_type <> 'credit'
@@ -28088,10 +28166,11 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     // a befizetesi idoszakra es eladora szamoljuk, mint a tenyleges penzmozgast.
     // Ez egy kizarolag SELECT-alapu kimutatas: NEM hoz letre uj eladast,
     // keszletcsokkenest, es NEM irja at a regi hiteles bizonylatot.
+    const exchangeDiscountReport = aifExchangeDiscountReport(exchangeRow.exchange_price_rows);
     const salesOnlyBeforeDiscount = aifRoundMoney(
-      aifNumber(row.sales_before_discount) + aifNumber(exchangeRow.sales_before_discount)
+      aifNumber(row.sales_before_discount) + aifNumber(exchangeRow.sales_before_discount) + exchangeDiscountReport.delta
     );
-    const salesOnlyDiscountTotal = aifRoundMoney(row.discount_total);
+    const salesOnlyDiscountTotal = aifRoundMoney(aifNumber(row.discount_total) + exchangeDiscountReport.delta);
     const customerPaymentTotal = aifRoundMoney(Object.values(payments).reduce(
       (sum, payment) => sum + aifNumber(payment.customerPaymentAmount), 0
     ));
@@ -28152,6 +28231,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       settlementDiscountTotal: settledDiscounts.total,
       grossCollectedTotal: aifRoundMoney(grossCollectedTotal+transferGross),
       collectedDiscountTotal: aifRoundMoney(collectedDiscountTotal+transferDiscount),
+      exchangeDiscountAdjustment: exchangeDiscountReport.delta,
+      exchangeDiscountWarningCount: exchangeDiscountReport.warnings.length,
       collectedTotal,
       voucherIssuedTotal,
       voucherRedeemedTotal: aifRoundMoney(payments.voucher?.salesAmount),
@@ -36538,6 +36619,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           `SELECT
              COALESCE(sum(e.difference),0)::numeric AS revenue,
              COALESCE(sum(e.difference),0)::numeric AS sales_before_discount,
+             ${AIF_EXCHANGE_DISCOUNT_REPORT_SELECT},
              count(*)::int AS transactions,
              COALESCE(sum(COALESCE(lines.replacement_qty,0) - e.returned_qty),0)::numeric AS items_sold,
              COALESCE(sum(e.difference),0)::numeric AS paid_total,
@@ -36546,11 +36628,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
              max(e.created_at) AS last_sale_at
            FROM aif_shop_exchanges e
            JOIN aif_shop_sales source_sale ON source_sale.id=e.source_sale_id
-           LEFT JOIN LATERAL (
-             SELECT COALESCE(sum(el.quantity),0)::numeric AS replacement_qty
-             FROM aif_shop_exchange_lines el
-             WHERE el.exchange_id=e.id
-           ) lines ON true
+           ${AIF_EXCHANGE_DISCOUNT_REPORT_JOINS}
            WHERE ${exchangeFilter}
              AND source_sale.sale_type <> 'credit'`,
           baseArgs
@@ -37375,9 +37453,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         AND lower(regexp_replace(btrim(COALESCE(NULLIF(cp.actor,''),p.actor,s.actor)), '[[:space:]]+', ' ', 'g'))
             = lower(regexp_replace(btrim($3), '[[:space:]]+', ' ', 'g'))`;
       const settledDiscounts = await aifReadSettledGrossDiscounts(pool, paymentDiscountWhere, baseArgs);
+      const exchangeDiscountReport = aifExchangeDiscountReport(exchangeSummary.exchange_price_rows);
       const originalSalesGross = aifRoundMoney(
-        aifNumber(saleSummary.sales_before_discount) + aifNumber(exchangeSummary.sales_before_discount)+transferGross);
-      const originalSalesDiscount = aifRoundMoney(aifNumber(saleSummary.discount_total)+transferDiscount);
+        aifNumber(saleSummary.sales_before_discount) + aifNumber(exchangeSummary.sales_before_discount)+transferGross + exchangeDiscountReport.delta);
+      const originalSalesDiscount = aifRoundMoney(aifNumber(saleSummary.discount_total)+transferDiscount + exchangeDiscountReport.delta);
       const grossCollectedTotal = aifRoundMoney(
         originalSalesGross + customerPaymentTotal + settledDiscounts.total);
       const collectedDiscountTotal = aifRoundMoney(originalSalesDiscount + settledDiscounts.total);
@@ -37408,6 +37487,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           // A regi, eladas-kori szamokat kifejezett salesOnly mezokben tartjuk.
           grossCollectedTotal,
           collectedDiscountTotal,
+          exchangeDiscountAdjustment: exchangeDiscountReport.delta,
+          exchangeDiscountWarningCount: exchangeDiscountReport.warnings.length,
           settlementDiscountTotal: settledDiscounts.total,
           salesOnlyBeforeDiscount: originalSalesGross,
           salesOnlyDiscountTotal: originalSalesDiscount,
