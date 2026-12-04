@@ -3523,6 +3523,76 @@ type WarehouseLabelPrintFlow = {
   mode: WarehouseLabelPrintMode;
 };
 
+// AIF_INVOICE_LABEL_ISOLATION_V1_20261204
+// A frozen print job never reads an active filter or the shared list again for its quantities.
+type WarehouseInvoiceLabelResponse = { ok: true; receptionId: string; invoiceNumber: string; totalQty: number; items: PersistedSelectedWorkItem[] };
+type WarehouseLabelSource = { receptionId: string; qty: number; invoiceNumber: string };
+type WarehouseFrozenLabelJob = {
+  items: PersistedSelectedWorkItem[];
+  receptionId: string | null;
+  invoiceNumber: string;
+  isolated: boolean;
+  selectionSignature: string;
+  invoiceSignature: string;
+  invoiceVariantCount: number;
+  invoiceTotalQty: number;
+};
+function warehouseLabelSource(item: Partial<PersistedSelectedWorkItem>): WarehouseLabelSource | null {
+  const raw=item.selection_raw || {};
+  const source=String(raw.labelSource ?? raw.label_source ?? '').trim().toLowerCase();
+  const receptionId=String(raw.receptionId ?? raw.reception_id ?? '').trim();
+  const invoiceNumber=String(raw.invoiceNumber ?? raw.invoice_number ?? '').trim();
+  const invoiceKey=String(raw.invoiceKey ?? raw.invoice_key ?? '').trim();
+  const qty=Number(raw.labelQty ?? raw.label_qty ?? 0);
+  if (!source && !receptionId && !invoiceNumber && !invoiceKey && !qty) return null;
+  if (source!=='invoice' || !receptionId || !Number.isSafeInteger(qty) || qty<=0 || qty>999)
+    throw new Error('Hiányos számlás címkeadat. Nyisd meg a számlát és használd a Számla összes címkéje gombot.');
+  return {receptionId,qty,invoiceNumber};
+}
+function warehouseLabelJobGroup(items: PersistedSelectedWorkItem[], activeReceptionId: string | null) {
+  if (!items.length) throw new Error('Nincs termék a Vonalkód / címke listában.');
+  const ids=new Set<string>();
+  const groups=new Set<string>();
+  for (const item of items) {
+    const id=selectedVariantIdFromItem(item);
+    if (!id || ids.has(id)) throw new Error('Duplikált vagy hiányzó variáns a címkelistában.');
+    ids.add(id);
+    const source=warehouseLabelSource(item);
+    groups.add(source?.receptionId || 'manual');
+  }
+  if (groups.size!==1) throw new Error('A címkemunkalista különböző számlákat vagy kézzel kijelölt termékeket tartalmaz. Egyenként nyomtasd a számlákat a Számla összes címkéje gombbal; a régi listát nem törlöm.');
+  const group=Array.from(groups)[0];
+  const receptionId=group==='manual' ? null : group;
+  if (activeReceptionId && receptionId!==activeReceptionId) throw new Error('A munkalista nem a kiválasztott számlához tartozik. Használd a Számla összes címkéje gombot, vagy zárd le külön a korábbi munkalistát.');
+  return receptionId;
+}
+function warehouseLabelSelectionSignature(items: PersistedSelectedWorkItem[]) {
+  return JSON.stringify(items.map(item=>{
+    const source=warehouseLabelSource(item);
+    return [selectedVariantIdFromItem(item),source?.receptionId || null,source?.qty || 0,String(item.selected_updated_at || '')];
+  }).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
+}
+function warehouseInvoiceLabelSignature(items: PersistedSelectedWorkItem[]) {
+  return JSON.stringify(items.map(item=>[selectedVariantIdFromItem(item),warehouseLabelSource(item)?.qty]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
+}
+function warehouseCheckedInvoiceLabels(response: WarehouseInvoiceLabelResponse, receptionId: string) {
+  if (response?.ok!==true || response.receptionId!==receptionId || !Array.isArray(response.items) || warehouseLabelJobGroup(response.items,receptionId)!==receptionId ||
+      response.items.reduce((sum,item)=>sum+(warehouseLabelSource(item)?.qty || 0),0)!==Number(response.totalQty))
+    throw new Error('A számla címkelistája nem egyezik a szerver adataival.');
+  return response;
+}
+function warehouseSelectInvoiceLabelItems(invoice: WarehouseInvoiceLabelResponse, selected: PersistedSelectedWorkItem[] | null) {
+  if (selected===null) return invoice.items.map(item=>({...item}));
+  warehouseLabelJobGroup(selected,invoice.receptionId);
+  const byId=new Map(invoice.items.map(item=>[selectedVariantIdFromItem(item),item]));
+  return selected.map(item=>{
+    const current=byId.get(selectedVariantIdFromItem(item));
+    if (!current || warehouseLabelSource(current)?.qty!==warehouseLabelSource(item)?.qty)
+      throw new Error('A mentett címkelista darabszáma vagy terméke eltér a számlától. Használd a Számla összes címkéje gombot.');
+    return {...current,selected_updated_at:item.selected_updated_at,action:'label' as const};
+  });
+}
+
 type WarehouseLabelStockCheckItem = {
   variantId: string;
   receptionId?: string | null;
@@ -7031,6 +7101,11 @@ async function apiReceptionDetail(id: string) {
   return fetchJSON<WarehouseReceptionDetail>(`/api/aif/receptions/${encodeURIComponent(id)}`);
 }
 
+async function apiInvoiceLabelItems(id: string) {
+  const response=await fetchJSON<WarehouseInvoiceLabelResponse>(`/api/aif/receptions/${encodeURIComponent(id)}/label-items`);
+  return warehouseCheckedInvoiceLabels(response,id);
+}
+
 async function apiVariantDetail(id: string) {
   return fetchJSON<DetailResponse>(`/api/aif/variants/${encodeURIComponent(id)}`);
 }
@@ -7387,11 +7462,11 @@ async function apiUpdateSelectedVariantActions(items: Array<{ variantId: string;
   });
 }
 
-async function apiRemoveSelectedVariantSelection(variantIds: string[]) {
+async function apiRemoveSelectedVariantSelection(variantIds: string[], expectedLabelItems?: Array<{variantId:string;updatedAt:string;scope:string;qty:number}>) {
   return fetchJSON<SelectedVariantSelectionResponse>("/api/aif/selection/items", {
     method: "DELETE",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ variantIds }),
+    body: JSON.stringify({ variantIds, ...(expectedLabelItems ? {expectedLabelItems} : {}) }),
   });
 }
 
@@ -8148,6 +8223,13 @@ export default function AllInWarehouse() {
   const [warehouseTransferToast, setWarehouseTransferToast] = useState<WarehouseTransferToastState | null>(null);
   const warehouseTransferToastTimerRef = useRef<number | null>(null);
   const [labelComposerOpen, setLabelComposerOpen] = useState(false);
+  const [labelJob, setLabelJob] = useState<WarehouseFrozenLabelJob | null>(null);
+  const labelJobRef = useRef<WarehouseFrozenLabelJob | null>(null);
+  const labelPrepareLockRef = useRef(false);
+  const [labelJobError,setLabelJobError] = useState('');
+  function installLabelJob(job: WarehouseFrozenLabelJob | null) { labelJobRef.current=job; setLabelJob(job); }
+  function closeFrozenLabelJob() { if (labelPrintLockRef.current || labelPrepareLockRef.current) return; setLabelComposerOpen(false); setLabelRelabelPromptOpen(false); installLabelJob(null); setLabelJobError(''); }
+
   const [labelPreprint, setLabelPreprint] = useState(false);
   const [labelPrintMode, setLabelPrintMode] = useState<WarehouseLabelPrintMode>(() => readWarehouseLabelPrintMode());
   const [labelCopies, setLabelCopies] = useState<Record<string, string>>({});
@@ -10130,18 +10212,11 @@ export default function AllInWarehouse() {
   function selectedMutationItem(variantId: string, action?: SelectedWorkAction | null) {
     const selectionMeta = incomingFocusSelectionMetaForVariant(variantId) || invoiceSelectionMetaForVariant(variantId);
     if (selectionMeta) return { variantId, action, selectionMeta };
+    // A generic worklist action must not discard the original receipt identity.
     if (action === "label") {
-      return {
-        variantId,
-        action,
-        selectionMeta: {
-          labelSource: null,
-          labelQty: null,
-          invoiceKey: null,
-          invoiceNumber: null,
-          receptionId: null,
-        },
-      };
+      const existing = persistedSelectedItems.find(item=>selectedVariantIdFromItem(item)===variantId) as PersistedSelectedWorkItem | undefined;
+      if (existing?.selection_raw) return {variantId,action};
+      return {variantId,action,selectionMeta:{labelSource:null,labelQty:null,invoiceKey:null,invoiceNumber:null,receptionId:null}};
     }
     return { variantId, action };
   }
@@ -11784,6 +11859,10 @@ export default function AllInWarehouse() {
     () => selectedItems.filter((x) => selectedWorkActions[String(x.variant_id || "")] === "label"),
     [selectedItems, selectedWorkActions]
   );
+  const labelJobItems = useMemo(()=>labelJob?.items || [],[labelJob]);
+  const activeLabelReceptionId = incomingFocus?.batchId
+    ? firstWarehouseText(incomingFocus.batch?.reception_id,incomingFocus.batch?.receptionId) || null
+    : selectedInvoiceFilterOption?.receptionIds.length===1 ? selectedInvoiceFilterOption.receptionIds[0] : null;
   const selectedOrderItems = useMemo(
     () => selectedItems.filter((x) => selectedWorkActions[String(x.variant_id || "")] === "order"),
     [selectedItems, selectedWorkActions]
@@ -12927,7 +13006,7 @@ export default function AllInWarehouse() {
     void runSelectedVariantMutation(
       () => apiAddSelectedVariantSelection(ids.map((variantId) => selectedMutationItem(variantId, action))),
       "A kijelölt termékek műveletének mentése nem sikerült.",
-    ).catch(() => undefined);
+    ).catch(error => { if (action==='label') setLabelJobError(error instanceof Error ? error.message : 'A címkelista nem menthető.'); });
   }
 
   function returnSelectedItemToMainList(id: string) {
@@ -13011,6 +13090,13 @@ export default function AllInWarehouse() {
   async function clearLabelSelectionIds(idsInput: Iterable<string>, source: "manual" | "printed") {
     if (labelCleanupBusy || (source === "printed" ? labelPrintLockRef.current !== "confirm" : Boolean(labelPrintLockRef.current))) return;
     if (source === "printed") labelPrintLockRef.current = "clearing";
+    const job=labelJobRef.current;
+    if (source==='printed' && job?.isolated) {
+      setLabelPrintFlow(null);setLabelComposerOpen(false);installLabelJob(null);setLabelJobError('');
+      labelPrintLockRef.current=null;
+      setMessage('A számla címkézése lezárva. A közös munkalista változatlan.');
+      return;
+    }
     let confirmationResolved = false;
     const ids = Array.from(new Set(Array.from(idsInput, (value) => String(value || "").trim()).filter(Boolean)));
     if (!ids.length) {
@@ -13025,7 +13111,19 @@ export default function AllInWarehouse() {
     const remainingLabelCount = selectedLabelItems.filter((item) => !idSet.has(selectedVariantIdFromItem(item))).length;
     setLabelCleanupBusy(true);
     try {
-      const cleanup = await removeCompletedSelectedItems(ids);
+      let cleanup:{removed:number;synced:boolean};
+      if (source==='printed') {
+        if (!job) throw new Error('Hiányzik az eredeti címkecsomag. A közös listát nem törlöm.');
+        const expected=ids.map(id=>{
+          const item=job.items.find(row=>row.variant_id===id);
+          if (!item || !item.selected_updated_at) throw new Error('A címkelista verziója hiányzik. A közös listát nem törlöm.');
+          const scope=warehouseLabelSource(item);
+          return {variantId:id,updatedAt:new Date(item.selected_updated_at).toISOString(),scope:scope ? `invoice:${scope.receptionId}` : 'manual',qty:scope?.qty || 0};
+        });
+        const saved=await runSelectedVariantMutation(()=>apiRemoveSelectedVariantSelection(ids,expected),'A címkecsomag kijelöléseinek lezárása sikertelen.');
+        if (Array.isArray(saved.items)) applyPersistedSelectedWorklist(saved.items);
+        cleanup={removed:Number(saved.removed||0),synced:true};
+      } else cleanup=await removeCompletedSelectedItems(ids);
       setLabelCopies((current) => {
         const next = { ...current };
         ids.forEach((id) => delete next[id]);
@@ -13038,7 +13136,7 @@ export default function AllInWarehouse() {
       });
       setLabelClearConfirmOpen(false);
       setLabelPrintFlow(null);
-      setLabelComposerOpen(false);
+      setLabelComposerOpen(false);installLabelJob(null);setLabelJobError('');
       confirmationResolved = true;
       if (remainingLabelCount === 0) setSelectedWorkPanel(null);
 
@@ -13048,7 +13146,7 @@ export default function AllInWarehouse() {
           ? `${ids.length} ${noun} eltávolítottam a címkelistából. A következő nyomtatás tiszta listával indul.`
           : `${ids.length} ${noun} levettem a helyi címkelistáról, de a szerveres kijelölés mentése nem sikerült. Frissítés után ellenőrizd a listát.`
       );
-    } finally {
+    } catch(error) { const text=error instanceof Error ? error.message : "A címkelista lezárása sikertelen.";setLabelJobError(text);setMessage(text); } finally {
       if (source === "printed") labelPrintLockRef.current = confirmationResolved ? null : "confirm";
       setLabelCleanupBusy(false);
     }
@@ -13192,63 +13290,35 @@ export default function AllInWarehouse() {
     setLabelContent({ ...WAREHOUSE_LABEL_DEFAULT_CONTENT, ...(template.labelContent || {}) });
   }
 
-  function labelSelectionMetaForItem(item: InventoryItem): WarehouseSelectionMeta | null {
-    const raw = (item as any).selection_raw;
-    const persisted = raw && typeof raw === "object" && !Array.isArray(raw)
-      ? raw as WarehouseSelectionMeta
-      : null;
-    const id = String(item.variant_id || "").trim();
-    // Frissen kijelölt import esetén NE egy korábbi munkalista számlamennyisége
-    // legyen az elsődleges forrás, hanem a most megnyitott bevételezésé.
-    const incomingMeta = id ? incomingFocusSelectionMetaForVariant(id) : null;
-    if (incomingMeta) return incomingMeta;
-    // Ha most egy konkrét számla van kiválasztva, annak AKTUÁLIS
-    // mennyisége/receptiója az elsődleges. A közös munkalista korábban
-    // mentett (akár másik számlához tartozó) metadata nem írhatja felül.
-    const activeInvoiceMeta = id ? invoiceSelectionMetaForVariant(id) : null;
-    return activeInvoiceMeta || persisted;
-  }
-
   function invoiceLabelCopiesForItem(item: InventoryItem) {
-    const meta = labelSelectionMetaForItem(item);
-    const source = String(meta?.labelSource || meta?.label_source || "").trim().toLowerCase();
-    const qty = Math.max(0, Math.floor(n(meta?.labelQty ?? meta?.label_qty)));
-    return source === "invoice" && qty > 0 ? qty : 0;
+    return warehouseLabelSource(item as PersistedSelectedWorkItem)?.qty || 0;
   }
 
   function defaultLabelCopiesForItem(item: InventoryItem) {
-    const id = String(item.variant_id || "").trim();
-    if (id && Object.prototype.hasOwnProperty.call(labelStockLimitById, id)) {
-      return String(Math.max(0, Math.floor(n(labelStockLimitById[id]))));
-    }
-    const invoiceQty = invoiceLabelCopiesForItem(item);
-    if (invoiceQty > 0) return String(invoiceQty);
-    const qty = Math.floor(n(item.total_qty || item.available_qty));
-    return String(Math.max(0, qty || 0));
+    const id=String(item.variant_id || '').trim();
+    if (id && Object.prototype.hasOwnProperty.call(labelStockLimitById,id)) return String(Math.max(0,Math.floor(n(labelStockLimitById[id]))));
+    const source=warehouseLabelSource(item as PersistedSelectedWorkItem);
+    return String(source ? source.qty : Math.max(0,Math.floor(n(item.total_qty || item.available_qty))));
   }
 
   function labelStockCheckItemFor(item: InventoryItem): WarehouseLabelStockCheckItem | null {
-    const variantId = String(item.variant_id || "").trim();
+    const variantId=String(item.variant_id || '').trim();
     if (!variantId) return null;
-    const meta = labelSelectionMetaForItem(item);
-    const source = String(meta?.labelSource || meta?.label_source || "").trim().toLowerCase();
-    const invoiceQty = source === "invoice"
-      ? Math.max(0, Math.floor(n(meta?.labelQty ?? meta?.label_qty)))
-      : 0;
-    const receptionId = source === "invoice"
-      ? firstWarehouseText(meta?.receptionId, meta?.reception_id) || null
-      : null;
-    return { variantId, receptionId, invoiceQty: invoiceQty || null };
+    const source=warehouseLabelSource(item as PersistedSelectedWorkItem);
+    return {variantId,receptionId:source?.receptionId || null,invoiceQty:source?.qty || null};
   }
 
   async function refreshLabelStockLimits(
     itemsToCheck: InventoryItem[],
     preserveExistingCopies: boolean,
     relabelExtraOverride: Record<string, number> = labelRelabelExtraById,
+    preprint = labelPreprint,
   ) {
     const requestItems = itemsToCheck
       .map(labelStockCheckItemFor)
       .filter((row): row is WarehouseLabelStockCheckItem => Boolean(row?.variantId));
+    if (requestItems.length!==itemsToCheck.length || new Set(requestItems.map(item=>item.variantId)).size!==requestItems.length)
+      throw new Error('Hiányzó vagy duplikált variáns a címkecsomagban.');
     if (!requestItems.length) {
       return {
         copiesById: {} as Record<string, number>,
@@ -13261,8 +13331,22 @@ export default function AllInWarehouse() {
       };
     }
 
-    const response = await apiLabelStockCheck(requestItems);
-    const rows = Array.isArray(response.items) ? response.items : [];
+    const rows: WarehouseLabelStockCheckRow[]=[];
+    for (let start=0;start<requestItems.length;start+=500) {
+      const response=await apiLabelStockCheck(requestItems.slice(start,start+500));
+      if (response?.ok!==true || !Array.isArray(response.items)) throw new Error('A címke-készletellenőrzés hiányos.');
+      rows.push(...response.items);
+    }
+    if (new Set(rows.map(row=>String(row.variantId))).size!==rows.length || rows.length!==requestItems.length)
+      throw new Error('A szerver címkelistája hiányos vagy duplikált.');
+    const requestedById=new Map(requestItems.map(item=>[item.variantId,item]));
+    for (const row of rows) {
+      const request=requestedById.get(String(row.variantId));
+      const base=row.baseMaxCopies ?? row.maxCopies;
+      if (!request || base==null || !Number.isSafeInteger(Number(base)) || Number(base)<0 || String(row.receptionId || '')!==String(request.receptionId || '') || Number(row.invoiceQty || 0)!==Number(request.invoiceQty || 0) ||
+          (request.receptionId && (Number(row.verifiedReceptionQty)!==Number(request.invoiceQty) || Number(base)>Number(request.invoiceQty))))
+        throw new Error('A címke-készletellenőrzés nem a kiválasztott számla igazolt termékmennyiségét adta vissza.');
+    }
     const byId = new Map(rows.map((row) => [String(row.variantId || "").trim(), row] as const));
     setLabelStockCheckById(Object.fromEntries(byId));
     const missingIds = requestItems.map((row) => row.variantId).filter((id) => !byId.has(id));
@@ -13292,28 +13376,26 @@ export default function AllInWarehouse() {
       const maxCopies = baseMaxCopies + relabelCopies;
       limitsById[id] = maxCopies;
 
-      const baseRequested = Math.max(
-        0,
-        invoiceLabelCopiesForItem(item) || Math.floor(n(item.total_qty || item.available_qty)),
-      );
-      const fallbackRequested = labelPreprint
+      const source=warehouseLabelSource(item as PersistedSelectedWorkItem);
+      const baseRequested = source ? source.qty : Math.max(0,Math.floor(n(item.total_qty || item.available_qty)));
+      const fallbackRequested = preprint
         ? Math.max(1, baseRequested + relabelCopies)
         : baseRequested + relabelCopies;
       const requested = preserveExistingCopies && labelCopies[id] !== undefined
         ? labelInt(labelCopies[id], fallbackRequested, 0, 999)
         : fallbackRequested;
       // Előzetes nyomtatáskor a kézzel megadott példányszám készlettől független.
-      const finalCopies = Math.max(0, Math.min(requested, labelPreprint ? 999 : maxCopies));
+      const finalCopies = Math.max(0, Math.min(requested, preprint ? 999 : maxCopies));
       copiesById[id] = finalCopies;
 
-      if (!labelPreprint && maxCopies <= 0) zeroStockVariantIds.push(id);
+      if (!preprint && maxCopies <= 0) zeroStockVariantIds.push(id);
       if (finalCopies < requested) {
         reducedProducts += 1;
         removedLabels += requested - finalCopies;
       }
     }
 
-    setLabelStockLimitById((current) => ({ ...current, ...limitsById }));
+    setLabelStockLimitById((current) => preserveExistingCopies ? {...current,...limitsById} : limitsById);
     setLabelCopies((current) => {
       const next: Record<string, string> = preserveExistingCopies ? { ...current } : {};
       for (const [id, qty] of Object.entries(copiesById)) next[id] = String(qty);
@@ -13395,10 +13477,13 @@ export default function AllInWarehouse() {
   }
 
   async function applyWarehouseLabelQuantityCsv(file: File) {
+    if (labelPrintLockRef.current) return;
+    const job=labelJobRef.current;
     setLabelCopiesUploadStatus(null);
     try {
       if (file.size > 150_000) throw new Error("A CSV túl nagy. Legfeljebb 150 KB-os címkelista fogadható.");
       const requested = parseWarehouseLabelQuantityCsv(await file.text());
+      if (!job || labelJobRef.current!==job || labelPrintLockRef.current) return;
       const barcodeToItem = new Map<string, typeof labelRowsForPrint[number]>();
       for (const row of labelRowsForPrint) {
         const code = String(row.barcode || "").trim().toUpperCase();
@@ -13437,15 +13522,26 @@ export default function AllInWarehouse() {
       const totalCopies = requested.reduce((sum, row) => sum + row.copies, 0);
       setLabelCopiesUploadStatus({
         ok: true,
-        message: `${requested.length} termék • ${totalCopies} címke beállítva. A fájlban nem szereplő kijelölt termékek 0 db-ra kerültek. Ellenőrizd a végösszeget, majd nyomtass. A sikeres nyomtatás visszaigazolásakor az egész jelenlegi címkemunkalista kiürül.`,
+        message: `${requested.length} termék • ${totalCopies} címke beállítva. A fájlban nem szereplő kijelölt termékek 0 db-ra kerültek. Ellenőrizd a végösszeget, majd nyomtass. ${labelJob?.isolated ? "A közös munkalista nem változik." : "A sikeres nyomtatás visszaigazolásakor az aktuális csomag kijelölései kiürülnek."}`,
       });
     } catch (error) {
       setLabelCopiesUploadStatus({ ok: false, message: error instanceof Error ? error.message : "A címke CSV nem olvasható." });
     }
   }
 
-  async function openLabelComposer() {
-    if (labelPrintLockRef.current || labelCleanupBusy) return;
+  function downloadLastLabelPackage() {
+    try {
+      const raw=window.localStorage.getItem('allinfashion:warehouse:lastLabelPackage:v1');
+      if (!raw) {setMessage('Ezen a böngészőn még nincs mentett címkecsomag.');return;}
+      const url=URL.createObjectURL(new Blob([raw],{type:'application/json'}));
+      const link=document.createElement('a');link.href=url;link.download='AllInFashion_utolso_cimkecsomag.json';link.click();window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+    } catch {setMessage('Az utolsó címkecsomag nem olvasható.');}
+  }
+
+  async function openLabelComposer(directReceptionId?: string) {
+    if (labelPrintLockRef.current || labelCleanupBusy || labelPrepareLockRef.current) return;
+    labelPrepareLockRef.current=true;
+    setLabelJobError('');
     setLabelCopiesImportedFromCsv(false);
     setLabelCopiesUploadStatus(null);
     setLabelTemporaryPrices({});
@@ -13456,86 +13552,72 @@ export default function AllInWarehouse() {
     setLabelRelabelPriceError("");
     setLabelShowBorder(false);
     setLabelContent((current) => ({ ...current, brand: false }));
-    if (!selectedLabelItems.length) {
-      setMessage("Nincs termék a Vonalkód / címke listában.");
-      return;
-    }
-
     setLabelDetailsBusy(true);
+    setLabelComposerOpen(false);
+    setLabelRelabelPromptOpen(false);
+    installLabelJob(null);
     try {
-      await ensureInvoiceHistoricalTitlesForItems(selectedLabelItems as Array<PersistedSelectedWorkItem & Record<string, any>>);
-      // Új megnyitás: ne örököljünk egy másik számláról vagy nyomtatásból extra darabszámot.
+      const isolated=Boolean(directReceptionId);
+      let selected: PersistedSelectedWorkItem[] | null=null;
+      let receptionId: string | null=directReceptionId || null;
+      let selectionSignature='';
+      if (!isolated) {
+        if (selectedMutationCountRef.current>0) throw new Error('A kijelölések mentése még folyamatban van. Nyisd meg újra a címkelistát.');
+        if ((invoiceFilter!=='all' || incomingFocus?.batchId) && !activeLabelReceptionId)
+          throw new Error('Nem azonosítható egyetlen receptió. Válassz konkrét számlát.');
+        const saved=await apiSelectedVariantSelection();
+        if (!Array.isArray(saved.items)) throw new Error('A közös címkelista nem ellenőrizhető.');
+        selected=saved.items.filter(item=>normalizeSelectedWorkAction(item.action || item.selected_action)==='label');
+        receptionId=warehouseLabelJobGroup(selected,activeLabelReceptionId);
+        if (warehouseLabelSelectionSignature(selected)!==warehouseLabelSelectionSignature(selectedLabelItems as PersistedSelectedWorkItem[])) {
+          applyPersistedSelectedWorklist(saved.items);
+          throw new Error('A közös címkelista időközben változott. Ellenőrizd a friss listát, majd nyisd meg újra.');
+        }
+        selectionSignature=warehouseLabelSelectionSignature(selected);
+      }
+      const invoice=receptionId ? await apiInvoiceLabelItems(receptionId) : null;
+      const jobItems=invoice ? warehouseSelectInvoiceLabelItems(invoice,selected) : selected!;
+      const job:WarehouseFrozenLabelJob={items:jobItems,receptionId,invoiceNumber:invoice?.invoiceNumber || '',isolated,selectionSignature,
+        invoiceSignature:invoice ? warehouseInvoiceLabelSignature(invoice.items) : '',invoiceVariantCount:invoice?.items.length || 0,invoiceTotalQty:invoice?.totalQty || 0};
+      if (receptionId) setLabelPreprint(false);
       setLabelRelabelExtraById({});
-      const stockCheck = await refreshLabelStockLimits(selectedLabelItems, false, {});
-      const resolvedDetailMap: Record<string, DetailResponse> = { ...labelDetailMap };
-      const priceChangeIds = new Set(stockCheck.priceChanges.map((row) => String(row.variantId || "")));
-      const missingIds = selectedLabelItems
-        .map((item) => String(item.variant_id || ""))
-        .filter((id) => id && (!resolvedDetailMap[id] || priceChangeIds.has(id)));
-
-      if (missingIds.length) {
-        const loaded = await Promise.all(
-          missingIds.map(async (id) => {
-            try {
-              const detail = await apiVariantDetail(id);
-              return { id, detail };
-            } catch {
-              return { id, detail: null };
-            }
-          })
-        );
-        for (const row of loaded) {
-          if (row.detail) resolvedDetailMap[row.id] = row.detail;
-          else if (priceChangeIds.has(row.id)) {
-            throw new Error("Az átárazott termék aktuális ára nem ellenőrizhető. Nyisd meg újra a címkelistát.");
-          }
+      const stockCheck=await refreshLabelStockLimits(jobItems,false,{},receptionId ? false : labelPreprint);
+      const resolvedDetailMap:Record<string,DetailResponse>={};
+      if (invoice) {
+        // Canonical endpoint already returns the current variant identity and price.
+        for (const item of jobItems) resolvedDetailMap[item.variant_id]={item:{...item,id:item.variant_id},stock:[],supplierCodes:[],movements:[]};
+      } else {
+        // Keep the manual/preprint workflow; bounded parallel detail reads, no stale cache.
+        for (let start=0;start<jobItems.length;start+=8) {
+          const loaded=await Promise.all(jobItems.slice(start,start+8).map(async item=>{
+            const id=selectedVariantIdFromItem(item);
+            const detail=await apiVariantDetail(id);
+            if (String(detail.item?.id || '')!==id) throw new Error('A címke termékazonosítója nem egyezik.');
+            return {id,detail};
+          }));
+          for (const row of loaded) resolvedDetailMap[row.id]=row.detail;
         }
-        setLabelDetailMap(resolvedDetailMap);
       }
-      // Régi PMP alapján ne nyomtassunk plusz címkét, ha azóta ismét megváltozott az ár.
       for (const row of stockCheck.priceChanges) {
-        if (row.priceChange?.approvedPriceChoice !== "new") continue;
-        const detail = resolvedDetailMap[String(row.variantId || "")]?.item;
-        const current = priceNumber(detail?.sell_price ?? detail?.sellPrice);
-        const approved = priceNumber(row.priceChange.newSellPrice);
-        if (current === null || approved === null || Math.round(current * 100) !== Math.round(approved * 100)) {
-          throw new Error(`A ${row.priceChange.productTitle || row.variantId} jóváhagyott ára időközben megváltozott. Ellenőrizd az aktuális árat és az átárazási bizonylatot; régi címkét nem készítünk.`);
-        }
+        if (row.priceChange?.approvedPriceChoice!=="new") continue;
+        const current=priceNumber(resolvedDetailMap[String(row.variantId)]?.item?.sell_price);
+        const approved=priceNumber(row.priceChange.newSellPrice);
+        if (current===null || approved===null || Math.round(current*100)!==Math.round(approved*100))
+          throw new Error('A jóváhagyott eladási ár időközben megváltozott. Ellenőrizd az átárazási bizonylatot.');
       }
-
-      const missingBarcodeItems = selectedLabelItems.filter((item) => {
-        const id = String(item.variant_id || "");
-        return !barcodeForLabelItem(item, resolvedDetailMap[id]?.item || null);
-      });
-
+      setLabelDetailMap(resolvedDetailMap);
+      installLabelJob(job);
       if (stockCheck.priceChanges.length) {
-        setLabelRelabelPromptRows(stockCheck.priceChanges.map((row) => ({
-          variantId: String(row.variantId || ""),
-          relabelMaxCopies: Math.max(0, Math.floor(n(row.relabelMaxCopies))),
-          priceChange: row.priceChange || {},
-          approvedPrice: row.priceChange?.approvedPriceChoice === "new" ? "new" as const : null,
-          alreadyApproved: row.priceChange?.approvedPriceChoice === "new",
-        })).filter((row) => row.variantId && row.relabelMaxCopies > 0));
+        setLabelRelabelPromptRows(stockCheck.priceChanges.map(row=>({variantId:String(row.variantId || ''),relabelMaxCopies:Math.max(0,Math.floor(n(row.relabelMaxCopies))),priceChange:row.priceChange || {},approvedPrice:row.priceChange?.approvedPriceChoice==='new' ? 'new' as const : null,alreadyApproved:row.priceChange?.approvedPriceChoice==='new'})).filter(row=>row.variantId && row.relabelMaxCopies>0));
         setLabelRelabelPromptOpen(true);
-        setLabelComposerOpen(false);
         return;
       }
-
-      setLabelRelabelExtraById({});
       setLabelComposerOpen(true);
-      if (stockCheck.removedLabels > 0) {
-        setMessage(`A friss készlet alapján ${stockCheck.removedLabels} címkét kihagytam ${stockCheck.reducedProducts} terméknél.`);
-      } else if (missingBarcodeItems.length) {
-        const first = missingBarcodeItems[0];
-        setMessage(`${missingBarcodeItems.length} terméknek nincs mentett bárkódja. Első hiányzó: ${first.title_ro || first.variant_id || "termék"}.`);
-      }
+      if (stockCheck.removedLabels>0) setMessage(`A friss készlet alapján ${stockCheck.removedLabels} címke nem nyomtatható.`);
     } catch (error) {
-      setMessage(error instanceof Error
-        ? `A címke-előkészítés leállt: ${error.message}`
-        : "A címke-előkészítés leállt, mert a friss készlet nem ellenőrizhető.");
-    } finally {
-      setLabelDetailsBusy(false);
-    }
+      const text=error instanceof Error ? error.message : 'A címke-előkészítés nem sikerült.';
+      setLabelJobError(text); setMessage(text);
+    } finally {labelPrepareLockRef.current=false;setLabelDetailsBusy(false);}
   }
 
   function openRelabelPriceChoice(row: WarehouseRelabelPromptRow) {
@@ -13652,7 +13734,7 @@ export default function AllInWarehouse() {
     }
     setLabelDetailsBusy(true);
     try {
-      const checked = await refreshLabelStockLimits(selectedLabelItems, false, extraMap);
+      const checked = await refreshLabelStockLimits(labelJobItems, false, extraMap);
       setLabelRelabelExtraById(checked.appliedExtrasById);
       setLabelRelabelPromptOpen(false);
       setLabelRelabelPromptRows([]);
@@ -13844,6 +13926,7 @@ export default function AllInWarehouse() {
   }, [labelComposerOpen]);
 
   function updateLabelCopies(id: string, value: string) {
+    if (labelPrintLockRef.current) return;
     const limit = !labelPreprint && Object.prototype.hasOwnProperty.call(labelStockLimitById, id)
       ? Math.max(0, Math.floor(n(labelStockLimitById[id])))
       : 999;
@@ -13852,6 +13935,7 @@ export default function AllInWarehouse() {
   }
 
   function adjustLabelCopies(id: string, delta: number) {
+    if (labelPrintLockRef.current) return;
     setLabelCopies((current) => {
       const limit = !labelPreprint && Object.prototype.hasOwnProperty.call(labelStockLimitById, id)
         ? Math.max(0, Math.floor(n(labelStockLimitById[id])))
@@ -13884,7 +13968,7 @@ export default function AllInWarehouse() {
   const labelsPerPage = Math.max(1, labelColCount * labelRowCount);
 
   const labelRowsForPrint = useMemo(() => {
-    return selectedLabelItems.map((item) => {
+    return labelJobItems.map((item) => {
       const id = String(item.variant_id || "");
       const detailItem = labelDetailMap[id]?.item || {};
       const barcode = barcodeForLabelItem(item, detailItem);
@@ -13916,7 +14000,7 @@ export default function AllInWarehouse() {
         barcode,
         copies,
         imageUrl: labelComposerImageUrl(item, detailItem),
-        title: selectedInvoiceDisplayTitle(item as PersistedSelectedWorkItem & Record<string, any>) || item.title_ro || detailItem.title_ro || "-",
+        title: item.title_ro || detailItem.title_ro || "-",
         brand: detailItem.brand_name || item.brand_name || "-",
         category: detailItem.subcategory_name_ro || item.subcategory_name_ro || detailItem.subcategory_name_hu || item.subcategory_name_hu || detailItem.product_type || item.product_type || "-",
         size: detailItem.size || item.size || "-",
@@ -13933,16 +14017,14 @@ export default function AllInWarehouse() {
         render: labelBarcodeSvg(barcode, 52),
       };
     });
-  }, [selectedLabelItems, labelCopies, labelDetailMap, labelStockLimitById, labelPreprint, invoiceHistoricalTitlesByReception, selectedInvoiceFilterOption, invoiceDisplayTitleByVariantId, colorTypes, brandColorCodes, brands, labelTemporaryPrices]);
+  }, [labelJobItems, labelCopies, labelDetailMap, labelStockLimitById, labelPreprint, colorTypes, brandColorCodes, brands, labelTemporaryPrices]);
 
   // A címkenyomtatóba kerülő végső példányszámok tételes ellenőrzése.
   // Számlánként szétválasztjuk a felületi mennyiséget, a szerverhez elküldött
   // mennyiséget és a szerver által engedélyezett darabszámot.
   const labelQuantityAudit = labelRowsForPrint.map((row) => {
     const id = row.id;
-    const selectedInvoiceQty = Math.max(0, Math.floor(n(selectedInvoiceFilterOption?.variantQtyById[id])));
-    const incomingInvoiceQty = incomingFocusSelectionMetaForVariant(id)?.labelQty || 0;
-    const displayedInvoiceQty = Math.max(0, Math.floor(n(incomingInvoiceQty || selectedInvoiceQty || invoiceLabelCopiesForItem(row.item))));
+    const displayedInvoiceQty=invoiceLabelCopiesForItem(row.item);
     const server = labelStockCheckById[id] || null;
     const submittedQty = Math.max(0, Math.floor(n(server?.invoiceQty)));
     const baseAllowedQty = Math.max(0, Math.floor(n(server?.baseMaxCopies ?? server?.maxCopies)));
@@ -13982,7 +14064,7 @@ export default function AllInWarehouse() {
     return acc;
   }, { displayed: 0, submitted: 0, allowed: 0, approvedExtra: 0, expected: 0, deficit: 0, affected: 0 });
   const labelInvoiceQuantityAuditVisible = !labelCopiesImportedFromCsv &&
-    (Boolean(selectedInvoiceFilterOption) || Boolean(incomingFocus?.batchId) || labelInvoiceAuditTotals.submitted > 0) &&
+    Boolean(labelJob?.receptionId) &&
     labelInvoiceAuditTotals.displayed > 0;
 
   const labelInvalidRows = useMemo(
@@ -14051,8 +14133,30 @@ export default function AllInWarehouse() {
     return Math.max(0.8, Math.min(1.85, 330 / Math.max(1, widthPx), 360 / Math.max(1, heightPx)));
   }, [labelW, labelH]);
 
+  async function verifyFrozenLabelJob(job: WarehouseFrozenLabelJob) {
+    if (labelJobRef.current!==job) throw new Error('A címkecsomag megváltozott. Nyisd meg újra.');
+    if (!job.isolated) {
+      if (selectedMutationCountRef.current>0) throw new Error('A munkalista mentése folyamatban van.');
+      const live=await apiSelectedVariantSelection();
+      if (!Array.isArray(live.items)) throw new Error('A közös címkelista nem ellenőrizhető.');
+      const selected=live.items.filter(item=>normalizeSelectedWorkAction(item.action || item.selected_action)==='label');
+      if (warehouseLabelSelectionSignature(selected)!==job.selectionSignature) throw new Error('A közös címkelista időközben megváltozott. A nyomtatás nem indul el; nyisd meg újra a listát.');
+    }
+    if (job.receptionId) {
+      const invoice=await apiInvoiceLabelItems(job.receptionId);
+      if (warehouseInvoiceLabelSignature(invoice.items)!==job.invoiceSignature) throw new Error('A számla termékei vagy mennyiségei megváltoztak. Nyisd meg újra a címkelistát.');
+      const byId=new Map(invoice.items.map(item=>[item.variant_id,item]));
+      for (const row of labelRowsForPrint) {
+        const current=byId.get(row.id);
+        if (!current || String(current.barcode || '').trim()!==row.barcode || priceNumber(current.sell_price)!==priceNumber(row.originalPrice))
+          throw new Error(`A címke aktuális ára vagy vonalkódja megváltozott: ${row.title}. Nyisd meg újra a címkelistát.`);
+      }
+    }
+  }
+
   async function printGeneratedLabels(options: { testOnly?: boolean } = {}) {
     if (labelPrintLockRef.current || labelCleanupBusy || labelDetailsBusy || labelPrintFlow) return;
+    setLabelJobError('');
     labelPrintLockRef.current = "printing";
     setLabelPrintBusy(true);
     try {
@@ -14066,7 +14170,8 @@ export default function AllInWarehouse() {
       }
     } catch (error) {
       setLabelPrintFlow(null);
-      setMessage(error instanceof Error && error.message ? `A nyomtatás nem indult el: ${error.message}` : "A nyomtatás nem indult el.");
+      const text=error instanceof Error && error.message ? `A nyomtatás nem indult el: ${error.message}` : "A nyomtatás nem indult el.";
+      setLabelJobError(text);setMessage(text);
     } finally {
       if (labelPrintLockRef.current === "printing") labelPrintLockRef.current = null;
       setLabelPrintBusy(false);
@@ -14078,18 +14183,21 @@ export default function AllInWarehouse() {
       setMessage("A nyomtatás nem indult el: javítsd a pirossal jelölt címkeárat (legfeljebb 2 tizedesjegy).");
       return false;
     }
-    if (!selectedLabelItems.length) {
+    if (!labelJobItems.length) {
       setMessage("Nincs termék a Vonalkód / címke listában.");
       return false;
     }
 
+    const job=labelJobRef.current;
+    if (!job || job!==labelJob) throw new Error('Nincs rögzített címkecsomag. Nyisd meg újra.');
+    await verifyFrozenLabelJob(job);
     const trackedPrint = !options.testOnly;
     if (trackedPrint) {
       setLabelPrintFlow({
         phase: "preparing",
         progress: 6,
         totalLabels: labelPrintItems.length,
-        totalProducts: selectedLabelItems.length,
+        totalProducts: labelJobItems.length,
         printedVariantIds: [],
         completedVariantIds: [],
         mode: labelPrintMode,
@@ -14099,16 +14207,15 @@ export default function AllInWarehouse() {
 
     let stockCheck;
     try {
-      stockCheck = await refreshLabelStockLimits(selectedLabelItems, true);
+      stockCheck = await refreshLabelStockLimits(labelJobItems, true);
     } catch (error) {
       if (trackedPrint) setLabelPrintFlow(null);
-      setMessage(error instanceof Error
-        ? `Nyomtatás leállítva: ${error.message}`
-        : "Nyomtatás leállítva, mert a friss készlet nem ellenőrizhető.");
+      const text=error instanceof Error ? `Nyomtatás leállítva: ${error.message}` : 'A friss készlet nem ellenőrizhető.';
+      setLabelJobError(text);setMessage(text);
       return false;
     }
 
-    const changedApproval = selectedLabelItems.some((item) => {
+    const changedApproval = labelJobItems.some((item) => {
       const id = String(item.variant_id || "");
       return warehouseApprovedRelabelCopies(labelStockCheckById[id]) !== (stockCheck.approvedExtrasById[id] || 0);
     });
@@ -14119,10 +14226,16 @@ export default function AllInWarehouse() {
       return false;
     }
 
+    // The preview and print use the exact same frozen item set and requested copies.
+    if (labelRowsForPrint.length!==job.items.length || new Set(labelRowsForPrint.map(row=>row.id)).size!==job.items.length || job.items.some(item=>!labelRowsForPrint.some(row=>row.id===item.variant_id)))
+      throw new Error('Eltér a nyomtatási csomag és az ellenőrzött címkelista.');
     const safeRows = labelRowsForPrint.map((row) => ({
       ...row,
       copies: Math.max(0, Math.min(row.copies, stockCheck.copiesById[row.id] ?? 0)),
     }));
+    if (safeRows.some((row,index)=>row.copies!==labelRowsForPrint[index].copies)) {
+      throw new Error('A friss készletellenőrzés módosította a példányszámot. Ellenőrizd a friss listát, majd indítsd újra a nyomtatást.');
+    }
     const invalidRows = safeRows.filter((row) => row.copies > 0 && !row.render.ok);
     if (invalidRows.length) {
       if (trackedPrint) setLabelPrintFlow(null);
@@ -14157,6 +14270,13 @@ export default function AllInWarehouse() {
     }
 
     const printItems = options.testOnly ? safePrintItems.slice(0, 1) : safePrintItems;
+    const barcodeOwners=new Map<string,string>();
+    for (const row of safeRows.filter(row=>row.copies>0)) {
+      const barcode=row.barcode.trim().toUpperCase();
+      const previous=barcodeOwners.get(barcode);
+      if (previous && previous!==row.id) throw new Error(`Két variánshoz ugyanaz a vonalkód tartozik: ${barcode}.`);
+      barcodeOwners.set(barcode,row.id);
+    }
     if (!printItems.length) {
       if (trackedPrint) setLabelPrintFlow(null);
       setMessage("A friss készletellenőrzés után nincs nyomtatható címke. Az elfogyott vagy kivett tételeket 0 darabra állítottam.");
@@ -14169,7 +14289,7 @@ export default function AllInWarehouse() {
     const completedVariantIds = Array.from(new Set([
       ...printedVariantIds,
       ...stockCheck.zeroStockVariantIds,
-      ...(labelCopiesImportedFromCsv ? selectedLabelItems.map((row) => String(row.variant_id || "").trim()).filter(Boolean) : []),
+      ...(labelCopiesImportedFromCsv ? labelJobItems.map((row) => String(row.variant_id || "").trim()).filter(Boolean) : []),
     ]));
     if (trackedPrint) {
       setLabelPrintFlow((current) => current ? {
@@ -14187,6 +14307,7 @@ export default function AllInWarehouse() {
       setMessage(`Készletfrissítés: ${stockCheck.removedLabels} címkét kihagytam ${stockCheck.reducedProducts} terméknél, mert közben csökkent a készlet.`);
     }
 
+    await verifyFrozenLabelJob(job);
     const printHtml = labelPrintMode === "zebra"
       ? warehouseZebraLabelPrintDocumentHtml(
           printItems,
@@ -14247,6 +14368,8 @@ export default function AllInWarehouse() {
       printDocument.open();
       printDocument.write(printHtml);
       printDocument.close();
+      const renderedCount=printDocument.querySelectorAll('.aifWarehousePrintLabel').length;
+      if (renderedCount!==printItems.length) throw new Error(`A címkedokumentum darabszáma eltér (${renderedCount}/${printItems.length}). A nyomtatás leállt.`);
 
       if (trackedPrint) {
         setLabelPrintFlow((current) => current ? { ...current, progress: 70 } : current);
@@ -14268,6 +14391,10 @@ export default function AllInWarehouse() {
             void printDocument.body?.offsetHeight;
             if (trackedPrint) {
               setLabelPrintFlow((current) => current ? { ...current, phase: "printing", progress: 94 } : current);
+            }
+            // This records what the application handed to the browser, not a physical printer receipt.
+            if (trackedPrint) {
+              try { window.localStorage.setItem('allinfashion:warehouse:lastLabelPackage:v1',JSON.stringify({at:new Date().toISOString(),status:'browser_print_attempt',receptionId:job.receptionId,invoiceNumber:job.invoiceNumber,mode:labelPrintMode,totalLabels:printItems.length,items:safeRows.filter(row=>row.copies>0).map(row=>({variantId:row.id,barcode:row.barcode,title:row.title,size:row.size,price:row.price,copies:row.copies}))})); } catch {}
             }
             printWindow.focus();
             printWindow.print();
@@ -16782,7 +16909,7 @@ export default function AllInWarehouse() {
                     <p className="mt-1.5 max-w-2xl text-[12px] leading-relaxed text-white/70">A még nyitott árdöntéseket a terméksorra kattintva hagyd jóvá. A korábbi jóváhagyások megmaradnak. A jóváhagyás nem igazolja a fizikai nyomtatást: a plusz címkéket csak akkor kérd, ha még szükségesek.</p>
                   </div>
                 </div>
-                <button className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.14] bg-white/[0.07] text-white hover:bg-white/[0.12] disabled:opacity-40" type="button" disabled={labelDetailsBusy} onClick={() => { setLabelRelabelPromptOpen(false); setLabelRelabelPromptRows([]); }} aria-label="Átárazási ellenőrzés bezárása"><X size={17} /></button>
+                <button className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/[0.14] bg-white/[0.07] text-white hover:bg-white/[0.12] disabled:opacity-40" type="button" disabled={labelDetailsBusy} onClick={() => { closeFrozenLabelJob(); setLabelRelabelPromptRows([]); }} aria-label="Átárazási ellenőrzés bezárása"><X size={17} /></button>
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
                 <div className="space-y-2.5">
@@ -17373,6 +17500,8 @@ export default function AllInWarehouse() {
               </div>
 
               <div className="flex flex-wrap items-center justify-end gap-2">
+                <button className={btnSoft} type="button" onClick={downloadLastLabelPackage} title="Az ezen a böngészőn utoljára a nyomtatásnak átadott címkecsomag"><FileText size={14}/> Utolsó címkecsomag</button>
+                {activeLabelReceptionId && <button className={primaryBtn} type="button" disabled={labelDetailsBusy || labelPrintBusy || Boolean(labelPrintFlow)} onClick={()=>void openLabelComposer(activeLabelReceptionId)} title="A teljes számla készletre vett termékei, a közös munkalistától és más szűrőktől függetlenül"><Printer size={15}/> Számla összes címkéje</button>}
                 <button
                   className={sortMode === "incoming_desc" ? primaryBtn : btnSoft}
                   onClick={() => void focusLatestCommittedImportBatch()}
@@ -17988,8 +18117,9 @@ export default function AllInWarehouse() {
             </div>
             <div className="space-y-4 p-5">
               <div className="rounded-2xl border border-[#7bd7d4]/20 bg-[#203f49] px-4 py-3 text-sm leading-relaxed text-[#d7fffd]">
-                A böngésző nyomtatási ablaka bezárult. A fizikai Zebra nyomtató végét a böngésző nem tudja visszaigazolni, ezért <span className="text-white">csak akkor törlöm a listát, ha te megerősíted, hogy minden címke rendben kijött.</span>
+                A böngésző nyomtatási ablaka bezárult. A fizikai Zebra nyomtató végét a böngésző nem tudja visszaigazolni. <span className="text-white">{labelJob?.isolated ? "Csak a címkecsomagot zárjuk le; a közös munkalista változatlan." : "Csak akkor törlöm a csomag kijelöléseit, ha megerősíted, hogy minden címke rendben kijött."}</span>
               </div>
+              {labelJobError && <div role="alert" className="rounded-lg bg-rose-900/35 px-3 py-2 text-sm text-rose-100">{labelJobError}</div>}
               <div className="grid gap-2 sm:grid-cols-2">
                 <button
                   className="inline-flex min-h-12 items-center justify-center gap-2 rounded-2xl border border-[#7bd7d4]/50 bg-[#2a8d8b] px-4 text-sm text-white shadow-[0_12px_28px_rgba(42,141,139,.20)] transition hover:bg-[#319c99] disabled:cursor-not-allowed disabled:opacity-45"
@@ -17997,7 +18127,7 @@ export default function AllInWarehouse() {
                   disabled={labelCleanupBusy}
                   onClick={() => void clearLabelSelectionIds(labelPrintFlow.completedVariantIds || labelPrintFlow.printedVariantIds, "printed")}
                 >
-                  <CheckCircle2 size={17} /> {labelCleanupBusy ? "Lista törlése..." : "Igen, kész • töröld a nyomtatottakat"}
+                  <CheckCircle2 size={17} /> {labelCleanupBusy ? "Lista lezárása..." : labelJob?.isolated ? "Igen, kész • Bezárás" : "Igen, kész • töröld a nyomtatottakat"}
                 </button>
                 <button
                   className="inline-flex min-h-12 items-center justify-center gap-2 rounded-2xl border border-white/[0.12] bg-[#3f4959] px-4 text-sm text-white/88 transition hover:bg-[#485467] disabled:cursor-not-allowed disabled:opacity-45"
@@ -18025,8 +18155,8 @@ export default function AllInWarehouse() {
                 <h2 className="mt-1 text-lg text-white">{labelRowsForPrint.length} termék • {labelPrintItems.length} címke</h2>
               </div>
               <div className="flex flex-wrap justify-end gap-2">
-                <button className={btnSoft} onClick={() => { if (!labelPrintLockRef.current) setLabelComposerOpen(false); }} disabled={labelPrintBusy || Boolean(labelPrintFlow)} type="button"><ArrowLeft size={15} /> Vissza</button>
-                <button
+                <button className={btnSoft} onClick={closeFrozenLabelJob} disabled={labelPrintBusy || Boolean(labelPrintFlow)} type="button"><ArrowLeft size={15} /> Vissza</button>
+                {!labelJob?.isolated && <button
                   className="inline-flex h-9 items-center justify-center gap-2 rounded-xl border border-rose-300/30 bg-rose-500/12 px-3 text-xs text-rose-50 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-45 font-normal"
                   onClick={requestClearAllLabelSelections}
                   disabled={!selectedLabelItems.length || labelCleanupBusy || labelPrintBusy || Boolean(labelPrintFlow)}
@@ -18034,15 +18164,17 @@ export default function AllInWarehouse() {
                   title="Csak a Vonalkód / címke listát üríti. A termékek és a készlet nem törlődnek."
                 >
                   <Trash2 size={14} /> Minden kijelölés törlése
-                </button>
+                </button>}
                 {labelPrintMode === "zebra" ? (
                   <button className={btnSoft} onClick={() => void printGeneratedLabels({ testOnly: true })} disabled={!labelPrintReady || labelDetailsBusy || labelCleanupBusy || labelPrintBusy || Boolean(labelPrintFlow)} title={labelInvalidRows.length ? "A teszthez is minden termékhez mentett, egyedi bárkód kell." : "Egyetlen 40×46 mm-es tesztcímke nyomtatása"} type="button"><Printer size={15} /> Teszt 1 címke</button>
                 ) : null}
                 <button className="inline-flex h-9 items-center justify-center gap-2 rounded-xl border border-[#2a8d8b]/55 bg-[#2a8d8b] px-3 text-xs text-white hover:bg-[#319c99] disabled:cursor-not-allowed disabled:opacity-50 font-normal" onClick={() => void printGeneratedLabels()} disabled={!labelPrintReady || labelDetailsBusy || labelCleanupBusy || labelPrintBusy || Boolean(labelPrintFlow)} title={labelInvalidPriceRows.length ? "Érvénytelen ideiglenes címkeár." : labelInvalidRows.length ? "A nyomtatáshoz minden termékhez mentett, egyedi bárkód kell." : ""} type="button"><Printer size={15} /> {labelPrintBusy ? "Nyomtatás folyamatban…" : labelPrintMode === "zebra" ? `Nyomtatás Zebra (${labelPrintItems.length})` : "Nyomtatás A4"}</button>
-                <button className={btnSoft} onClick={() => { if (!labelPrintLockRef.current) setLabelComposerOpen(false); }} disabled={labelPrintBusy || Boolean(labelPrintFlow)} type="button"><X size={15} /> Bezárás</button>
+                <button className={btnSoft} onClick={closeFrozenLabelJob} disabled={labelPrintBusy || Boolean(labelPrintFlow)} type="button"><X size={15} /> Bezárás</button>
               </div>
             </div>
 
+            {labelJob?.receptionId && <div className="flex flex-wrap gap-3 items-center border-b border-[#7bd7d4]/20 bg-[#243d49] px-4 py-2.5 text-xs"><span className="font-medium text-[#d7fffd]">Számla: {labelJob.invoiceNumber}</span><span>{labelJob.items.length}/{labelJob.invoiceVariantCount} variáns • {labelJob.invoiceTotalQty} db a teljes számlán</span>{labelJob.isolated ? <span className="text-[#b9f4ed]">Elkülönített címkecsomag</span> : labelJob.items.length<labelJob.invoiceVariantCount ? <span className="text-amber-200">Részleges kijelölés, nem a teljes számla.</span> : null}</div>}
+            {labelJobError && <div role="alert" className="border-b border-rose-300/30 bg-rose-900/35 px-4 py-3 text-sm text-rose-100">{labelJobError}</div>}
             {labelInvoiceQuantityAuditVisible && (
               <div className={`border-b px-4 py-3 text-xs ${labelInvoiceAuditTotals.deficit ? "border-amber-200/30 bg-[#514733]" : "border-[#7bd7d4]/20 bg-[#25484d]"}`}>
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
@@ -18337,7 +18469,7 @@ export default function AllInWarehouse() {
                             <div className="mb-1 flex min-w-0 flex-wrap items-center justify-between gap-1">
                               <span className="text-[11px] uppercase tracking-[0.05em] text-white/55">Címkeár · RON</span>
                               {row.temporaryPriceEdited ? (
-                                <button type="button" className="text-[10px] text-[#9ce9e3] underline-offset-2 hover:underline" title="Adatbázisban szereplő ár visszaállítása" onClick={() => setLabelTemporaryPrices((current) => { const next = { ...current }; delete next[row.id]; return next; })}>Visszaállítás</button>
+                                <button type="button" className="text-[10px] text-[#9ce9e3] underline-offset-2 hover:underline" title="Adatbázisban szereplő ár visszaállítása" disabled={labelPrintBusy || Boolean(labelPrintFlow)} onClick={() => setLabelTemporaryPrices((current) => { const next = { ...current }; delete next[row.id]; return next; })}>Visszaállítás</button>
                               ) : null}
                             </div>
                             <div className={`flex h-9 min-w-0 w-full items-center overflow-hidden rounded-xl border bg-[#303a4c] ${row.priceValid ? row.temporaryPriceEdited ? "border-[#7bd7d4]/65" : "border-white/[0.14]" : "border-rose-400"}`}>
@@ -18355,12 +18487,12 @@ export default function AllInWarehouse() {
                           <div className="min-w-0">
                           <p className="mb-1 text-[11px] uppercase tracking-[0.05em] text-white/55">Címke darab</p>
                           <div className="flex h-9 min-w-0 w-full overflow-hidden rounded-xl border border-white/[0.14] bg-[#303a4c]">
-                            <button className="flex h-full w-8 shrink-0 items-center justify-center border-r border-white/[0.12] bg-white/[0.06] text-lg text-white transition hover:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-35" onClick={() => adjustLabelCopies(row.id, -1)} disabled={labelInt(labelCopies[row.id], 1, 0, 999) <= 0} type="button">−</button>
-                            <input className="h-full w-full min-w-0 flex-1 bg-transparent px-1 text-center text-sm tabular-nums text-white outline-none" value={String(labelInt(labelCopies[row.id], row.copies, 0, 999))} inputMode="numeric" onChange={(e) => updateLabelCopies(row.id, e.target.value)} />
+                            <button className="flex h-full w-8 shrink-0 items-center justify-center border-r border-white/[0.12] bg-white/[0.06] text-lg text-white transition hover:bg-white/[0.12] disabled:cursor-not-allowed disabled:opacity-35" onClick={() => adjustLabelCopies(row.id, -1)} disabled={labelPrintBusy || Boolean(labelPrintFlow) || labelInt(labelCopies[row.id], 1, 0, 999) <= 0} type="button">−</button>
+                            <input className="h-full w-full min-w-0 flex-1 bg-transparent px-1 text-center text-sm tabular-nums text-white outline-none" value={String(labelInt(labelCopies[row.id], row.copies, 0, 999))} inputMode="numeric" disabled={labelPrintBusy || Boolean(labelPrintFlow)} onChange={(e) => updateLabelCopies(row.id, e.target.value)} />
                             <button
                               className="flex h-full w-8 shrink-0 items-center justify-center border-l border-white/[0.12] bg-[#2a8d8b] text-lg text-white transition hover:bg-[#319c99] disabled:cursor-not-allowed disabled:opacity-35"
                               onClick={() => adjustLabelCopies(row.id, 1)}
-                              disabled={labelInt(labelCopies[row.id], row.copies, 0, 999) >= (labelPreprint ? 999 : (labelStockLimitById[row.id] ?? 999))}
+                              disabled={labelPrintBusy || Boolean(labelPrintFlow) || labelInt(labelCopies[row.id], row.copies, 0, 999) >= (labelPreprint ? 999 : (labelStockLimitById[row.id] ?? 999))}
                               type="button"
                             >+</button>
                           </div>
@@ -18546,7 +18678,7 @@ export default function AllInWarehouse() {
                       />
                       Előzetes címkenyomtatás
                     </label>
-                    <button className={primaryBtn} onClick={openLabelComposer} type="button" disabled={!selectedLabelItems.length || labelDetailsBusy || labelCleanupBusy || labelPrintBusy || Boolean(labelPrintFlow)}>
+                    <button className={primaryBtn} onClick={()=>void openLabelComposer()} type="button" disabled={!selectedLabelItems.length || labelDetailsBusy || labelCleanupBusy || labelPrintBusy || Boolean(labelPrintFlow)}>
                       <Barcode size={15} /> {labelDetailsBusy ? "Termékadatok betöltése..." : "Címkék előkészítése"}
                     </button>
                   </>
@@ -18566,6 +18698,7 @@ export default function AllInWarehouse() {
               </div>
             </div>
 
+            {selectedWorkPanel==='label' && labelJobError && <div role="alert" className="border-b border-rose-300/25 bg-rose-900/35 px-4 py-3 text-sm text-rose-100">{labelJobError}</div>}
             <div className={selectedWorkPanel === "move" || selectedWorkPanel === "order"
               ? "min-h-0 flex-1 overflow-hidden bg-[#253143] p-3.5"
               : "space-y-3 p-4"}>
@@ -19120,6 +19253,7 @@ export default function AllInWarehouse() {
                           <p className="mt-1 text-xs text-white/55">{it.brand_name || "-"} • {itemMainCategoryLabel(it)}{itemSubCategoryLabel(it) ? ` / ${itemSubCategoryLabel(it)}` : ""} • {resolvedColorLabelForItem(it)} • {it.size || "-"}</p>
                           {modelStatusNeedsAttention(it) ? <div className="mt-1"><ModelStatusBadge item={it} compact /></div> : null}
                           <p className="mt-1 text-xs text-white/45">Készlet: {n(it.total_qty)} • Vonalkód: {visibleWarehouseBarcode(it) || "-"}</p>
+                          {selectedWorkPanel==='label' && <p className="mt-1 text-[11px] text-[#cffffd]/75">Forrás: {firstWarehouseText((it as PersistedSelectedWorkItem).selection_raw?.invoiceNumber,(it as PersistedSelectedWorkItem).selection_raw?.invoice_number) || 'Kézi kijelölés'}</p>}
                         </div>
                         <div className="flex flex-wrap justify-end gap-2">
                           <button className={btnSoft} onClick={() => { setSelectedWorkPanel(null); setSelectedPanelOpen(false); openDetail(it.variant_id); }} type="button"><Edit3 size={14} /> Részletek</button>
