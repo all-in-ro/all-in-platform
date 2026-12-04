@@ -19309,6 +19309,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       const receptionId = text(raw?.receptionId ?? raw?.reception_id) || null;
       const invoiceQtyRaw = Number(raw?.invoiceQty ?? raw?.invoice_qty ?? 0);
       const invoiceQty = Number.isFinite(invoiceQtyRaw) ? Math.max(0, Math.floor(invoiceQtyRaw)) : 0;
+      const previous = unique.get(variantId);
+      if (previous && (previous.receptionId !== receptionId || previous.invoiceQty !== invoiceQty)) {
+        return res.status(400).json({error:'Egy variáns több eltérő számlás mennyiséggel szerepel. A címkecsomagokat külön nyisd meg.',code:'LABEL_DUPLICATE_SOURCE'});
+      }
       unique.set(variantId, { variantId, receptionId, invoiceQty });
     }
     const items = Array.from(unique.values());
@@ -19346,6 +19350,50 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            FROM input i
            JOIN aif_product_variants v ON v.id::text=i.variant_id
            LEFT JOIN aif_receptions r ON r.id::text=i.reception_id
+         ),
+         -- AIF_LABEL_COMPANY_FIFO_V2_20261204
+         -- Internal transfers move a physical unit between locations, not between
+         -- receipt lots. Allocate the live COMPANY stock to newest real arrivals
+         -- first (equivalent to consuming the oldest stock first). Each unit can
+         -- belong to at most one incoming lot, even across separate print requests.
+         -- This is a deterministic label allowance, NOT a tracked physical lot.
+         wanted AS MATERIALIZED (
+           SELECT DISTINCT variant_uuid FROM ctx WHERE reception_id IS NOT NULL
+         ),
+         company_stock AS (
+           SELECT w.variant_uuid, GREATEST(COALESCE(sum(s.qty),0),0)::numeric AS qty
+           FROM wanted w LEFT JOIN aif_stock s ON s.variant_id=w.variant_uuid
+           GROUP BY w.variant_uuid
+         ),
+         incoming_lots AS MATERIALIZED (
+           SELECT sm.variant_id,sm.id,sm.created_at,sm.qty_delta::numeric AS qty,
+                  ib.reception_id,
+                  COALESCE(sum(sm.qty_delta::numeric) OVER (
+                    PARTITION BY sm.variant_id ORDER BY sm.created_at DESC NULLS LAST,sm.id DESC
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                  ),0)::numeric AS newer_qty
+           FROM wanted w JOIN aif_stock_movements sm ON sm.variant_id=w.variant_uuid
+           LEFT JOIN aif_import_batches ib ON ib.id::text=CASE
+             WHEN sm.source_type='import_batch' OR sm.raw->>'reason'='import_batch_commit'
+             THEN COALESCE(NULLIF(sm.raw->>'importBatchId',''),NULLIF(sm.raw->>'import_batch_id',''),sm.source_id)
+             ELSE NULL END
+           WHERE sm.qty_delta>0
+             AND COALESCE(sm.source_type,'') NOT IN (
+               'stock_transfer','stock_table_audit','shopify_inventory_webhook',
+               'shopify_incident_correction','shopify_incident_restore'
+             )
+             AND COALESCE(sm.source_type,'') NOT LIKE 'shopify_transfer%'
+             -- Fallback logger can store a transfer under manual_stock_edit.
+             AND COALESCE(sm.raw->>'reason','') NOT IN ('stock_transfer','internal_transfer','shopify_transfer')
+             AND COALESCE(sm.raw->>'documentType','') NOT IN ('internal_transfer','shopify_transfer')
+         ),
+         receipt_lots AS (
+           SELECT l.variant_id,l.reception_id,
+             sum(l.qty)::numeric AS movement_qty,
+             sum(GREATEST(0,LEAST(l.qty,st.qty-l.newer_qty)))::numeric AS remaining_qty
+           FROM incoming_lots l JOIN company_stock st ON st.variant_uuid=l.variant_id
+           WHERE l.reception_id IS NOT NULL
+           GROUP BY l.variant_id,l.reception_id
          )
          SELECT
            ctx.variant_id AS "variantId",
@@ -19353,94 +19401,44 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            ctx.invoice_qty AS "invoiceQty",
            COALESCE(total_stock.qty,0) AS "currentQty",
            CASE WHEN ctx.target_location_id IS NOT NULL THEN COALESCE(target_stock.qty,0) ELSE COALESCE(total_stock.qty,0) END AS "currentLocationQty",
-           COALESCE(outgoing.outgoing_qty,0) AS "outgoingSinceReception",
+           -- Backward compatible field: now the missing allocated units, not a
+           -- repeated raw sum of every outbound movement after the receipt date.
+           CASE WHEN ctx.reception_id IS NOT NULL THEN
+             GREATEST(0,LEAST(ctx.invoice_qty,COALESCE(received.committed_qty,0))-
+               CASE WHEN COALESCE(lots.movement_qty,0)=COALESCE(received.committed_qty,0)
+                 THEN COALESCE(lots.remaining_qty,0) ELSE 0 END) ELSE 0 END AS "outgoingSinceReception",
            COALESCE(received.committed_qty,0) AS "verifiedReceptionQty",
-           GREATEST(
-             0,
-             FLOOR(
-               CASE
-                 WHEN ctx.invoice_qty > 0
-                  AND ctx.reception_id IS NOT NULL
-                  AND anchor.created_at IS NOT NULL
-                  AND COALESCE(received.committed_qty,0) > 0 THEN
-                   GREATEST(
-                     0,
-                     LEAST(ctx.invoice_qty, received.committed_qty) - COALESCE(outgoing.outgoing_qty,0)
-                   )
-                 WHEN ctx.invoice_qty > 0 AND anchor.created_at IS NOT NULL THEN
-                   LEAST(
-                     ctx.invoice_qty,
-                     GREATEST(0, ctx.invoice_qty - COALESCE(outgoing.outgoing_qty,0)),
-                     CASE WHEN ctx.target_location_id IS NOT NULL THEN COALESCE(target_stock.qty,0) ELSE COALESCE(total_stock.qty,0) END
-                   )
-                 WHEN ctx.invoice_qty > 0 AND ctx.target_location_id IS NOT NULL THEN
-                   LEAST(ctx.invoice_qty, COALESCE(target_stock.qty,0))
-                 WHEN ctx.invoice_qty > 0 THEN
-                   LEAST(ctx.invoice_qty, COALESCE(total_stock.qty,0))
-                 ELSE COALESCE(total_stock.qty,0)
-               END
+           COALESCE(lots.movement_qty,0) AS "verifiedMovementQty",
+           GREATEST(0,FLOOR(CASE
+             WHEN ctx.reception_id IS NOT NULL AND COALESCE(lots.movement_qty,0)<>COALESCE(received.committed_qty,0) THEN 0
+             WHEN ctx.reception_id IS NOT NULL THEN LEAST(
+               ctx.invoice_qty,COALESCE(received.committed_qty,0),COALESCE(lots.remaining_qty,0),COALESCE(total_stock.qty,0)
              )
-           )::int AS "maxCopies",
+             WHEN ctx.invoice_qty>0 THEN LEAST(ctx.invoice_qty,COALESCE(total_stock.qty,0))
+             ELSE COALESCE(total_stock.qty,0)
+           END))::int AS "maxCopies",
            CASE
-             WHEN ctx.invoice_qty > 0 AND ctx.reception_id IS NOT NULL
-              AND anchor.created_at IS NOT NULL AND COALESCE(received.committed_qty,0) > 0
-               THEN 'verified_reception_business_outgoing'
-             WHEN ctx.invoice_qty > 0 AND anchor.created_at IS NOT NULL THEN 'invoice_outgoing_guard'
-             WHEN ctx.invoice_qty > 0 AND ctx.target_location_id IS NOT NULL THEN 'invoice_location_cap'
-             WHEN ctx.invoice_qty > 0 THEN 'invoice_total_cap'
+             WHEN ctx.reception_id IS NOT NULL AND COALESCE(lots.movement_qty,0)<>COALESCE(received.committed_qty,0)
+               THEN 'invoice_fifo_movement_mismatch'
+             WHEN ctx.reception_id IS NOT NULL THEN 'invoice_company_fifo'
+             WHEN ctx.invoice_qty>0 THEN 'invoice_total_cap'
              ELSE 'current_stock'
            END AS mode
          FROM ctx
+         LEFT JOIN receipt_lots lots ON lots.variant_id=ctx.variant_uuid AND lots.reception_id::text=ctx.reception_id
          LEFT JOIN LATERAL (
            SELECT COALESCE(SUM(COALESCE(s.qty,0)),0)::numeric AS qty
-           FROM aif_stock s
-           WHERE s.variant_id=ctx.variant_uuid
+           FROM aif_stock s WHERE s.variant_id=ctx.variant_uuid
          ) total_stock ON true
          LEFT JOIN LATERAL (
            SELECT COALESCE(SUM(COALESCE(s.qty,0)),0)::numeric AS qty
-           FROM aif_stock s
-           WHERE s.variant_id=ctx.variant_uuid
-             AND ctx.target_location_id IS NOT NULL
-             AND s.location_id=ctx.target_location_id
+           FROM aif_stock s WHERE s.variant_id=ctx.variant_uuid AND s.location_id=ctx.target_location_id
          ) target_stock ON true
          LEFT JOIN LATERAL (
            SELECT COALESCE(sum(ir.qty) FILTER (WHERE ir.status='committed'),0)::numeric AS committed_qty
-           FROM aif_import_rows ir
-           JOIN aif_import_batches ib ON ib.id=ir.batch_id
-           WHERE ctx.reception_id IS NOT NULL
-             AND ib.reception_id::text=ctx.reception_id
-             AND ir.variant_id=ctx.variant_uuid
+           FROM aif_import_rows ir JOIN aif_import_batches ib ON ib.id=ir.batch_id
+           WHERE ctx.reception_id IS NOT NULL AND ib.reception_id::text=ctx.reception_id AND ir.variant_id=ctx.variant_uuid
          ) received ON true
-         LEFT JOIN LATERAL (
-           SELECT sm.created_at
-           FROM aif_stock_movements sm
-           JOIN aif_import_batches ib
-             ON ib.id::text=sm.source_id
-            AND sm.source_type='import_batch'
-           WHERE sm.variant_id=ctx.variant_uuid
-             AND ctx.reception_id IS NOT NULL
-             AND ib.reception_id::text=ctx.reception_id
-             AND (ctx.target_location_id IS NULL OR sm.location_id=ctx.target_location_id)
-             AND COALESCE(sm.qty_delta,0) > 0
-           ORDER BY sm.created_at ASC, sm.id ASC
-           LIMIT 1
-         ) anchor ON true
-         LEFT JOIN LATERAL (
-           SELECT COALESCE(SUM(-sm.qty_delta),0)::numeric AS outgoing_qty
-           FROM aif_stock_movements sm
-           WHERE sm.variant_id=ctx.variant_uuid
-             AND anchor.created_at IS NOT NULL
-             AND sm.created_at > anchor.created_at
-             AND sm.qty_delta < 0
-             AND (ctx.target_location_id IS NULL OR sm.location_id=ctx.target_location_id)
-             -- Az alábbi mozgásokat a normál készletmozgás-riport is technikainak tekinti.
-             AND COALESCE(sm.source_type,'') NOT IN (
-               'stock_table_audit',
-               'shopify_inventory_webhook',
-               'shopify_incident_correction',
-               'shopify_incident_restore'
-             )
-         ) outgoing ON true
          ORDER BY ctx.variant_id`,
         [JSON.stringify(items.map((item) => ({
           variant_id: item.variantId,
@@ -19502,7 +19500,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         const currentQty = Math.max(0, Math.floor(Number(row.currentQty || 0)));
         const baseMaxCopies = Math.max(0, Math.floor(Number(row.maxCopies || 0)));
         const affectedQty = Math.max(0, Math.floor(Number(priceChange?.affectedQty || 0)));
-        const relabelMaxCopies = priceChange
+        const relabelMaxCopies = priceChange && row.mode !== 'invoice_fifo_movement_mismatch'
           ? Math.max(0, Math.min(affectedQty, currentQty - baseMaxCopies))
           : 0;
         return {
