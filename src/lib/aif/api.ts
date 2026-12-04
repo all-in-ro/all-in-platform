@@ -4988,7 +4988,17 @@ export function apiAifReceiveAllShopIncoming(
   );
 }
 
+export type AifShopReturnSourceKind = "sale_line" | "exchange_line";
+export type AifShopReturnSourceInput =
+  | { saleLineId: string; sourceKind?: "sale_line"; exchangeLineId?: never }
+  | { sourceKind: "exchange_line"; exchangeLineId: string; saleLineId?: never };
+
 export type AifShopReturnSaleMatch = {
+  // Sale-line identity is NOT the original sale line for an exchange.
+  sourceKind?: AifShopReturnSourceKind;
+  sourceExchangeLineId?: string | null;
+  rootSaleNumber?: string | null;
+  saleTotal?: number | null;
   saleLineId: string;
   saleId: string;
   saleNumber: string;
@@ -5132,7 +5142,99 @@ export function apiAifSearchShopReturnSales(options: { location: string; search:
   }>(`/shop-returns/sales?${q.toString()}`);
 }
 
-export function apiAifRequestShopReturnAuthorization(input: { location: string; saleLineId: string }) {
+// AIF_CHAIN_RETURN_FRONTEND_V1_20261204
+// Both read paths must succeed. A failed chain endpoint must not look like
+// an empty search. Keep the two document/line identity domains separate.
+export function aifShopReturnSourceKind(item: AifShopReturnSaleMatch): AifShopReturnSourceKind {
+  if (item.sourceKind === "exchange_line") {
+    if (!item.sourceExchangeLineId || item.sourceExchangeLineId !== item.saleLineId) {
+      throw new Error("Érvénytelen csere-tételazonosító.");
+    }
+    return "exchange_line";
+  }
+  if ((item.sourceKind && item.sourceKind !== "sale_line") || item.sourceExchangeLineId) {
+    throw new Error("A visszáru forrása nem egyértelmű.");
+  }
+  return "sale_line";
+}
+
+export function aifShopReturnSourceInput(item: AifShopReturnSaleMatch): AifShopReturnSourceInput {
+  const kind = aifShopReturnSourceKind(item);
+  if (!item.saleLineId) throw new Error("Hiányzó visszáru-tételazonosító.");
+  return kind === "exchange_line"
+    ? { sourceKind: "exchange_line", exchangeLineId: item.sourceExchangeLineId! }
+    : { saleLineId: item.saleLineId };
+}
+
+export function aifShopReturnReceiptKey(item: AifShopReturnSaleMatch) {
+  return `${aifShopReturnSourceKind(item)}:${item.saleId}`;
+}
+
+export function aifShopReturnLineKey(item: AifShopReturnSaleMatch) {
+  return `${aifShopReturnReceiptKey(item)}:${item.saleLineId}`;
+}
+
+type AifReturnMatchResponse = {
+  ok: true; items: AifShopReturnSaleMatch[]; count: number;
+  saleId?: string; saleNumber?: string;
+};
+
+function checkAifReturnMatches(result: AifReturnMatchResponse, kind: AifShopReturnSourceKind) {
+  if (!result || result.ok !== true || !Array.isArray(result.items) || result.count !== result.items.length) {
+    throw new Error("A visszáru-kereső hiányos választ adott.");
+  }
+  const seen = new Set<string>();
+  for (const row of result.items) {
+    if (!row?.saleId || !row.saleLineId || !row.product || aifShopReturnSourceKind(row) !== kind) {
+      throw new Error("Eltérő visszáru-forrás érkezett a szervertől.");
+    }
+    const key = aifShopReturnLineKey(row);
+    if (seen.has(key)) throw new Error("Duplikált visszáru-tétel érkezett a szervertől.");
+    seen.add(key);
+  }
+  return result.items;
+}
+
+export async function apiAifSearchShopReturnMatches(options: {
+  location: string; search: string; limit?: number; saleDate?: string; windowDays?: 0 | 3 | 7 | 30;
+}) {
+  const limit = Math.min(400, Math.max(1, Math.trunc(options.limit || 80)));
+  const query = new URLSearchParams({ location: options.location, search: options.search.trim(), limit: String(limit) });
+  if (options.saleDate) {
+    query.set("saleDate", options.saleDate);
+    query.set("windowDays", String(options.windowDays ?? 0));
+  }
+  const suffix = query.toString();
+  const [sales, exchanges] = await Promise.all([
+    fetchAifJSON<AifReturnMatchResponse>(`/shop-returns/sales?${suffix}`, { cache: "no-store" }),
+    fetchAifJSON<AifReturnMatchResponse>(`/shop-returns/exchange-sales?${suffix}`, { cache: "no-store" }),
+  ]);
+  const code = options.search.trim().toLowerCase();
+  const exact = (row: AifShopReturnSaleMatch) => String(row.product.barcode || "").trim().toLowerCase() === code ? 1 : 0;
+  const timestamp = (row: AifShopReturnSaleMatch) => Date.parse(row.soldAt || "") || 0;
+  const items = [
+    ...checkAifReturnMatches(sales, "sale_line"),
+    ...checkAifReturnMatches(exchanges, "exchange_line"),
+  ].sort((a, b) => exact(b) - exact(a) || timestamp(b) - timestamp(a));
+  return { ok: true as const, items, count: items.length, truncated: sales.count >= limit || exchanges.count >= limit };
+}
+
+export async function apiAifGetShopReturnReceipt(item: AifShopReturnSaleMatch, location: string) {
+  const kind = aifShopReturnSourceKind(item);
+  const route = kind === "exchange_line" ? "exchange-sales" : "sales";
+  const query = new URLSearchParams({ location });
+  const result = await fetchAifJSON<AifReturnMatchResponse>(
+    `/shop-returns/${route}/${encodeURIComponent(item.saleId)}/lines?${query}`, { cache: "no-store" },
+  );
+  const items = checkAifReturnMatches(result, kind);
+  if (result.saleId !== item.saleId || items.some(row => row.saleId !== item.saleId) ||
+      !items.some(row => aifShopReturnLineKey(row) === aifShopReturnLineKey(item))) {
+    throw new Error("A kiválasztott termék nem található ezen a bizonylaton.");
+  }
+  return { ...result, items };
+}
+
+export function apiAifRequestShopReturnAuthorization(input: { location: string } & AifShopReturnSourceInput) {
   return fetchAifJSON<{
     ok: true;
     required: boolean;
@@ -5225,9 +5327,8 @@ export function apiAifCancelShopExchange(
   );
 }
 
-export function apiAifCompleteShopExchange(input: {
+export function apiAifCompleteShopExchange(input: AifShopReturnSourceInput & {
   location: string;
-  saleLineId: string;
   returnedQty: number;
   replacements: Array<{ variantId: string; quantity: number; discountMode?: "amount" | "percent"; discountValue?: number; expectedListPrice?: number }>;
   settlementMethod?: "cash" | "card" | "bank_transfer" | null;
@@ -5241,6 +5342,21 @@ export function apiAifCompleteShopExchange(input: {
     headers: input.idempotencyKey ? { "Idempotency-Key": input.idempotencyKey } : undefined,
     body: JSON.stringify(input),
   });
+}
+
+export async function apiAifCompleteShopExchangeBatch(input: Omit<Parameters<typeof apiAifCompleteShopExchange>[0], "saleLineId" | "exchangeLineId" | "sourceKind" | "returnedQty" | "authorizationId" | "unlockToken"> & {
+  returns: Array<AifShopReturnSourceInput & { returnedQty: number; authorizationId?: string | null; unlockToken?: string | null }>;
+}) {
+  if (input.returns.length < 2) throw new Error("A többsoros visszáruhoz legalább két tétel szükséges.");
+  const kinds = new Set(input.returns.map(row => row.sourceKind || "sale_line"));
+  if (kinds.size !== 1) throw new Error("Egy bizonylaton belül nem keverhetők az eladás- és csere-tételek.");
+  const result = await fetchAifJSON<AifShopExchangeResult>("/shop-returns/exchanges", {
+    method: "POST",
+    headers: input.idempotencyKey ? { "Idempotency-Key": input.idempotencyKey } : undefined,
+    body: JSON.stringify(input),
+  });
+  if (!result || result.ok !== true) throw new Error("A többsoros visszáru mentése nem igazolt.");
+  return result;
 }
 
 export type AifShopCustomerCreditReturnResult = {
