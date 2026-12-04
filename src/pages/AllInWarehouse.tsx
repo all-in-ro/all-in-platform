@@ -3627,6 +3627,7 @@ type WarehouseLabelStockCheckRow = {
   currentLocationQty?: number | string | null;
   outgoingSinceReception?: number | string | null;
   verifiedReceptionQty?: number | string | null;
+  verifiedMovementQty?: number | string | null;
   maxCopies?: number | string | null;
   baseMaxCopies?: number | string | null;
   relabelRequired?: boolean | null;
@@ -13347,6 +13348,16 @@ export default function AllInWarehouse() {
           (request.receptionId && (Number(row.verifiedReceptionQty)!==Number(request.invoiceQty) || Number(base)>Number(request.invoiceQty))))
         throw new Error('A címke-készletellenőrzés nem a kiválasztott számla igazolt termékmennyiségét adta vissza.');
     }
+    if (rows.some(row => row.receptionId && !['invoice_company_fifo','invoice_fifo_movement_mismatch'].includes(String(row.mode || ''))))
+      throw new Error('A szerver régebbi címkeszámítást használ. Frissítsd a backendet a FIFO V2 verzióra.');
+    const mismatch = rows.filter(row => row.mode === 'invoice_fifo_movement_mismatch');
+    if (mismatch.length) {
+      const details = mismatch.slice(0, 4).map(row => {
+        const item = itemsToCheck.find(x => x.variant_id === row.variantId);
+        return `${item?.barcode || row.variantId}: számla ${row.verifiedReceptionQty ?? 0}, mozgásnapló ${row.verifiedMovementQty ?? 0} db`;
+      }).join('; ');
+      throw new Error(`A bevételezési mozgásnapló ${mismatch.length} terméknél nem egyezik. Automatikus nyomtatás leállt. ${details}`);
+    }
     const byId = new Map(rows.map((row) => [String(row.variantId || "").trim(), row] as const));
     setLabelStockCheckById(Object.fromEntries(byId));
     const missingIds = requestItems.map((row) => row.variantId).filter((id) => !byId.has(id));
@@ -14048,6 +14059,7 @@ export default function AllInWarehouse() {
       deficit: Math.max(0, expectedQty - row.copies),
       mode: String(server?.mode || ""),
       verifiedQty: Math.max(0, Math.floor(n(server?.verifiedReceptionQty))),
+      verifiedMovementQty: Math.max(0, Math.floor(n(server?.verifiedMovementQty))),
       outgoingQty: Math.max(0, Math.floor(n(server?.outgoingSinceReception))),
       currentQty: Math.max(0, Math.floor(n(server?.currentQty))),
       localQty: Math.max(0, Math.floor(n(server?.currentLocationQty))),
@@ -18186,6 +18198,7 @@ export default function AllInWarehouse() {
                   <span className="tabular-nums text-white/84">Nyomtatásra: <b>{labelPrintItems.length} db</b></span>
                   {labelInvoiceAuditTotals.deficit > 0 ? <span className="tabular-nums font-medium text-amber-100">A teljes listához képest: −{labelInvoiceAuditTotals.deficit} címke / {labelInvoiceAuditTotals.affected} variáns</span> : <span className="text-[#d7fffd]">Mennyiség rendben.</span>}
                 </div>
+                <p className="mt-1.5 text-[11px] text-white/65">A számlás alapcímkék a teljes céges készletből, FIFO szerint kerülnek hozzárendelésre. A belső átadás nem új bevételezés és nem céges készletfogyás.</p>
                 {labelInvoiceAuditTotals.approvedExtra > 0 && <p className="mt-1.5 text-[11px] text-white/65">Az átárazási darabok a szerveren jóváhagyott mennyiségek, nem a ténylegesen még hiányzó papírcímkék. Pótláskor csak a hiányzókat nyomtasd.</p>}
                 {labelInvoiceAuditTotals.deficit > 0 && (
                   <details className="mt-2 rounded-lg border border-amber-100/18 bg-black/15 p-2.5">
@@ -18196,7 +18209,7 @@ export default function AllInWarehouse() {
                           <p className="text-[11px] text-white">{row.title} • {row.productCode} • {row.color} • {row.size}</p>
                           <p className="mt-1 font-mono text-[10px] text-white/58">{row.barcode}</p>
                           <p className="mt-1 tabular-nums text-[11px]">Számla: {row.displayedInvoiceQty} • API: {row.submittedQty} • Átárazás: +{row.approvedExtraQty} • Teljes igény: {row.expectedQty} • Limit: {row.allowedQty} • Címke: {row.copies} • <b className="text-amber-100">Eltérés: {row.deficit}</b></p>
-                          <p className="mt-1 text-[10px] text-white/55">Mód: {row.mode || "nincs adat"} • Receptióban igazolt: {row.verifiedQty} • Valódi kimenő: {row.outgoingQty} • Helyi készlet: {row.localQty} • Összes készlet: {row.currentQty}</p>
+                          <p className="mt-1 text-[10px] text-white/55">{row.mode === "invoice_fifo_movement_mismatch" ? "Hiányos / eltérő bevételezési mozgásnapló" : row.mode === "invoice_company_fifo" ? "Céges készlet · FIFO" : row.mode || "nincs adat"} • Receptióban igazolt: {row.verifiedQty} • Mozgásnapló: {row.verifiedMovementQty} • Számlához nem rendelhető: {row.outgoingQty} • Helyi készlet: {row.localQty} • Összes készlet: {row.currentQty}</p>
                         </div>
                       ))}
                     </div>
