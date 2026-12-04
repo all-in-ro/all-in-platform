@@ -7216,6 +7216,47 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     }
   });
 
+  // AIF_RECEPTION_BRAND_SEARCH_V33: match the actual non-ignored receipt rows,
+  // not the supplier. Historical normalized brand takes precedence; model brand
+  // is used only when the receipt row has no brand identity of its own.
+  function aifReceptionBrandExistsSql(param, exact) {
+    const key = value => `lower(regexp_replace(btrim(COALESCE(${value},'')), '[^[:alnum:]]+', '', 'g'))`;
+    const equals = (left,right) => `(${key(left)}<>'' AND ${key(left)}=${key(right)})`;
+    const candidate = exact ? `EXISTS (SELECT 1 FROM aif_brands wanted
+        WHERE wanted.id::text=${param}
+          AND (resolved.id=wanted.id::text OR ${equals('resolved.code','wanted.code')}
+            OR ${equals('resolved.name','wanted.name')} OR ${equals('resolved.code','wanted.name')} OR ${equals('resolved.name','wanted.code')}))`
+      : `(resolved.name ILIKE ${param} OR resolved.code ILIKE ${param})`;
+    return `EXISTS (
+      SELECT 1 FROM aif_import_batches bb
+      JOIN aif_import_rows rr ON rr.batch_id=bb.id
+      LEFT JOIN aif_product_variants vb ON vb.id=rr.variant_id
+      LEFT JOIN aif_product_models mb ON mb.id=vb.model_id
+      LEFT JOIN aif_brands live_brand ON live_brand.id=mb.brand_id
+      CROSS JOIN LATERAL (SELECT
+        COALESCE(NULLIF(btrim(rr.normalized->>'brandId'),''),NULLIF(btrim(rr.normalized->>'brand_id'),''),NULLIF(btrim(rr.normalized#>>'{brand,id}'),'')) AS id,
+        COALESCE(NULLIF(btrim(rr.normalized->>'brandCode'),''),NULLIF(btrim(rr.normalized->>'brand_code'),''),NULLIF(btrim(rr.normalized#>>'{brand,code}'),'')) AS code,
+        COALESCE(NULLIF(btrim(rr.normalized->>'brandName'),''),NULLIF(btrim(rr.normalized->>'brand_name'),''),NULLIF(btrim(rr.normalized#>>'{brand,name}'),''),CASE WHEN jsonb_typeof(rr.normalized->'brand')='string' THEN NULLIF(btrim(rr.normalized->>'brand'),'') END) AS name
+      ) source_brand
+      LEFT JOIN LATERAL (
+        SELECT br.id,br.code,br.name FROM aif_brands br
+        WHERE br.id::text=source_brand.id OR br.id::text=source_brand.code
+          OR ${equals('source_brand.code','br.code')} OR ${equals('source_brand.code','br.name')}
+          OR ${equals('source_brand.name','br.name')} OR ${equals('source_brand.name','br.code')}
+        ORDER BY CASE WHEN br.id::text=source_brand.id THEN 0 WHEN br.id::text=source_brand.code THEN 1
+          WHEN ${equals('source_brand.code','br.code')} THEN 2 WHEN ${equals('source_brand.name','br.name')} THEN 3 ELSE 4 END,
+          br.is_active DESC NULLS LAST,br.id
+        LIMIT 1
+      ) historical_brand ON true
+      CROSS JOIN LATERAL (SELECT
+        COALESCE(historical_brand.id::text,source_brand.id,CASE WHEN source_brand.id IS NULL AND source_brand.code IS NULL AND source_brand.name IS NULL THEN live_brand.id::text END) AS id,
+        COALESCE(historical_brand.code,source_brand.code,CASE WHEN source_brand.id IS NULL AND source_brand.code IS NULL AND source_brand.name IS NULL THEN live_brand.code END) AS code,
+        COALESCE(historical_brand.name,source_brand.name,CASE WHEN source_brand.id IS NULL AND source_brand.code IS NULL AND source_brand.name IS NULL THEN live_brand.name END) AS name
+      ) resolved
+      WHERE bb.reception_id=r.id AND rr.status<>'ignored' AND ${candidate}
+    )`;
+  }
+
   router.get("/receptions", requireAuthed, async (req, res) => {
     // V20: egy atmeneti PostgreSQL hiba nem dontheti le a Node szervert.
     try {
@@ -7224,6 +7265,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const limit = Math.min(5000, Math.max(1, Number(req.query.limit || 80)));
     const search = text(req.query.q || req.query.search);
     const supplier = text(req.query.supplier || req.query.supplier_id || req.query.supplierId);
+    const brand = text(req.query.brand || req.query.brandId || req.query.brand_id);
     const location = text(req.query.location || req.query.location_id || req.query.locationId);
     const currency = currencyCode(req.query.currency || req.query.currency_code);
     const status = text(req.query.status);
@@ -7246,11 +7288,16 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         OR s.name ILIKE ${p}
         OR l.name ILIKE ${p}
         OR r.currency_code ILIKE ${p}
+        OR ${aifReceptionBrandExistsSql(p, false)}
       )`);
     }
     if (supplier) {
       const p = addArg(supplier);
       where.push(`(s.id::text=${p} OR s.code=${p})`);
+    }
+    if (brand) {
+      const p = addArg(brand);
+      where.push(aifReceptionBrandExistsSql(p, true));
     }
     if (location) {
       const p = addArg(location);
@@ -7296,16 +7343,16 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     // Kizárólag olvasó SELECT: készlet, bizonylat és ár nem módosul.
     const sql = `
       WITH selected_receptions AS (
-        SELECT r.id
+        SELECT r.id, count(*) OVER()::int AS filtered_count
         FROM aif_receptions r
         LEFT JOIN aif_suppliers s ON s.id=r.supplier_id
         LEFT JOIN aif_locations l ON l.id=r.target_location_id
         ${where.length ? "WHERE " + where.join(" AND ") : ""}
-        ORDER BY r.created_at DESC
+        ORDER BY r.created_at DESC, r.id DESC
         LIMIT ${limitParam}
       )
       SELECT
-        r.id, r.created_at, r.updated_at, r.status, r.invoice_number, r.uit_code, r.invoice_date, r.reception_date,
+        selected.filtered_count, r.id, r.created_at, r.updated_at, r.status, r.invoice_number, r.uit_code, r.invoice_date, r.reception_date,
         r.payment_status, to_char(r.paid_on,'YYYY-MM-DD') AS paid_on, r.paid_amount,
         r.payment_updated_at, r.payment_updated_by,
         r.aviz_number, r.aviz_series, r.aviz_sequence_number, r.aviz_sequence_year,
@@ -7374,10 +7421,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         LEFT JOIN aif_product_variants v_sale ON v_sale.id=rw_sale.variant_id
         WHERE b_sale.reception_id=r.id AND rw_sale.status <> 'ignored'
       ) sale_totals ON true
-      ORDER BY r.created_at DESC
+      ORDER BY r.created_at DESC, r.id DESC
     `;
     const r = await pool.query(sql, args);
-    res.json({ items: r.rows });
+    res.json({ items: r.rows.map(({filtered_count,...item}) => item), totalCount: Number(r.rows[0]?.filtered_count || 0), listVersion: 33 });
     } catch (error) {
       // Az ideiglenes adatbazis-kieses kezelt HTTP 503-at adjon, ne
       // kezeletlen async rejectiont es ezzel Node processz-osszeomlast.
