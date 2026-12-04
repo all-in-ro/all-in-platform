@@ -7216,44 +7216,90 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     }
   });
 
-  // AIF_RECEPTION_BRAND_SEARCH_V33: match the actual non-ignored receipt rows,
-  // not the supplier. Historical normalized brand takes precedence; model brand
-  // is used only when the receipt row has no brand identity of its own.
-  function aifReceptionBrandExistsSql(param, exact) {
-    const key = value => `lower(regexp_replace(btrim(COALESCE(${value},'')), '[^[:alnum:]]+', '', 'g'))`;
-    const equals = (left,right) => `(${key(left)}<>'' AND ${key(left)}=${key(right)})`;
-    const candidate = exact ? `EXISTS (SELECT 1 FROM aif_brands wanted
-        WHERE wanted.id::text=${param}
-          AND (resolved.id=wanted.id::text OR ${equals('resolved.code','wanted.code')}
-            OR ${equals('resolved.name','wanted.name')} OR ${equals('resolved.code','wanted.name')} OR ${equals('resolved.name','wanted.code')}))`
-      : `(resolved.name ILIKE ${param} OR resolved.code ILIKE ${param})`;
-    return `EXISTS (
-      SELECT 1 FROM aif_import_batches bb
-      JOIN aif_import_rows rr ON rr.batch_id=bb.id
-      LEFT JOIN aif_product_variants vb ON vb.id=rr.variant_id
-      LEFT JOIN aif_product_models mb ON mb.id=vb.model_id
-      LEFT JOIN aif_brands live_brand ON live_brand.id=mb.brand_id
-      CROSS JOIN LATERAL (SELECT
-        COALESCE(NULLIF(btrim(rr.normalized->>'brandId'),''),NULLIF(btrim(rr.normalized->>'brand_id'),''),NULLIF(btrim(rr.normalized#>>'{brand,id}'),'')) AS id,
-        COALESCE(NULLIF(btrim(rr.normalized->>'brandCode'),''),NULLIF(btrim(rr.normalized->>'brand_code'),''),NULLIF(btrim(rr.normalized#>>'{brand,code}'),'')) AS code,
-        COALESCE(NULLIF(btrim(rr.normalized->>'brandName'),''),NULLIF(btrim(rr.normalized->>'brand_name'),''),NULLIF(btrim(rr.normalized#>>'{brand,name}'),''),CASE WHEN jsonb_typeof(rr.normalized->'brand')='string' THEN NULLIF(btrim(rr.normalized->>'brand'),'') END) AS name
-      ) source_brand
-      LEFT JOIN LATERAL (
-        SELECT br.id,br.code,br.name FROM aif_brands br
-        WHERE br.id::text=source_brand.id OR br.id::text=source_brand.code
-          OR ${equals('source_brand.code','br.code')} OR ${equals('source_brand.code','br.name')}
-          OR ${equals('source_brand.name','br.name')} OR ${equals('source_brand.name','br.code')}
-        ORDER BY CASE WHEN br.id::text=source_brand.id THEN 0 WHEN br.id::text=source_brand.code THEN 1
-          WHEN ${equals('source_brand.code','br.code')} THEN 2 WHEN ${equals('source_brand.name','br.name')} THEN 3 ELSE 4 END,
+  // AIF_RECEPTION_BRAND_SEARCH_V34_FAST: resolve each distinct historical brand
+  // once, then match receipt IDs. All CTEs are read-only and materialized to
+  // prevent repeated correlated brand lookups / expression expansion.
+  // The V33 historical-brand precedence and public list contract are retained.
+  function aifReceptionBrandKeySql(value) {
+    return `lower(regexp_replace(btrim(COALESCE(${value},'')), '[^[:alnum:]]+', '', 'g'))`;
+  }
+
+  function aifReceptionBrandCtesSql() {
+    const key = aifReceptionBrandKeySql;
+    return `
+      rb_catalog AS MATERIALIZED (
+        SELECT br.id,br.id::text AS brand_id,br.code,br.name,br.is_active,
+          ${key('br.code')} AS code_key, ${key('br.name')} AS name_key
+        FROM aif_brands br
+      ),
+      rb_source AS MATERIALIZED (
+        SELECT bb.reception_id,rr.variant_id,
+          COALESCE(NULLIF(btrim(rr.normalized->>'brandId'),''),NULLIF(btrim(rr.normalized->>'brand_id'),''),NULLIF(btrim(rr.normalized#>>'{brand,id}'),'')) AS source_id,
+          COALESCE(NULLIF(btrim(rr.normalized->>'brandCode'),''),NULLIF(btrim(rr.normalized->>'brand_code'),''),NULLIF(btrim(rr.normalized#>>'{brand,code}'),'')) AS source_code,
+          COALESCE(NULLIF(btrim(rr.normalized->>'brandName'),''),NULLIF(btrim(rr.normalized->>'brand_name'),''),NULLIF(btrim(rr.normalized#>>'{brand,name}'),''),CASE WHEN jsonb_typeof(rr.normalized->'brand')='string' THEN NULLIF(btrim(rr.normalized->>'brand'),'') END) AS source_name
+        FROM aif_import_batches bb
+        JOIN aif_import_rows rr ON rr.batch_id=bb.id
+        WHERE bb.reception_id IS NOT NULL AND rr.status<>'ignored'
+      ),
+      rb_keys AS MATERIALIZED (
+        SELECT DISTINCT source_id,source_code,source_name
+        FROM rb_source
+        WHERE source_id IS NOT NULL OR source_code IS NOT NULL OR source_name IS NOT NULL
+      ),
+      rb_key_norm AS MATERIALIZED (
+        SELECT k.*, ARRAY[k.source_id,k.source_code,k.source_name] AS source_key,
+          ${key('k.source_code')} AS code_key, ${key('k.source_name')} AS name_key
+        FROM rb_keys k
+      ),
+      rb_resolved AS MATERIALIZED (
+        SELECT DISTINCT ON (k.source_key) k.source_key,
+          COALESCE(br.brand_id,k.source_id) AS brand_id,
+          COALESCE(br.code,k.source_code) AS code,
+          COALESCE(br.name,k.source_name) AS name
+        FROM rb_key_norm k
+        LEFT JOIN rb_catalog br ON (
+          br.brand_id=k.source_id OR br.brand_id=k.source_code
+          OR (k.code_key<>'' AND k.code_key IN (br.code_key,br.name_key))
+          OR (k.name_key<>'' AND k.name_key IN (br.name_key,br.code_key))
+        )
+        ORDER BY k.source_key,
+          CASE WHEN br.brand_id=k.source_id THEN 0
+               WHEN br.brand_id=k.source_code THEN 1
+               WHEN k.code_key<>'' AND k.code_key=br.code_key THEN 2
+               WHEN k.name_key<>'' AND k.name_key=br.name_key THEN 3
+               ELSE 4 END,
           br.is_active DESC NULLS LAST,br.id
-        LIMIT 1
-      ) historical_brand ON true
-      CROSS JOIN LATERAL (SELECT
-        COALESCE(historical_brand.id::text,source_brand.id,CASE WHEN source_brand.id IS NULL AND source_brand.code IS NULL AND source_brand.name IS NULL THEN live_brand.id::text END) AS id,
-        COALESCE(historical_brand.code,source_brand.code,CASE WHEN source_brand.id IS NULL AND source_brand.code IS NULL AND source_brand.name IS NULL THEN live_brand.code END) AS code,
-        COALESCE(historical_brand.name,source_brand.name,CASE WHEN source_brand.id IS NULL AND source_brand.code IS NULL AND source_brand.name IS NULL THEN live_brand.name END) AS name
-      ) resolved
-      WHERE bb.reception_id=r.id AND rr.status<>'ignored' AND ${candidate}
+      ),
+      rb_receipt_brands AS MATERIALIZED (
+        SELECT src.reception_id,b.brand_id,b.code,b.name
+        FROM rb_source src
+        JOIN rb_resolved b ON b.source_key=ARRAY[src.source_id,src.source_code,src.source_name]
+        WHERE src.source_id IS NOT NULL OR src.source_code IS NOT NULL OR src.source_name IS NOT NULL
+        UNION
+        SELECT src.reception_id,br.brand_id,br.code,br.name
+        FROM rb_source src
+        JOIN aif_product_variants vb ON vb.id=src.variant_id
+        JOIN aif_product_models mb ON mb.id=vb.model_id
+        JOIN rb_catalog br ON br.id=mb.brand_id
+        WHERE src.source_id IS NULL AND src.source_code IS NULL AND src.source_name IS NULL
+      ),
+      rb_lookup AS MATERIALIZED (
+        SELECT rb.*,${key('rb.code')} AS code_key,${key('rb.name')} AS name_key
+        FROM rb_receipt_brands rb
+      ),`;
+  }
+
+  function aifReceptionBrandMatchSql(param, exact) {
+    if (!exact) return `r.id IN (
+      SELECT rb.reception_id FROM rb_lookup rb
+      WHERE rb.name ILIKE ${param} OR rb.code ILIKE ${param}
+    )`;
+    return `r.id IN (
+      SELECT rb.reception_id FROM rb_lookup rb
+      JOIN rb_catalog wanted ON wanted.brand_id=${param}
+      WHERE rb.brand_id=wanted.brand_id
+        OR (rb.code_key<>'' AND rb.code_key IN (wanted.code_key,wanted.name_key))
+        OR (rb.name_key<>'' AND rb.name_key IN (wanted.code_key,wanted.name_key))
     )`;
   }
 
@@ -7288,7 +7334,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         OR s.name ILIKE ${p}
         OR l.name ILIKE ${p}
         OR r.currency_code ILIKE ${p}
-        OR ${aifReceptionBrandExistsSql(p, false)}
+        OR ${aifReceptionBrandMatchSql(p, false)}
       )`);
     }
     if (supplier) {
@@ -7297,7 +7343,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     }
     if (brand) {
       const p = addArg(brand);
-      where.push(aifReceptionBrandExistsSql(p, true));
+      where.push(aifReceptionBrandMatchSql(p, true));
     }
     if (location) {
       const p = addArg(location);
@@ -7342,7 +7388,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     // Ez lassította az oldalt, és a darabszámlálókat is hibássá tehette.
     // Kizárólag olvasó SELECT: készlet, bizonylat és ár nem módosul.
     const sql = `
-      WITH selected_receptions AS (
+      WITH ${search || brand ? aifReceptionBrandCtesSql() : ""}
+      selected_receptions AS (
         SELECT r.id, count(*) OVER()::int AS filtered_count
         FROM aif_receptions r
         LEFT JOIN aif_suppliers s ON s.id=r.supplier_id
