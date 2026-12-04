@@ -3553,31 +3553,31 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         ? item.selection_meta
         : {};
     const meta = {};
-    const labelQtyRaw = source.labelQty ?? source.label_qty;
+    const labelQtyRaw = Object.prototype.hasOwnProperty.call(source,"labelQty") ? source.labelQty : source.label_qty;
     if (labelQtyRaw !== undefined) {
       const parsed = toInt(labelQtyRaw);
       meta.labelQty = parsed !== null && parsed > 0 ? parsed : null;
       meta.label_qty = meta.labelQty;
     }
-    const labelSourceRaw = source.labelSource ?? source.label_source;
+    const labelSourceRaw = Object.prototype.hasOwnProperty.call(source,"labelSource") ? source.labelSource : source.label_source;
     if (labelSourceRaw !== undefined) {
       const labelSource = text(labelSourceRaw).slice(0, 40);
       meta.labelSource = labelSource || null;
       meta.label_source = meta.labelSource;
     }
-    const invoiceKeyRaw = source.invoiceKey ?? source.invoice_key;
+    const invoiceKeyRaw = Object.prototype.hasOwnProperty.call(source,"invoiceKey") ? source.invoiceKey : source.invoice_key;
     if (invoiceKeyRaw !== undefined) {
       const invoiceKey = text(invoiceKeyRaw).slice(0, 300);
       meta.invoiceKey = invoiceKey || null;
       meta.invoice_key = meta.invoiceKey;
     }
-    const invoiceNumberRaw = source.invoiceNumber ?? source.invoice_number;
+    const invoiceNumberRaw = Object.prototype.hasOwnProperty.call(source,"invoiceNumber") ? source.invoiceNumber : source.invoice_number;
     if (invoiceNumberRaw !== undefined) {
       const invoiceNumber = text(invoiceNumberRaw).slice(0, 200);
       meta.invoiceNumber = invoiceNumber || null;
       meta.invoice_number = meta.invoiceNumber;
     }
-    const receptionIdRaw = source.receptionId ?? source.reception_id;
+    const receptionIdRaw = Object.prototype.hasOwnProperty.call(source,"receptionId") ? source.receptionId : source.reception_id;
     if (receptionIdRaw !== undefined) {
       const receptionId = text(receptionIdRaw).slice(0, 100);
       meta.receptionId = receptionId || null;
@@ -3648,6 +3648,33 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     // Ugyanazon közös munkalista párhuzamos módosításait szerializáljuk.
     // Így két gép egyszerre történő kattintása sem tapossa el a másik módosítását.
     await client.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [ownerKey]);
+  }
+
+  // Do not collapse two pending invoice jobs for the same variant into one quantity.
+  function aifPendingLabelScope(raw = {}) {
+    const source=text(raw.labelSource ?? raw.label_source).toLowerCase();
+    const receptionId=text(raw.receptionId ?? raw.reception_id);
+    const invoiceKey=text(raw.invoiceKey ?? raw.invoice_key);
+    const invoiceNumber=text(raw.invoiceNumber ?? raw.invoice_number);
+    if (source==='invoice' || receptionId || invoiceKey || invoiceNumber) return `invoice:${receptionId || invoiceKey || invoiceNumber}`;
+    return 'manual';
+  }
+  function aifPendingLabelSourceConflict(existing, incoming) {
+    if (!existing || ![null,'label'].includes(existing.action ?? null) || ![null,'label'].includes(incoming.action ?? null)) return false;
+    const oldRaw=existing.raw || {}, patch=incoming.selectionMeta || {};
+    const hasScope=['labelSource','label_source','receptionId','reception_id','invoiceKey','invoice_key','invoiceNumber','invoice_number','labelQty','label_qty'].some(key=>Object.prototype.hasOwnProperty.call(patch,key));
+    if (!hasScope) return false;
+    const oldScope=aifPendingLabelScope(oldRaw), newScope=aifPendingLabelScope({...oldRaw,...patch});
+    return oldScope!==newScope && (oldScope!=='manual' || existing.action==='label');
+  }
+  async function aifAssertPendingLabelSources(client,ownerKey,rows) {
+    rows=rows.filter(row=>[null,'label'].includes(row.action ?? null) && Object.keys(row.selectionMeta || {}).length>0);
+    if (!rows.length) return;
+    const result=await client.query(`SELECT variant_id,action,raw FROM aif_user_selected_variants WHERE owner_key=$1 AND variant_id=ANY($2::text[])`,[ownerKey,rows.map(row=>row.variantId)]);
+    const existing=new Map(result.rows.map(row=>[String(row.variant_id),row]));
+    if (rows.some(row=>aifPendingLabelSourceConflict(existing.get(row.variantId),row))) {
+      throw Object.assign(new Error('Ez a termék már másik számla címkézési munkalistáján van. Fejezd be a korábbi listát, vagy használd a Számla összes címkéje gombot; a két számla mennyiségét nem írom felül.'),{statusCode:409,code:'LABEL_SOURCE_CONFLICT'});
+    }
   }
 
   let selectedVariantsSchemaEnsured = false;
@@ -8142,6 +8169,89 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     } catch (e) {
       console.error("AIF reception CSV export failed", e);
       res.status(500).json({ error: "failed to export reception" });
+    }
+  });
+
+  // AIF_INVOICE_LABEL_ISOLATION_V1_20261204
+  // One reception, one verified quantity per committed variant. No selection writes.
+  const aifInvoiceLabelItemsSql = `WITH receipt AS (
+    SELECT id,invoice_number,status FROM aif_receptions WHERE id=$1::uuid
+  ), invoice_lines AS (
+    SELECT rw.variant_id, sum(rw.qty)::numeric AS invoice_qty,
+      count(*)::int AS line_count,
+      count(*) FILTER (WHERE rw.qty IS NULL OR rw.qty<=0 OR rw.qty<>trunc(rw.qty::numeric))::int AS invalid_qty,
+      min(rw.id) AS first_row_id,
+      (array_agg(NULLIF(btrim(rw.normalized->>'titleRo'),'') ORDER BY ib.created_at,rw.row_no,rw.id)
+        FILTER (WHERE NULLIF(btrim(rw.normalized->>'titleRo'),'') IS NOT NULL))[1] AS invoice_title
+    FROM receipt r JOIN aif_import_batches ib ON ib.reception_id=r.id
+    JOIN aif_import_rows rw ON rw.batch_id=ib.id AND rw.status='committed'
+    GROUP BY rw.variant_id
+  ), stock_totals AS (
+    SELECT s.variant_id,COALESCE(sum(s.qty),0)::numeric AS total_qty,
+      COALESCE(sum(s.qty-COALESCE(s.reserved_qty,0)),0)::numeric AS available_qty
+    FROM aif_stock s JOIN invoice_lines il ON il.variant_id=s.variant_id GROUP BY s.variant_id
+  )
+  SELECT r.id AS reception_id,r.invoice_number,r.status AS reception_status,
+    il.variant_id,il.invoice_qty,il.line_count,il.invalid_qty,
+    v.id AS found_variant_id,m.id AS found_model_id,
+    v.internal_sku,v.barcode,v.sn_cod,v.attributes,v.image_url,
+    v.size,v.color_code,v.color_name,v.color_hex,v.sell_price,
+    v.status AS variant_status,m.status AS model_status,
+    m.model_code,m.id AS model_id,COALESCE(il.invoice_title,NULLIF(m.title_ro,''),m.shopify_title) AS title_ro,
+    m.title_hu,m.description_ro,m.shopify_title,m.material,m.product_type,
+    br.name AS brand_name,br.code AS brand_code,
+    c.code AS category_code,c.name_ro AS category_name_ro,c.name_hu AS category_name_hu,
+    subc.code AS subcategory_code,subc.name_ro AS subcategory_name_ro,subc.name_hu AS subcategory_name_hu,
+    COALESCE(NULLIF(v.attributes->>'manualProductCode',''),NULLIF(sc.supplier_product_code,''),NULLIF(v.attributes->>'legacyProductCode','')) AS supplier_product_code,
+    COALESCE(st.total_qty,0) AS total_qty,COALESCE(st.available_qty,0) AS available_qty
+  FROM receipt r LEFT JOIN invoice_lines il ON true
+  LEFT JOIN aif_product_variants v ON v.id=il.variant_id
+  LEFT JOIN aif_product_models m ON m.id=v.model_id
+  LEFT JOIN aif_brands br ON br.id=m.brand_id
+  LEFT JOIN aif_categories c ON c.id=m.category_id
+  LEFT JOIN aif_categories subc ON subc.id=m.subcategory_id
+  LEFT JOIN stock_totals st ON st.variant_id=v.id
+  LEFT JOIN LATERAL (
+    SELECT supplier_product_code FROM aif_variant_supplier_codes
+    WHERE variant_id=v.id AND COALESCE(is_active,true)=true
+    ORDER BY updated_at DESC NULLS LAST,created_at DESC NULLS LAST,id DESC LIMIT 1
+  ) sc ON true ORDER BY il.first_row_id NULLS LAST,il.variant_id`;
+
+  function aifInvoiceLabelItemsResponse(rows) {
+    if (!rows.length) throw Object.assign(new Error('A receptió nem található.'),{statusCode:404});
+    const first=rows[0];
+    if (['cancelled','ignored'].includes(first.reception_status)) throw Object.assign(new Error('A receptió nem nyomtatható.'),{statusCode:409});
+    const items=[];
+    const seen=new Set();
+    for (const row of rows) {
+      if (row.line_count==null) continue;
+      const id=String(row.variant_id||'');
+      const qty=Number(row.invoice_qty);
+      if (String(row.reception_id)!==String(first.reception_id) || !id || seen.has(id) || String(row.found_variant_id||'')!==id || !row.found_model_id ||
+          Number(row.invalid_qty)!==0 || !Number.isSafeInteger(qty) || qty<=0 || qty>999 ||
+          row.variant_status==='archived' || row.model_status==='archived') {
+        throw Object.assign(new Error('A receptió egyik készletre vett sora nem ellenőrizhető (variáns vagy darabszám). A teljes címkelistát leállítottam.'),{statusCode:409});
+      }
+      seen.add(id);
+      const {reception_id,invoice_number,reception_status,invoice_qty,line_count,invalid_qty,found_variant_id,found_model_id,...product}=row;
+      items.push({...product,variant_id:id,selection_raw:{labelSource:'invoice',labelQty:qty,
+        receptionId:String(first.reception_id),invoiceKey:`reception:${first.reception_id}`,invoiceNumber:first.invoice_number}});
+    }
+    if (!items.length) throw Object.assign(new Error('Nincs készletre vett terméksor ezen a receptión.'),{statusCode:409});
+    return {ok:true,receptionId:String(first.reception_id),invoiceNumber:first.invoice_number,items,
+      totalQty:items.reduce((sum,row)=>sum+row.selection_raw.labelQty,0)};
+  }
+
+  router.get("/receptions/:id/label-items",requireAuthed,async (req,res)=>{
+    const id=text(req.params.id);
+    if (!isUuidText(id)) return res.status(400).json({error:'Érvénytelen receptióazonosító.'});
+    try {
+      const result=await aifBoundedCatalogSelect(pool,aifInvoiceLabelItemsSql,[id],10000);
+      return res.json(aifInvoiceLabelItemsResponse(result.rows));
+    } catch (error) {
+      if (error?.statusCode) return res.status(error.statusCode).json({error:error.message,code:'LABEL_RECEPTION_INVALID'});
+      console.error('AIF invoice label items failed',error?.code,error?.message);
+      return res.status(500).json({error:'A számla címkelistája nem ellenőrizhető.',code:'LABEL_RECEPTION_READ_FAILED'});
     }
   });
 
@@ -18597,6 +18707,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       // a másik gép friss kijelöléseit. Teljes cserét már csak kifejezett replace=true
       // kérés végezhet; a régi, jelöletlen kérés biztonságosan csak hozzáad/frissít.
       await lockSelectedVariantsOwner(client, ownerKey);
+      if (!replaceRequested) await aifAssertPendingLabelSources(client,ownerKey,rows.filter(row=>validIds.has(row.variantId)));
       if (replaceRequested) {
         await client.query(`DELETE FROM aif_user_selected_variants WHERE owner_key=$1`, [ownerKey]);
       }
@@ -18610,7 +18721,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            ON CONFLICT (owner_key, variant_id) DO UPDATE SET
              action=EXCLUDED.action,
              sort_order=EXCLUDED.sort_order,
-             raw=EXCLUDED.raw,
+             raw=COALESCE(aif_user_selected_variants.raw,'{}'::jsonb) || EXCLUDED.raw,
              updated_at=now()`,
           [ownerKey, row.variantId, row.action, index, JSON.stringify({ ...(row.selectionMeta || {}), source: "warehouse_ui" })]
         );
@@ -18622,6 +18733,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       res.json({ ...selectedVariantResponseFromRows(fresh.rows), saved, replaced: replaceRequested });
     } catch (e) {
       try { await client.query("ROLLBACK"); } catch {}
+      if (e?.code==='LABEL_SOURCE_CONFLICT') return res.status(409).json({error:e.message,code:e.code});
       console.error("AIF selected variants save failed", e);
       res.status(500).json({ error: "A kijelölt termékek mentése nem sikerült." });
     } finally {
@@ -18657,6 +18769,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         validIds = new Set(valid.rows.map((row) => String(row.id)));
       }
 
+      await aifAssertPendingLabelSources(client,ownerKey,rows.filter(row=>validIds.has(row.variantId)));
       const maxSort = await client.query(
         `SELECT COALESCE(max(sort_order), -1)::int AS max_sort
          FROM aif_user_selected_variants
@@ -18688,6 +18801,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       res.json({ ...selectedVariantResponseFromRows(fresh.rows), owner: ownerKey, added });
     } catch (e) {
       try { await client.query("ROLLBACK"); } catch {}
+      if (e?.code==='LABEL_SOURCE_CONFLICT') return res.status(409).json({error:e.message,code:e.code});
       console.error("AIF selected variants atomic add failed", e);
       res.status(500).json({ error: "A kijelölt termékek hozzáadása nem sikerült." });
     } finally {
@@ -18704,6 +18818,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       await ensureSelectedVariantsTable(client);
       await lockSelectedVariantsOwner(client, ownerKey);
 
+      await aifAssertPendingLabelSources(client,ownerKey,rows);
       let updated = 0;
       for (const row of rows) {
         const result = await client.query(
@@ -18722,6 +18837,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       res.json({ ...selectedVariantResponseFromRows(fresh.rows), owner: ownerKey, updated });
     } catch (e) {
       try { await client.query("ROLLBACK"); } catch {}
+      if (e?.code==='LABEL_SOURCE_CONFLICT') return res.status(409).json({error:e.message,code:e.code});
       console.error("AIF selected variants action update failed", e);
       res.status(500).json({ error: "A kijelölt termékek műveletének mentése nem sikerült." });
     } finally {
@@ -18738,6 +18854,15 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       await ensureSelectedVariantsTable(client);
       await lockSelectedVariantsOwner(client, ownerKey);
 
+      const expected=req.body?.expectedLabelItems;
+      if (expected !== undefined) {
+        const valid=Array.isArray(expected) && expected.length===ids.length && new Set(expected.map(x=>String(x?.variantId||''))).size===ids.length && expected.every(x=>ids.includes(String(x?.variantId||'')) && typeof x.updatedAt==='string');
+        if (!valid) throw Object.assign(new Error('Érvénytelen címkelista-visszaigazolás.'),{code:'LABEL_SELECTION_CHANGED'});
+        const locked=await client.query(`SELECT variant_id,action,updated_at,raw FROM aif_user_selected_variants WHERE owner_key=$1 AND variant_id=ANY($2::text[]) FOR UPDATE`,[ownerKey,ids]);
+        const current=new Map(locked.rows.map(row=>[String(row.variant_id),row]));
+        if (expected.some(x=>{const row=current.get(String(x.variantId));return !row || row.action!=='label' || new Date(row.updated_at).toISOString()!==x.updatedAt || aifPendingLabelScope(row.raw)!==x.scope || Number(row.raw?.labelQty ?? row.raw?.label_qty ?? 0)!==x.qty;}))
+          throw Object.assign(new Error('A közös címkelista időközben változott. Nem törlöm a másik munkamenet kijelöléseit.'),{code:'LABEL_SELECTION_CHANGED'});
+      }
       let removed = 0;
       if (ids.length) {
         const result = await client.query(
@@ -18753,6 +18878,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       res.json({ ...selectedVariantResponseFromRows(fresh.rows), owner: ownerKey, removed });
     } catch (e) {
       try { await client.query("ROLLBACK"); } catch {}
+      if (e?.code==='LABEL_SELECTION_CHANGED') return res.status(409).json({error:e.message,code:e.code});
       console.error("AIF selected variants atomic remove failed", e);
       res.status(500).json({ error: "A kijelölt termékek eltávolítása nem sikerült." });
     } finally {
