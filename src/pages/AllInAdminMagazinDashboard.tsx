@@ -2,6 +2,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -676,6 +677,38 @@ function huDateLabel(value?: string | null) {
   return `${parsed.year}. ${String(parsed.month).padStart(2, "0")}. ${String(parsed.day).padStart(2, "0")}.`;
 }
 
+// AIF_CALENDAR_VIEWPORT_V4_20261205
+// All coordinates are in viewport CSS pixels, not page coordinates. If neither
+// side fits, overlap the trigger rather than clip the month header or footer.
+function calendarPopupPosition(
+  anchor: { left: number; top: number; bottom: number },
+  viewport: { left: number; top: number; width: number; height: number },
+  naturalHeight: number,
+) {
+  const edgeX = Math.min(10, Math.max(0, (viewport.width - 1) / 2));
+  const edgeY = Math.min(10, Math.max(0, (viewport.height - 1) / 2));
+  const gap = 8;
+  const minLeft = viewport.left + edgeX;
+  const minTop = viewport.top + edgeY;
+  const maxRight = viewport.left + viewport.width - edgeX;
+  const maxBottom = viewport.top + viewport.height - edgeY;
+  const width = Math.max(1, Math.min(336, maxRight - minLeft));
+  const maxHeight = Math.max(1, maxBottom - minTop);
+  const height = Math.min(maxHeight, Math.max(1, naturalHeight));
+  const below = anchor.bottom + gap;
+  const above = anchor.top - gap - height;
+  const fitsBelow = below >= minTop && below + height <= maxBottom;
+  const fitsAbove = above >= minTop && above + height <= maxBottom;
+  const preferred = fitsBelow ? below : fitsAbove ? above
+    : maxBottom - below >= anchor.top - gap - minTop ? below : above;
+  return {
+    left: Math.max(minLeft, Math.min(anchor.left, maxRight - width)),
+    top: Math.max(minTop, Math.min(preferred, maxBottom - height)),
+    width,
+    maxHeight,
+  };
+}
+
 function HungarianDatePicker({
   value,
   onChange,
@@ -686,7 +719,7 @@ function HungarianDatePicker({
   ariaLabel: string;
 }) {
   const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<{ left: number; top?: number; bottom?: number; width: number } | null>(null);
+  const [position, setPosition] = useState<ReturnType<typeof calendarPopupPosition> | null>(null);
   const parsed = isoDateParts(value);
   const [viewYear, setViewYear] = useState(parsed?.year || new Date().getFullYear());
   const [viewMonth, setViewMonth] = useState((parsed?.month || new Date().getMonth() + 1) - 1);
@@ -698,20 +731,27 @@ function HungarianDatePicker({
   const updatePosition = useCallback(() => {
     if (!triggerRef.current) return;
     const rect = triggerRef.current.getBoundingClientRect();
-    const edge = 10;
-    const gap = 8;
-    const width = Math.min(336, window.innerWidth - edge * 2);
-    const left = Math.max(edge, Math.min(rect.left, window.innerWidth - width - edge));
-    const estimatedHeight = 382;
-    const roomBelow = window.innerHeight - rect.bottom - edge;
-    const roomAbove = rect.top - edge;
-    const openUpward = roomBelow < estimatedHeight && roomAbove > roomBelow;
-    if (openUpward) {
-      setPosition({ left, width, bottom: Math.max(edge, window.innerHeight - rect.top + gap) });
-    } else {
-      setPosition({ left, width, top: Math.max(edge, rect.bottom + gap) });
-    }
+    const vv = window.visualViewport;
+    const viewport = {
+      left: vv?.offsetLeft ?? 0,
+      top: vv?.offsetTop ?? 0,
+      width: vv?.width ?? (document.documentElement.clientWidth || window.innerWidth),
+      height: vv?.height ?? (document.documentElement.clientHeight || window.innerHeight),
+    };
+    const menu = menuRef.current;
+    // scrollHeight also includes content when the popup is height-limited.
+    const height = menu ? Math.max(menu.getBoundingClientRect().height,
+      menu.scrollHeight + Math.max(0, menu.offsetHeight - menu.clientHeight)) : 440;
+    const next = calendarPopupPosition(rect, viewport, height);
+    setPosition(current => current && current.left === next.left && current.top === next.top &&
+      current.width === next.width && current.maxHeight === next.maxHeight ? current : next);
   }, []);
+
+  // Measure the real portal after mount, before paint, and again if its
+  // month/year content or width changes (e.g. zoom, fonts or small screen).
+  useLayoutEffect(() => {
+    if (open && position) updatePosition();
+  }, [open, position?.width, position?.maxHeight, viewYear, viewMonth, updatePosition]);
 
   useEffect(() => {
     if (!open) return;
@@ -735,11 +775,19 @@ function HungarianDatePicker({
     window.addEventListener("keydown", escape, true);
     window.addEventListener("resize", reposition);
     window.addEventListener("scroll", reposition, true);
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", reposition);
+    vv?.addEventListener("scroll", reposition);
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(reposition) : null;
+    if (observer && menuRef.current) observer.observe(menuRef.current);
     return () => {
       document.removeEventListener("mousedown", outside, true);
       window.removeEventListener("keydown", escape, true);
       window.removeEventListener("resize", reposition);
       window.removeEventListener("scroll", reposition, true);
+      vv?.removeEventListener("resize", reposition);
+      vv?.removeEventListener("scroll", reposition);
+      observer?.disconnect();
     };
   }, [open, updatePosition, value]);
 
@@ -794,14 +842,14 @@ function HungarianDatePicker({
           ref={menuRef}
           role="dialog"
           aria-label={`${ariaLabel} naptár`}
-          className="overflow-hidden rounded-[20px] border border-[#8ce7e2]/42 bg-[#202c3d]/[0.995] p-3 text-white shadow-[0_30px_80px_rgba(2,6,23,0.76)] backdrop-blur-xl"
+          className="box-border overflow-x-hidden overflow-y-auto overscroll-contain rounded-[20px] border border-[#8ce7e2]/42 bg-[#202c3d]/[0.995] p-3 text-white shadow-[0_30px_80px_rgba(2,6,23,0.76)] backdrop-blur-xl"
           style={{
             position: "fixed",
             zIndex: 940,
             left: position.left,
             width: position.width,
             top: position.top,
-            bottom: position.bottom,
+            maxHeight: position.maxHeight,
           }}
         >
           <div className="flex items-center justify-between gap-3 rounded-xl border border-white/8 bg-[#29374b] px-2 py-2">
@@ -1641,28 +1689,34 @@ function groupText(value: unknown) {
 function groupKey(value: unknown) {
   return groupText(value).toLocaleLowerCase("hu-HU");
 }
-// A stable code remains the primary identity. Different codes can share a
-// model group only when their visible metadata consistently identifies the
-// exact same model within the same brand and subcategory. No fuzzy matching.
+// AIF_PRODUCT_MODEL_ALIASES_V4_20261205: collect evidence for each stable code.
+// A missing snapshot title/category is not conflicting evidence. A unique
+// shared model is enough to link old and new codes; two competing shared
+// models are ambiguous and cannot bridge unrelated model groups.
+function modelText(value: unknown) {
+  return groupText(value).normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\s+/g, " ").trim();
+}
+function modelKeyPart(value: unknown) {
+  return modelText(value).toLocaleLowerCase("hu-HU");
+}
 function filteredProductIdentity(sale: AifAdminShopRecentSale, index: number) {
   const code = groupText(sale.productCode);
   const variant = groupText(sale.variantId);
   const barcode = groupText(sale.barcode);
   return JSON.stringify([
-    "identity", groupKey(sale.brandName), code ? "code" : variant ? "variant" : barcode ? "barcode" : "row",
-    groupKey(code || variant || barcode || sale.lineId || sale.id || `unknown-${index}`),
+    "identity", modelKeyPart(sale.brandName), code ? "code" : variant ? "variant" : barcode ? "barcode" : "row",
+    modelKeyPart(code || variant || barcode || sale.lineId || sale.id || `unknown-${index}`),
   ]);
 }
 function filteredProductModelKey(sale: AifAdminShopRecentSale) {
-  const normalize = (value: unknown) => groupKey(value).normalize("NFC").replace(/\s+/g, " ");
-  const brand = normalize(sale.brandName);
-  const category = normalize(sale.subcategoryName);
-  const name = normalize(sale.productTitle);
+  const brand = modelKeyPart(sale.brandName);
+  const category = modelKeyPart(sale.subcategoryName);
+  const name = modelKeyPart(sale.productTitle);
   if (!groupText(sale.productCode) || !brand || !category || !name ||
     ["ismeretlen", "ismeretlen márka", "nincs márka", "-", "–"].includes(brand) ||
     ["ismeretlen", "nincs alkategória", "-", "–"].includes(category) ||
     ["ismeretlen", "ismeretlen termék", "nincs mentett termék", "termék", "-", "–"].includes(name) ||
-    name === normalize(sale.productCode)) return null;
+    name === modelKeyPart(sale.productCode)) return null;
   return JSON.stringify(["model", brand, category, name]);
 }
 function groupCents(value: unknown) {
@@ -1686,17 +1740,48 @@ function groupFilteredEvents(sales: AifAdminShopRecentSale[], by: "product" | "c
   const visibleIssues = new Set(events.filter(sale => !isPaymentSettlement(sale) &&
     String(sale.recordType || "sale") === "sale" && sale.status === "completed")
     .map(sale => groupText(sale.lineId || sale.id)).filter(Boolean));
-  // Resolve aliases before processing any payments so the credit-line identity
-  // and all previous accounting rules remain exactly as before. A code with
-  // conflicting titles/categories is kept as a code group, not used as a bridge.
-  const modelByIdentity = new Map<string, string | null>();
+  // Resolve all identities first; keep monetary/credit logic below unchanged.
+  const modelByIdentity = new Map<string, string>();
+  const titleByModel = new Map<string, string>();
+  const modelsByIdentity = new Map<string, Set<string>>();
+  const identitiesByModel = new Map<string, Set<string>>();
   const identities = by === "product" ? events.map(filteredProductIdentity) : [];
-  if (by === "product") events.forEach((sale, index) => {
-    const identity = identities[index];
-    const model = filteredProductModelKey(sale);
-    if (!modelByIdentity.has(identity)) modelByIdentity.set(identity, model);
-    else if (modelByIdentity.get(identity) !== model) modelByIdentity.set(identity, null);
-  });
+  if (by === "product") {
+    events.forEach((sale, index) => {
+      const identity = identities[index];
+      const model = filteredProductModelKey(sale);
+      // Incomplete historical metadata cannot invalidate the good snapshots.
+      if (!model) return;
+      if (!titleByModel.has(model)) titleByModel.set(model, modelText(sale.productTitle));
+      const candidates = modelsByIdentity.get(identity) || new Set<string>();
+      candidates.add(model);
+      modelsByIdentity.set(identity, candidates);
+      const codes = identitiesByModel.get(model) || new Set<string>();
+      codes.add(identity);
+      identitiesByModel.set(model, codes);
+    });
+    for (const [identity, candidates] of modelsByIdentity) {
+      const shared = [...candidates].filter(model => (identitiesByModel.get(model)?.size || 0) > 1);
+      // Example: one old code has GRAMMY + a stale historical title, while
+      // the new code has GRAMMY. The common exact model wins for both codes.
+      // Never use a code that matches TWO different shared models as a bridge.
+      // Two historical names can be equivalent aliases if they identify
+      // exactly the same set of stable codes. Resolve those deterministically,
+      // without joining codes through competing, different sets of models.
+      const sameMembers = shared.length > 1 && shared.every(model => {
+        const members = identitiesByModel.get(model)!;
+        const first = identitiesByModel.get(shared[0])!;
+        return members.size === first.size && [...members].every(member => first.has(member));
+      });
+      const resolved = shared.length === 1 ? shared[0]
+        : sameMembers ? [...shared].sort((a, b) => {
+          const an = titleByModel.get(a) || "", bn = titleByModel.get(b) || "";
+          return an.length - bn.length || a.localeCompare(b, "hu");
+        })[0]
+        : candidates.size === 1 ? [...candidates][0] : null;
+      if (resolved) modelByIdentity.set(identity, resolved);
+    }
+  }
   const groups = new Map<string, FilteredGroup>();
   const credits = new Map<string, { group: FilteredGroup; cents: number; target: number; qty: number; valid: boolean; count: number }>();
   for (const [index, sale] of events.entries()) {
@@ -1708,7 +1793,8 @@ function groupFilteredEvents(sales: AifAdminShopRecentSale[], by: "product" | "c
     const key = by === "category" ? groupKey(category) : (modelByIdentity.get(identities[index]) || identities[index]);
     let group = groups.get(key);
     if (!group) {
-      group = { key, name: by === "category" ? category : name,
+      const modelName = by === "product" ? titleByModel.get(key) : undefined;
+      group = { key, name: by === "category" ? category : modelName || name,
         filterValue: by === "category" ? category : code || barcode || (name === "Nincs mentett termék" ? "" : name),
         code: by === "product" ? code : "", brands: [], categories: [], productCodes: [],
         cents: 0, qty: 0, creditQty: 0, settledQty: 0, paymentCents: 0,
@@ -1716,7 +1802,7 @@ function groupFilteredEvents(sales: AifAdminShopRecentSale[], by: "product" | "c
         returnCents: 0, returnQty: 0, exchangeQty: 0, invalidCount: 0, warning: false };
       groups.set(key, group);
     }
-    if (by === "product" && code && !group.productCodes.some(value => groupKey(value) === groupKey(code))) {
+    if (by === "product" && code && !group.productCodes.some(value => modelKeyPart(value) === modelKeyPart(code))) {
       group.productCodes.push(code);
       // A name search retains both the old and new codes, unlike a code-only search.
       if (group.productCodes.length > 1) group.filterValue = group.name;
