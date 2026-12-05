@@ -118,7 +118,7 @@ export default function createAifShopReservationsRouter({
 
   function paymentMethod(value) {
     const method = normCode(value || "cash");
-    return ["cash", "card", "bank_transfer", "credit"].includes(method) ? method : "";
+    return ["cash", "card", "bank_transfer", "credit", "cash_card"].includes(method) ? method : "";
   }
 
   // AIF_RESERVATION_DISCOUNT_V1: read the original reservation price, never a client-supplied selling price.
@@ -199,6 +199,27 @@ export default function createAifShopReservationsRouter({
     }
     return { byId, subtotal: gross / 100, total: net / 100, discountTotal: (gross - net) / 100,
       extraDiscountAmount: extra / 100, percentDiscountTotal: (gross - net - extra) / 100 };
+  }
+
+  // AIF_RESERVATION_CASH_CARD_V2. Store two real payment rows, never a cash_card row.
+  function reservationCashCardPayment(method, split, total) {
+    if (method !== "cash_card") {
+      if (split != null) throw reservationPricingError("Vegyes fizetési bontás csak készpénz + bankkártya esetén adható meg.", "reservation_split_invalid");
+      return null;
+    }
+    if (!split || typeof split !== "object" || Array.isArray(split) || typeof split.cash !== "number" || typeof split.card !== "number") {
+      throw reservationPricingError("A készpénz és a bankkártya összegét is add meg.", "reservation_split_invalid");
+    }
+    const cash = reservationMoneyCents(split.cash, "Készpénz");
+    const card = reservationMoneyCents(split.card, "Bankkártya");
+    if (cash <= 0 || card <= 0 || !Number.isSafeInteger(cash + card) || cash + card > reservationMaxCents ||
+        (total !== undefined && cash + card !== reservationMoneyCents(total, "Fizetendő"))) {
+      throw reservationPricingError("Mindkét fizetési rész legyen pozitív, és az összegük egyezzen a kedvezményes végösszeggel.", "reservation_split_invalid");
+    }
+    return { cash: cash / 100, card: card / 100 };
+  }
+  function reservationSplitMatches(a, b) {
+    return !!a && !!b && Number(a.cash) === b.cash && Number(a.card) === b.card;
   }
 
   async function allocateReservationNumber(client, location) {
@@ -551,6 +572,16 @@ export default function createAifShopReservationsRouter({
       return res.status(400).json({ error: "A kedvezményes átvételhez frissítsd a felületet.", code: "reservation_pricing_version" });
     }
 
+    if (!pricedRoute && (method === "cash_card" || body.cashCardPayment != null)) {
+      return res.status(400).json({ error: "A vegyes fizetéshez frissítsd a felületet.", code: "reservation_pricing_version" });
+    }
+    let cashCardPayment;
+    try {
+      cashCardPayment = reservationCashCardPayment(method, body.cashCardPayment);
+    } catch (error) {
+      return res.status(error.statusCode || 400).json({ error: error.message, code: error.code || null });
+    }
+
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -568,6 +599,8 @@ export default function createAifShopReservationsRouter({
         if (!previous || previous.status !== "completed" || String(previous.location_id) !== String(location.id) ||
             String(previous.raw?.reservationId || "") !== id || previous.raw?.paymentMethod !== method ||
             Boolean(previousPricing) !== pricedRoute ||
+            (cashCardPayment && (!reservationSplitMatches(previous.raw?.cashCardPayment, cashCardPayment) ||
+              !reservationSplitMatches(previous.cash_card_payment, cashCardPayment))) ||
             (body.customerId && String(previous.customer_id || "") !== String(body.customerId)) ||
             (pricedRoute && JSON.stringify(previousPricing?.lines?.map(x => [x.lineId,x.quantity,x.expectedListPrice,x.mode,x.value]).sort()) !==
               JSON.stringify(pricing.lines?.map(x => [x.lineId,x.quantity,x.expectedListPrice,x.mode,x.value]).sort())) ||
@@ -589,6 +622,8 @@ export default function createAifShopReservationsRouter({
 
       const plan = reservationPricePlan(linesResult.rows, pricing);
       const { subtotal, total, discountTotal, extraDiscountAmount, percentDiscountTotal } = plan;
+      // The locked reservation snapshots determine the total, not the browser.
+      cashCardPayment = reservationCashCardPayment(method, cashCardPayment, total);
       const isCredit = method === "credit";
       if (pricedRoute && isCredit && total === 0) throw reservationPricingError("0 RON-os eladást ne hitelre rögzíts. Válassz másik fizetési módot.");
       const requestedCustomerId = text(body.customerId || body.customer_id);
@@ -655,6 +690,7 @@ export default function createAifShopReservationsRouter({
           saleCustomerName, saleCustomerPhone, text(body.note) || reservation.note || null, idempotencyKey,
           JSON.stringify({ source: "shop_reservation", reservationId: String(reservation.id), reservationNumber: reservation.reservation_number,
             reservedBy: reservation.created_by, attributedTo: saleActor, fulfilledBy: cashier, paymentMethod: method, customerId: saleCustomerId || null,
+            ...(cashCardPayment ? { cashCardPayment, cashCollected: total } : {}),
             percentDiscountTotal, extraDiscountAmount, discountTotal, ...(pricedRoute ? { reservationDiscountRequest: pricing } : {}) })],
       );
       const sale = saleInsert.rows[0];
@@ -699,7 +735,18 @@ export default function createAifShopReservationsRouter({
         if (!logged) throw Object.assign(new Error("A félretett termék eladási készletmozgása nem naplózható."), { statusCode: 500 });
       }
 
-      if (total > 0 && !isCredit) {
+      if (cashCardPayment) {
+        // Same markers and physical payment methods as normal POS. Both writes
+        // participate in the sale / stock / reservation transaction.
+        for (const tender of ["cash", "card"]) {
+          await client.query(
+            `INSERT INTO aif_shop_sale_payments (sale_id,method,amount,paid_at,actor,note,raw)
+             VALUES ($1,$2,$3,now(),$4,$5,$6::jsonb)`,
+            [sale.id, tender, cashCardPayment[tender], cashier, `Félretett termék átvétele • ${reservation.reservation_number}`,
+              JSON.stringify({ reservationId: String(reservation.id), saleAttributedTo: saleActor, cashier, cashCardPayment: true, paidNow: true, isCredit: false })],
+          );
+        }
+      } else if (total > 0 && !isCredit) {
         await client.query(
           `INSERT INTO aif_shop_sale_payments (sale_id,method,amount,paid_at,actor,note,raw)
            VALUES ($1,$2,$3,now(),$4,$5,$6::jsonb)`,
@@ -709,18 +756,23 @@ export default function createAifShopReservationsRouter({
       await client.query(
         `INSERT INTO aif_shop_sale_events (sale_id,event_type,actor,note,payload)
          VALUES ($1,'completed',$2,$3,$4::jsonb)`,
-        [sale.id, saleActor, text(body.note) || reservation.note || null, JSON.stringify({ reservationId: String(reservation.id), reservationNumber: reservation.reservation_number, reservedBy: reservation.created_by, fulfilledBy: cashier, paymentMethod: method, subtotal, discountTotal, extraDiscountAmount, total, itemCount: totalQty })],
+        [sale.id, saleActor, text(body.note) || reservation.note || null, JSON.stringify({ reservationId: String(reservation.id), reservationNumber: reservation.reservation_number, reservedBy: reservation.created_by, fulfilledBy: cashier, paymentMethod: method, ...(cashCardPayment ? { cashCardPayment } : {}), subtotal, discountTotal, extraDiscountAmount, total, itemCount: totalQty })],
       );
       await client.query(
         `UPDATE aif_shop_reservations SET status='fulfilled',fulfilled_by=$2,fulfilled_sale_id=$3,fulfilled_at=now(),updated_at=now(),
            raw=COALESCE(raw,'{}'::jsonb) || $4::jsonb WHERE id=$1`,
-        [reservation.id, cashier, sale.id, JSON.stringify({ fulfillmentPricing: { version: 1, subtotal, discountTotal, extraDiscountAmount, total } })],
+        [reservation.id, cashier, sale.id, JSON.stringify({ fulfillmentPricing: { version: 1, subtotal, discountTotal, extraDiscountAmount, total, ...(cashCardPayment ? { cashCardPayment } : {}) } })],
       );
       await client.query(
         `INSERT INTO aif_shop_reservation_events (reservation_id,event_type,actor,payload) VALUES ($1,'fulfilled',$2,$3::jsonb)`,
-        [reservation.id, cashier, JSON.stringify({ saleId: String(sale.id), saleNumber, saleAttributedTo: saleActor, reservedBy: reservation.created_by, paymentMethod: method, customerId: saleCustomerId || null, subtotal, discountTotal, extraDiscountAmount, total })],
+        [reservation.id, cashier, JSON.stringify({ saleId: String(sale.id), saleNumber, saleAttributedTo: saleActor, reservedBy: reservation.created_by, paymentMethod: method, ...(cashCardPayment ? { cashCardPayment } : {}), customerId: saleCustomerId || null, subtotal, discountTotal, extraDiscountAmount, total })],
       );
       const completed = await aifLoadShopSaleResult(client, sale.id);
+      // Verify the same persisted payment aggregation used by the normal POS
+      // response. A missing/mismatched split must roll back, not look successful.
+      if (cashCardPayment && !reservationSplitMatches(completed?.cash_card_payment, cashCardPayment)) {
+        throw reservationPricingError("A mentett fizetési bontás nem egyezik. Az eladás nem került rögzítésre.", "reservation_split_persist_failed", 500);
+      }
       await client.query("COMMIT");
       res.json({ ...aifShopSaleResponse(completed, location, false), reservationId: String(reservation.id), reservationNumber: reservation.reservation_number, reservedBy: reservation.created_by, attributedTo: saleActor, fulfilledBy: cashier, ...(pricedRoute ? { discountPricingVersion: 1 } : {}) });
     } catch (error) {
