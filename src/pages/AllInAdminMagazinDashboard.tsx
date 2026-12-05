@@ -1622,25 +1622,159 @@ function hasProductDrilldown(filters: {
     filters.brand, filters.category, filters.snCod, filters.search].some(value => Boolean(value.trim()));
 }
 
-// A payment event is not a new sale. A replacement value is not the exchange's
-// cash difference. Display the corresponding visible row value with its own label.
-function filteredProductEventValue(sale: AifAdminShopRecentSale) {
-  if (isPaymentSettlement(sale)) return {
-    amount: numberValue(settlementInfo(sale).settlementAmount),
-    label: settlementInfo(sale).settlementApproximate ? "Becsült befizetés" : "Hitelbefizetés",
-    tone: "text-[#cfe5ff]",
-  };
-  if (isReturnOnly(sale)) return { amount: numberValue(sale.lineTotal), label: "Visszahozott érték", tone: "text-amber-100" };
-  if (sale.recordType === "exchange" || sale.saleType === "exchange") return {
-    amount: numberValue(sale.lineTotal), label: "Csere · elvitt érték", tone: "text-[#d7fffd]",
-  };
-  if (sale.status === "cancelled" || sale.status === "refunded") return {
-    amount: numberValue(sale.lineTotal), label: saleStatusLabel(sale.status), tone: "text-amber-100",
-  };
-  if (sale.dailyCategory === "credit" || sale.saleType === "credit") return {
-    amount: numberValue(sale.lineTotal), label: "Hiteles elvitel · tételérték", tone: "text-rose-100",
-  };
-  return { amount: numberValue(sale.lineTotal), label: "", tone: "text-white" };
+// AIF_GROUPED_FILTERED_CARDS_V2_20261205
+// All drill-down cards use the exact same visible event rows, not independent
+// ranking queries. A payment is not automatically an additional physical sale.
+type FilteredGroup = {
+  key: string; name: string; filterValue: string; code: string;
+  brands: string[]; categories: string[];
+  cents: number; qty: number; creditQty: number; settledQty: number;
+  paymentCents: number; includedPaymentCents: number; paymentCount: number;
+  unverifiedPaymentCount: number; returnCents: number; returnQty: number;
+  exchangeQty: number; invalidCount: number; warning: boolean;
+};
+
+function groupText(value: unknown) {
+  return String(value ?? "").trim();
+}
+function groupKey(value: unknown) {
+  return groupText(value).toLocaleLowerCase("hu-HU");
+}
+function groupCents(value: unknown) {
+  return Math.round(numberValue(value) * 100);
+}
+function groupedSettlementSource(sale: AifAdminShopRecentSale) {
+  // The backend uses payment:<payment id>:<original sale line id>.
+  const match = groupText(sale.lineId || sale.id).match(/^payment:[^:]+:([^:]+)$/);
+  return match?.[1] || "";
+}
+function groupFilteredEvents(sales: AifAdminShopRecentSale[], by: "product" | "category") {
+  const events: AifAdminShopRecentSale[] = [];
+  const seen = new Set<string>();
+  for (const sale of sales) {
+    const id = groupText(sale.lineId || sale.id);
+    const key = `${sale.recordType || "sale"}:${id}`;
+    if (id && seen.has(key)) continue;
+    if (id) seen.add(key);
+    events.push(sale);
+  }
+  const visibleIssues = new Set(events.filter(sale => !isPaymentSettlement(sale) &&
+    String(sale.recordType || "sale") === "sale" && sale.status === "completed")
+    .map(sale => groupText(sale.lineId || sale.id)).filter(Boolean));
+  const groups = new Map<string, FilteredGroup>();
+  const credits = new Map<string, { group: FilteredGroup; cents: number; target: number; qty: number; valid: boolean; count: number }>();
+  for (const sale of events) {
+    const code = groupText(sale.productCode);
+    const brand = groupText(sale.brandName);
+    const category = groupText(sale.subcategoryName) || "Nincs alkategória";
+    const name = groupText(sale.productTitle) || code || "Nincs mentett termék";
+    const variant = groupText(sale.variantId);
+    const barcode = groupText(sale.barcode);
+    // Product codes identify the model, not the size/color. Guard against
+    // unrelated brands reusing a code. Missing codes do not merge by title.
+    const key = by === "category" ? groupKey(category) : JSON.stringify([
+      groupKey(brand), code ? "code" : variant ? "variant" : barcode ? "barcode" : "row",
+      groupKey(code || variant || barcode || sale.lineId || sale.id || `unknown-${groups.size}`),
+    ]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, name: by === "category" ? category : name,
+        filterValue: by === "category" ? category : code || barcode || (name === "Nincs mentett termék" ? "" : name),
+        code: by === "product" ? code : "", brands: [], categories: [],
+        cents: 0, qty: 0, creditQty: 0, settledQty: 0, paymentCents: 0,
+        includedPaymentCents: 0, paymentCount: 0, unverifiedPaymentCount: 0,
+        returnCents: 0, returnQty: 0, exchangeQty: 0, invalidCount: 0, warning: false };
+      groups.set(key, group);
+    }
+    if (brand && !group.brands.some(value => groupKey(value) === groupKey(brand))) group.brands.push(brand);
+    if (!group.categories.some(value => groupKey(value) === groupKey(category))) group.categories.push(category);
+    group.warning ||= sale.historyComplete === false;
+    const qty = Math.max(0, numberValue(sale.quantity));
+    const cents = groupCents(sale.lineTotal);
+    if (isPaymentSettlement(sale)) {
+      const meta = settlementInfo(sale);
+      const payment = groupCents(meta.settlementAmount);
+      const source = groupedSettlementSource(sale);
+      group.paymentCount += 1;
+      group.paymentCents += payment;
+      // If the original credit issue is visible, its full value and quantity
+      // already include this payment. Show the payment as a separate detail.
+      if (source && visibleIssues.has(source)) {
+        group.includedPaymentCents += payment;
+        continue;
+      }
+      group.cents += payment;
+      if (!source || meta.settlementApproximate || sale.historyComplete === false || payment <= 0 || cents <= 0 || qty <= 0) {
+        group.unverifiedPaymentCount += 1;
+        continue;
+      }
+      const entry = credits.get(source);
+      if (entry) {
+        entry.valid &&= entry.group === group && entry.target === cents && entry.qty === qty;
+        entry.cents += payment;
+        entry.count += 1;
+      } else {
+        credits.set(source, { group, cents: payment, target: cents, qty, valid: true, count: 1 });
+      }
+      continue;
+    }
+    if (sale.status === "cancelled" || sale.status === "refunded") {
+      group.invalidCount += 1;
+      continue;
+    }
+    if (isReturnOnly(sale)) {
+      group.returnQty += qty;
+      group.returnCents += Math.abs(cents);
+      // Only a return-only row exposes its own returned product. A swap's
+      // hidden source product cannot be reconstructed from the visible list.
+      group.cents -= Math.abs(cents);
+      continue;
+    }
+    if (sale.status !== "completed") { group.invalidCount += 1; continue; }
+    group.cents += cents;
+    group.qty += qty;
+    if (sale.dailyCategory === "credit" || sale.saleType === "credit") group.creditQty += qty;
+    if (sale.recordType === "exchange" || sale.saleType === "exchange") group.exchangeQty += qty;
+  }
+  // Count a settled credit line once ONLY when the exact payments visible in
+  // the current scope cover its full line value. A partial/legacy payment or
+  // a final instalment with earlier payments outside the scope is not proof.
+  for (const entry of credits.values()) {
+    if (entry.valid && entry.cents === entry.target) {
+      entry.group.qty += entry.qty;
+      entry.group.settledQty += entry.qty;
+    } else entry.group.unverifiedPaymentCount += entry.count;
+  }
+  return Array.from(groups.values()).sort((a,b) => b.cents-a.cents || b.qty-a.qty || a.name.localeCompare(b.name,"hu"));
+}
+
+function FilteredGroupRow({ group, categoryRow = false, active, onSelect }: {
+  group: FilteredGroup; categoryRow?: boolean; active: boolean; onSelect: (value: string) => void;
+}) {
+  const details = categoryRow ? "" : [...group.brands, ...group.categories, group.code].filter(Boolean).join(" · ");
+  const content = <>
+    <div className="flex min-w-0 items-start justify-between gap-2 text-xs">
+      <span className="min-w-0 break-words leading-relaxed text-white/90" title={group.name}>{group.name}</span>
+      <span className="shrink-0 whitespace-nowrap tabular-nums text-[#d7fffd]">{money(group.cents / 100)}</span>
+    </div>
+    <div className="mt-1 flex min-w-0 items-start justify-between gap-2 text-[10px] leading-snug text-white/50">
+      <span className="min-w-0 break-words">{details}</span>
+      <span className="shrink-0 text-right tabular-nums text-[#d7fffd]/85">{integer(group.qty)} db</span>
+    </div>
+    {(group.paymentCount > 0 || group.creditQty > 0 || group.returnQty > 0 || group.exchangeQty > 0 || group.invalidCount > 0 || group.warning) ?
+      <div className="mt-2 space-y-0.5 border-t border-white/[0.07] pt-1.5 text-[10px] leading-relaxed text-white/55">
+        {group.creditQty > 0 ? <p>Hiteles elvitel: {integer(group.creditQty)} db</p> : null}
+        {group.paymentCount > 0 ? <p className="text-[#cfe5ff]/85">Hitelbefizetés: {money(group.paymentCents/100)}{group.settledQty > 0 ? ` · ebből ${integer(group.settledQty)} db igazoltan rendezve` : ""}{group.includedPaymentCents > 0 ? ` · már a tételértékben: ${money(group.includedPaymentCents/100)}` : ""}</p> : null}
+        {group.unverifiedPaymentCount > 0 ? <p>{integer(group.unverifiedPaymentCount)} befizetés · külön darabszám nem igazolható</p> : null}
+        {group.exchangeQty > 0 ? <p>Csere: {integer(group.exchangeQty)} db elvitt termék</p> : null}
+        {group.returnQty > 0 ? <p className="text-amber-100/85">Visszáru: {integer(group.returnQty)} db · −{money(group.returnCents/100)}</p> : null}
+        {group.invalidCount > 0 ? <p className="text-amber-100/85">{integer(group.invalidCount)} nem lezárt / törölt / visszatérített sor (nem összesítve)</p> : null}
+        {group.warning ? <p className="text-amber-100">Történeti adat ellenőrzendő</p> : null}
+      </div> : null}
+  </>;
+  const className = `block w-full min-w-0 rounded-lg border px-2.5 py-2.5 text-left ${active ? "border-[#63d8d3]/60 bg-[#2a8d8b]/20" : "border-white/10 bg-[#293548]/65"}`;
+  return group.filterValue ? <button type="button" aria-pressed={active} onClick={() => onSelect(group.filterValue)} className={`${className} transition hover:border-[#63d8d3]/35 hover:bg-white/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#63d8d3]`}>{content}</button>
+    : <div className={className}>{content}</div>;
 }
 
 function FilteredProductsCard({ sales, brand, category, search, pending, unavailable, capped, onSelect, onClear }: {
@@ -1649,12 +1783,13 @@ function FilteredProductsCard({ sales, brand, category, search, pending, unavail
   pending: boolean; unavailable: boolean; capped: boolean;
   onSelect: (name: string) => void; onClear: () => void;
 }) {
+  const groups = useMemo(() => groupFilteredEvents(sales, "product"), [sales]);
   const context = [brand, category].filter(Boolean).join(" · ");
   return (
     <section className={`${card} min-w-0 p-4`} aria-label="Szűrt termékek" aria-busy={pending}>
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[9px] uppercase tracking-[0.14em] text-white/42">Eseménynapló · szűrt tételek</p>
+          <p className="text-[9px] uppercase tracking-[0.14em] text-white/42">Eseménynapló · termékkód szerint összevonva</p>
           <h3 className="mt-1 text-base text-white">Szűrt termékek</h3>
         </div>
         <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#7bd7d4]/22 bg-[#2a8d8b]/12 text-[#bff8f5]">
@@ -1663,40 +1798,50 @@ function FilteredProductsCard({ sales, brand, category, search, pending, unavail
       </div>
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
         {context ? <span className="min-w-0 truncate text-[#bff8f5]" title={context}>{context}</span> : <span className="text-white/50">A napló aktuális találatai</span>}
-        {!pending && !unavailable ? <span className="shrink-0 rounded-lg border border-[#7bd7d4]/22 bg-[#2a8d8b]/12 px-2 py-1 text-[10px] tabular-nums text-[#bff8f5]">{integer(sales.length)} sor</span> : null}
+        {!pending && !unavailable ? <span className="shrink-0 rounded-lg border border-[#7bd7d4]/22 bg-[#2a8d8b]/12 px-2 py-1 text-[10px] tabular-nums text-[#bff8f5]">{integer(groups.length)} termék</span> : null}
       </div>
       {search ? <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-[#2a8d8b]/20 px-2.5 py-2 text-xs text-[#bff8f5]">
-        <span className="min-w-0 truncate" title={search}>{search}</span>
+        <span className="min-w-0 truncate" title={search}>{groups.find(group => groupKey(group.filterValue) === groupKey(search))?.name || search}</span>
         <button type="button" onClick={onClear} aria-label="Termékkeresés törlése" className="shrink-0 rounded-md p-1 hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#63d8d3]"><X size={14} /></button>
       </div> : null}
       {pending ? <div role="status" className="mt-4 flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-8 text-xs text-white/55"><Loader2 size={16} className="animate-spin text-[#8ee6e2]" /> Szűrt termékek betöltése…</div>
       : unavailable ? <div role="status" className="mt-4 rounded-xl border border-white/12 px-3 py-8 text-center text-xs text-white/55">A szűrt terméklista nem tölthető be.</div>
-      : sales.length ? <div className="mt-3 max-h-[440px] space-y-1.5 overflow-y-auto pr-1" aria-label="Az eseménynapló terméksorai">
-        {sales.map((sale, index) => {
-          const name = String(sale.productTitle || sale.productCode || "Nincs mentett termék").trim();
-          const filterName = String(sale.productTitle || sale.productCode || "").trim();
-          const active = Boolean(filterName && search === filterName);
-          const event = filteredProductEventValue(sale);
-          const meta = [sale.brandName, sale.subcategoryName, sale.size].filter(Boolean).join(" · ");
-          const row = <>
-            <div className="flex min-w-0 items-start justify-between gap-2 text-xs">
-              <span className="min-w-0 break-words leading-relaxed text-white/90" title={name}>{name}</span>
-              <span className={`shrink-0 whitespace-nowrap tabular-nums ${event.tone}`}>{money(event.amount)}</span>
-            </div>
-            <div className="mt-1 flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] leading-snug text-white/45">
-              <span className="min-w-0 break-words">{meta || sale.barcode || sale.productCode || "–"}</span>
-              <span className="shrink-0 tabular-nums">{isPaymentSettlement(sale) ? event.label : `${integer(sale.quantity)} db${event.label ? ` · ${event.label}` : ""}`}</span>
-            </div>
-            {sale.historyComplete === false ? <p className="mt-1 text-[10px] text-amber-100">Történeti adat ellenőrzendő</p> : null}
-          </>;
-          const className = `block w-full min-w-0 rounded-lg border px-2.5 py-2.5 text-left ${active ? "border-[#63d8d3]/60 bg-[#2a8d8b]/20" : "border-white/10 bg-[#293548]/65"}`;
-          return filterName ? <button key={`${sale.recordType || "sale"}:${sale.lineId || sale.id}:${index}`} type="button" aria-pressed={active} onClick={() => onSelect(filterName)} className={`${className} transition hover:border-[#63d8d3]/35 hover:bg-white/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#63d8d3]`}>{row}</button>
-            : <div key={`${sale.recordType || "sale"}:${sale.lineId || sale.id}:${index}`} className={className}>{row}</div>;
-        })}
+      : groups.length ? <div className="mt-3 max-h-[440px] space-y-1.5 overflow-y-auto pr-1" aria-label="Termékkód szerint összevont tételek">
+        {groups.map(group => <FilteredGroupRow key={group.key} group={group} active={Boolean(search && groupKey(search) === groupKey(group.filterValue))} onSelect={onSelect} />)}
       </div> : <div className="mt-4 rounded-2xl border border-dashed border-white/14 bg-white/[0.03] px-4 py-8 text-center text-xs text-white/50">Nincs a szűrésnek megfelelő tétel.</div>}
-      {!pending && !unavailable && capped ? <p className="mt-2 text-[10px] leading-relaxed text-white/50">A lista a szervertől kapott, legfeljebb 500 eseménysor alapján jelenik meg. Szűkítsd az időszakot a további tételekhez.</p> : null}
+      {!pending && !unavailable && groups.some(group => group.exchangeQty > 0 || group.creditQty > 0 || group.returnQty > 0) ? <p className="mt-2 text-[10px] leading-relaxed text-white/50">A látható tételek és befizetések értéke; a csere elvitt értéke nem azonos a pénzügyi különbözettel.</p> : null}
+      {!pending && !unavailable && capped ? <p className="mt-2 text-[10px] leading-relaxed text-amber-100/85">Részösszeg: a szervertől kapott, legfeljebb 500 eseménysor alapján. Szűkítsd az időszakot.</p> : null}
     </section>
   );
+}
+
+function CategoryTotalsCard({ sales, ranking, filtered, selected, pending, unavailable, capped, onSelect, onClear }: {
+  sales: AifAdminShopRecentSale[]; ranking: AifAdminShopRankingItem[];
+  filtered: boolean; selected: string; pending: boolean; unavailable: boolean; capped: boolean;
+  onSelect: (name: string) => void; onClear: () => void;
+}) {
+  const groups = useMemo(() => groupFilteredEvents(sales, "category"), [sales]);
+  const rows: FilteredGroup[] = filtered ? groups : ranking.slice(0,7).map(item => ({
+    key: groupKey(item.name), name: item.name, filterValue: item.name, code: "", brands: [], categories: [],
+    cents: groupCents(item.revenue), qty: numberValue(item.qty), creditQty: 0, settledQty: 0,
+    paymentCents: 0, includedPaymentCents: 0, paymentCount: 0, unverifiedPaymentCount: 0,
+    returnCents: 0, returnQty: 0, exchangeQty: 0, invalidCount: 0, warning: false,
+  }));
+  return <section className={`${card} min-w-0 p-4`} aria-label="Alkategóriák" aria-busy={pending}>
+    <div className="flex items-center justify-between gap-3">
+      <div className="min-w-0"><p className="text-[9px] uppercase tracking-[0.14em] text-white/42">{filtered ? "Eseménynapló · szűrt összérték és darab" : "Forgalom és darab · rendezett hitelekkel"}</p><h3 className="mt-1 text-base text-white">{filtered ? "Szűrt alkategóriák" : "Alkategóriák"}</h3></div>
+      <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#7bd7d4]/22 bg-[#2a8d8b]/12 text-[#bff8f5]"><Layers3 size={17} /></span>
+    </div>
+    {selected ? <div className="mt-3 flex items-center justify-between gap-2 rounded-lg bg-[#2a8d8b]/20 px-2.5 py-2 text-xs text-[#bff8f5]">
+      <span className="truncate" title={selected}>{selected}</span>
+      <button type="button" onClick={onClear} aria-label="Alkategória-szűrő törlése" className="shrink-0 rounded-md p-1 hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#63d8d3]"><X size={14} /></button>
+    </div> : null}
+    {pending ? <div role="status" className="mt-4 flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-8 text-xs text-white/55"><Loader2 size={16} className="animate-spin text-[#8ee6e2]" /> Alkategóriák betöltése…</div>
+      : unavailable ? <p role="status" className="mt-4 py-8 text-center text-xs text-white/55">Az alkategóriák nem tölthetők be.</p>
+      : rows.length ? <div className="mt-3 max-h-[440px] space-y-1.5 overflow-y-auto pr-1">{rows.map(group => <FilteredGroupRow key={group.key} group={group} categoryRow active={Boolean(selected && groupKey(selected) === groupKey(group.name))} onSelect={onSelect} />)}</div>
+      : <div className="mt-4 rounded-2xl border border-dashed border-white/14 bg-white/[0.03] px-4 py-8 text-center text-xs text-white/50">Nincs a szűrésnek megfelelő alkategória.</div>}
+    {!pending && !unavailable && filtered && capped ? <p className="mt-2 text-[10px] leading-relaxed text-amber-100/85">Részösszeg: legfeljebb 500 eseménysor alapján.</p> : null}
+  </section>;
 }
 
 function PaymentDonut({
@@ -2973,16 +3118,15 @@ export default function AllInAdminMagazinDashboard({
             onSelect={(item) => applyInstantFilter({ brand: applied.brand === item.name ? "" : item.name })}
             onClear={() => applyInstantFilter({ brand: "" })}
           />
-          <RankingBars title="Alkategóriák" subtitle="Darab • rendezett hiteles termékekkel együtt" items={data?.categories || []} valueMode="qty" icon={Layers3}
-            filterLabel="Alkategória-szűrő" selectLabel="szűrés erre az alkategóriára"
-            selectedName={applied.category}
-            onSelect={(item) => applyInstantFilter({ category: applied.category === item.name ? "" : item.name })}
+          <CategoryTotalsCard sales={eventLogSales} ranking={data?.categories || []} filtered={productDrilldownActive}
+            selected={applied.category} pending={productCardPending} unavailable={!data} capped={(data?.recentSales?.length || 0) >= 500}
+            onSelect={(name) => applyInstantFilter({ category: groupKey(applied.category) === groupKey(name) ? "" : name })}
             onClear={() => applyInstantFilter({ category: "" })}
           />
           {productDrilldownActive ? (
             <FilteredProductsCard sales={eventLogSales} brand={applied.brand} category={applied.category} search={applied.search}
               pending={productCardPending} unavailable={!data} capped={(data?.recentSales?.length || 0) >= 500}
-              onSelect={(name) => applyInstantFilter({ search: applied.search === name ? "" : name })}
+              onSelect={(name) => applyInstantFilter({ search: groupKey(applied.search) === groupKey(name) ? "" : name })}
               onClear={() => applyInstantFilter({ search: "" })}
             />
           ) : (
