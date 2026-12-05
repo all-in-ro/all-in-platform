@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Clock3,
   CreditCard,
+  ChevronDown,
   History,
   Landmark,
   Loader2,
@@ -34,6 +35,7 @@ import {
   type AifShopReservation,
   type AifShopSaleCatalogItem,
   type AifShopSalePaymentMethod,
+  type AifCashCardPayment,
 } from "../lib/aif/api";
 
 type Props = {
@@ -75,11 +77,17 @@ function reservationDiscountPreview(item: AifShopReservation | null, drafts: Rec
   return { rows, valid, pricing, subtotal: gross / 100, total: net / 100, discount: (gross - net) / 100 };
 }
 
-const PAYMENT_OPTIONS: Array<{ method: AifShopSalePaymentMethod; label: string; icon: typeof Banknote }> = [
-  { method: "cash", label: "Készpénz", icon: Banknote },
-  { method: "card", label: "Bankkártya", icon: CreditCard },
-  { method: "bank_transfer", label: "Átutalás", icon: Landmark },
-  { method: "credit", label: "Utólag fizet", icon: Clock3 },
+const PAYMENT_OPTIONS: Array<{
+  method: AifShopSalePaymentMethod | "cash_card";
+  label: string;
+  description: string;
+  icon: typeof Banknote;
+}> = [
+  { method: "cash", label: "Készpénz", description: "Teljes összeg készpénzben", icon: Banknote },
+  { method: "card", label: "Bankkártya", description: "POS terminálos fizetés", icon: CreditCard },
+  { method: "cash_card", label: "Készpénz + Bankkártya", description: "Vegyes fizetés", icon: Banknote },
+  { method: "bank_transfer", label: "Átutalás", description: "Banki átutalással rendezve", icon: Landmark },
+  { method: "credit", label: "Utólag fizet", description: "Hitelként, vevőhöz kapcsolva", icon: Clock3 },
 ];
 
 function numberValue(value: unknown) {
@@ -131,6 +139,93 @@ function reservationCustomerName(item?: AifShopReservation | null) {
   return String(item?.customer?.name || "").trim() || "Név nélkül félretéve";
 }
 
+// AIF_CASH_CARD_PAYMENT_20261202
+// Separate the entered value from the calculated complement. No float addition
+// or independently rounded second amount can change the total.
+function splitInputBani(value: string) {
+  const raw = value.trim().replace(",", ".");
+  if (!/^\d+(?:\.\d{0,2})?$/.test(raw)) return null;
+  const [whole, fraction = ""] = raw.split(".");
+  const n = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+function validCashCardPayment(split: AifCashCardPayment | null, total: number) {
+  if (!split) return false;
+  const cash = splitInputBani(String(split.cash)), card = splitInputBani(String(split.card));
+  return cash !== null && card !== null && cash > 0 && card > 0 && cash + card === Math.round(total * 100);
+}
+function CashCardPaymentDialog({ total, initial, onConfirm, onClose }: {
+  total: number; initial: AifCashCardPayment | null;
+  onConfirm: (split: AifCashCardPayment) => void; onClose: () => void;
+}) {
+  const [edited, setEdited] = useState<"cash" | "card">("cash");
+  const [value, setValue] = useState(initial ? initial.cash.toFixed(2).replace(".", ",") : "");
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLFormElement | null>(null);
+  const totalBani = Math.round(total * 100);
+  const entered = splitInputBani(value);
+  const remaining = entered !== null && entered <= totalBani ? totalBani - entered : null;
+  const cash = edited === "cash" ? entered : remaining;
+  const card = edited === "card" ? entered : remaining;
+  const valid = cash !== null && card !== null && cash > 0 && card > 0 && cash + card === totalBani;
+  const amountText = (n: number | null) => n === null ? "" : (n / 100).toFixed(2).replace(".", ",");
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    inputRef.current?.focus(); inputRef.current?.select();
+    const trap = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || !dialogRef.current) return;
+      const nodes = Array.from(dialogRef.current.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'));
+      if (!nodes.length) return;
+      const first=nodes[0], last=nodes[nodes.length-1];
+      if (event.shiftKey && document.activeElement === first) {event.preventDefault(); last.focus();}
+      if (!event.shiftKey && document.activeElement === last) {event.preventDefault(); first.focus();}
+    };
+    window.addEventListener("keydown",trap,true);
+    return () => {window.removeEventListener("keydown",trap,true);document.body.style.overflow=overflow;before?.focus();};
+  }, []);
+  return createPortal(
+    <div className="fixed inset-0 z-[16000] flex items-center justify-center bg-[#111827]/80 p-4 backdrop-blur-md" onMouseDown={event=>{if(event.target===event.currentTarget)onClose();}}>
+      <form ref={dialogRef} role="dialog" aria-modal="true" aria-label="Vegyes fizetés" onSubmit={event=>{event.preventDefault();if(valid)onConfirm({cash:cash/100,card:card/100});}}
+        className="max-h-[92dvh] w-full max-w-[500px] overflow-y-auto rounded-[26px] border border-[#9be9e5]/45 bg-[#303a4c] text-white shadow-[0_35px_110px_rgba(0,0,0,0.65)]">
+        <header style={{ color: "#ffffff" }} className="flex items-center gap-3 border-b border-white/12 bg-gradient-to-r from-[#224e59] via-[#27656b] to-[#2a8d8b] px-5 py-4 !text-white [&_p]:!text-white [&_h2]:!text-white [&_span]:!text-white [&_button]:!text-white [&_svg]:!text-white">
+          <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center gap-0.5 rounded-xl border border-white/25 bg-black/10 !text-white"><Banknote size={16}/><CreditCard size={16}/></span>
+          <div className="min-w-0 flex-1"><p className="text-[9px] uppercase tracking-[0.16em] !text-white">Vegyes fizetés</p><h2 className="text-lg !text-white">Készpénz + Bankkártya</h2></div>
+          <button type="button" onClick={onClose} aria-label="Bezárás" className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/22 bg-black/10 !text-white hover:bg-white/10"><X size={17}/></button>
+        </header>
+        <div className="space-y-4 p-5">
+          <div className="text-center"><p className="text-xs text-white/55">Fizetendő összeg</p><p className="mt-1 text-[32px] leading-tight tabular-nums text-[#d7fffd]">{formatMoney(total)}</p></div>
+          <div className="grid grid-cols-2 gap-3">
+            {(["cash","card"] as const).map(method=>{
+              const isCash=method==="cash", Icon=isCash?Banknote:CreditCard;
+              return <label key={method} style={{ color: "#ffffff" }} className="min-w-0 rounded-2xl border border-[#8ce7e2]/40 bg-[#25595c] p-3 !text-white [&_span]:!text-white [&_input]:!text-white [&_svg]:!text-white">
+                <span className="flex items-center gap-1.5 text-xs !text-white"><Icon size={16} className="shrink-0 !text-white"/>{isCash?"Készpénz":"Bankkártya"}</span>
+                <div className="mt-3 flex items-center gap-1 rounded-xl border border-white/18 bg-[#202d3f] px-2.5 focus-within:border-[#a4efeb]/70">
+                  <input ref={isCash?inputRef:undefined} type="text" inputMode="decimal" aria-label={isCash?"Készpénz összege":"Bankkártya összege"}
+                    value={edited===method?value:amountText(isCash?cash:card)} placeholder="0,00" autoComplete="off" onFocus={event=>event.target.select()}
+                    onChange={event=>{setEdited(method);setValue(event.target.value);}}
+                    className="h-12 w-full min-w-0 bg-transparent text-right text-xl tabular-nums !text-white outline-none placeholder:!text-white/70"/>
+                  <span className="text-[10px] !text-white">RON</span>
+                </div>
+              </label>;
+            })}
+          </div>
+          <p role="status" className={`flex min-h-[32px] items-center justify-center gap-1.5 text-center text-xs ${valid?"!text-[#bff8f5]":"!text-white"}`}>{valid?<><CheckCircle2 size={15} className="shrink-0"/> A fizetendő összeg egyezik.</>:"Írd be bármelyik összeget. A másikat a rendszer automatikusan kiszámolja."}</p>
+          {value.trim() && !valid ? <p className="text-center text-xs !text-rose-200">Mindkét rész legyen pozitív, legfeljebb két tizedessel.</p>:null}
+          <div className="flex items-center justify-between gap-2 border-t border-white/15 pt-3 text-sm !text-white">
+            <span className="!text-white">Összesen</span>
+            <span className="text-base tabular-nums !text-white">{!value.trim() ? formatMoney(0) : cash !== null && card !== null ? formatMoney(total) : "–"}</span>
+          </div>
+        </div>
+        <footer className="flex gap-2 border-t border-white/12 bg-[#293548] px-5 py-4">
+          <button type="button" onClick={onClose} className="h-11 rounded-xl border border-white/18 px-4 text-sm !text-white hover:bg-white/8">Mégse</button>
+          <button type="submit" disabled={!valid} className="inline-flex h-11 flex-1 items-center justify-center gap-2 rounded-xl border border-[#a4efeb]/50 bg-[#108D8B] text-sm !text-white [&_svg]:!text-white hover:bg-[#259b98] disabled:cursor-not-allowed disabled:opacity-40"><CheckCircle2 size={17}/> Jóváhagyás</button>
+        </footer>
+      </form>
+    </div>,document.body);
+}
+
 export default function AllInShopReservations({ open, actor, locationCode, locationName, onClose }: Props) {
   const [mode, setMode] = useState<ViewMode>("active");
   const [items, setItems] = useState<AifShopReservation[]>([]);
@@ -153,7 +248,9 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
   const [releaseTarget, setReleaseTarget] = useState<AifShopReservation | null>(null);
   const [releaseBusy, setReleaseBusy] = useState(false);
   const [fulfillTarget, setFulfillTarget] = useState<AifShopReservation | null>(null);
-  const [paymentMethod, setPaymentMethod] = useState<AifShopSalePaymentMethod>("cash");
+  const [paymentMethod, setPaymentMethod] = useState<AifShopSalePaymentMethod | "cash_card">("cash");
+  const [cashCardPayment, setCashCardPayment] = useState<AifCashCardPayment | null>(null);
+  const [splitOpen, setSplitOpen] = useState(false);
   const [fulfillCustomerQuery, setFulfillCustomerQuery] = useState("");
   const [fulfillCustomers, setFulfillCustomers] = useState<AifShopCustomer[]>([]);
   const [fulfillCustomer, setFulfillCustomer] = useState<AifShopCustomer | null>(null);
@@ -174,6 +271,7 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
   const draftQty = draftLines.reduce((sum, line) => sum + line.quantity, 0);
   const fulfillPreview = useMemo(() => reservationDiscountPreview(fulfillTarget, discountDrafts), [fulfillTarget, discountDrafts]);
   const fulfillCreditZero = paymentMethod === "credit" && fulfillPreview.total === 0;
+  const splitReady = paymentMethod !== "cash_card" || (fulfillPreview.valid && validCashCardPayment(cashCardPayment, fulfillPreview.total));
   // If a response was lost, retry the same payload rather than silently changing the amount.
   const [fulfillRetry, setFulfillRetry] = useState(false);
   const fulfillInputsLocked = fulfillBusy || fulfillRetry;
@@ -185,6 +283,7 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
     setDiscountDrafts({});
     setFulfillError("");
     setPaymentMethod("cash");
+    setCashCardPayment(null); setSplitOpen(false);
     setFulfillCustomer(null); setFulfillCustomerQuery(""); setFulfillCustomers([]);
     setFulfillTarget(item);
   }
@@ -192,13 +291,38 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
     if (fulfillLockRef.current) return;
     setFulfillTarget(null); setFulfillCustomer(null); setFulfillCustomerQuery(""); setFulfillCustomers([]);
     setDiscountDrafts({}); setFulfillError(""); setFulfillRetry(false);
+    setCashCardPayment(null); setSplitOpen(false); setPaymentMethod("cash");
     fulfillPayloadRef.current = null; requestKeyRef.current = "";
     void loadActive();
   }
   function editDiscount(id: string, patch: Partial<DiscountDraft>) {
     if (fulfillLockRef.current || fulfillRetry) return;
     setDiscountDrafts(current => ({ ...current, [id]: { ...(current[id] || NO_DISCOUNT), ...patch } }));
+    // Any price edit requires a fresh mixed-payment approval, even after reverting.
+    setCashCardPayment(null);
     setFulfillError("");
+  }
+
+  function choosePayment(method: AifShopSalePaymentMethod | "cash_card") {
+    if (fulfillLockRef.current || fulfillRetry) return;
+    if (method === "cash_card") {
+      if (!fulfillPreview.valid || Math.round(fulfillPreview.total * 100) < 2) {
+        setFulfillError("Előbb ellenőrizd a kedvezményeket. Vegyes fizetéshez legalább 0,02 RON szükséges.");
+        return;
+      }
+      setSplitOpen(true);
+      return;
+    }
+    setCashCardPayment(null); setSplitOpen(false); setPaymentMethod(method); setFulfillError("");
+  }
+  function approveSplitPayment(split: AifCashCardPayment) {
+    if (fulfillLockRef.current || fulfillRetry) return;
+    if (!fulfillPreview.valid || !validCashCardPayment(split, fulfillPreview.total)) {
+      setSplitOpen(false);
+      setFulfillError("A fizetendő összeg megváltozott. Ellenőrizd a kedvezményeket és nyisd meg újra a vegyes fizetést.");
+      return;
+    }
+    setCashCardPayment(split); setPaymentMethod("cash_card"); setSplitOpen(false); setFulfillError("");
   }
 
   useEffect(() => {
@@ -219,18 +343,23 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
     if (!open) return;
     const previous = document.body.style.overflow;
     document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = previous; };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (splitOpen) { event.preventDefault(); setSplitOpen(false); return; }
       if (releaseTarget) { if (!releaseBusy) setReleaseTarget(null); return; }
       if (fulfillTarget) { if (!fulfillBusy) closeFulfill(); return; }
       onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => {
-      document.body.style.overflow = previous;
       window.removeEventListener("keydown", onKey);
     };
-  }, [fulfillBusy, fulfillTarget, onClose, open, releaseBusy, releaseTarget]);
+  }, [fulfillBusy, fulfillTarget, onClose, open, releaseBusy, releaseTarget, splitOpen]);
 
   useEffect(() => {
     if (!open || mode !== "new") return;
@@ -412,10 +541,11 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
   }
 
   async function fulfillReservation() {
-    if (!fulfillTarget || fulfillLockRef.current) return;
+    if (!fulfillTarget || fulfillLockRef.current || splitOpen) return;
     const existingCustomerId = String(fulfillTarget.customer?.id || "").trim();
     const creditCustomerId = existingCustomerId || String(fulfillCustomer?.id || "").trim();
     if (!fulfillPreview.valid) return setFulfillError("Ellenőrizd a kedvezményeket.");
+    if (!splitReady) return setFulfillError("A fizetési bontást újra jóvá kell hagyni.");
     if (fulfillCreditZero) return setFulfillError("0 RON-os eladáshoz válassz másik fizetési módot.");
     if (paymentMethod === "credit" && !creditCustomerId) return setFulfillError("Hitelre történő eladáshoz válassz klienst.");
     fulfillLockRef.current = true;
@@ -424,6 +554,7 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
     if (!requestKeyRef.current) requestKeyRef.current = createRequestKey("reservation-sale");
     const input = fulfillPayloadRef.current || {
       location: locationCode, paymentMethod,
+      ...(paymentMethod === "cash_card" && cashCardPayment ? { cashCardPayment } : {}),
       customerId: paymentMethod === "credit" ? creditCustomerId : null,
       idempotencyKey: requestKeyRef.current,
       discountPricing: fulfillPreview.pricing,
@@ -431,9 +562,10 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
     fulfillPayloadRef.current = input;
     try {
       const result = await apiAifFulfillShopReservation(fulfillTarget.id, input);
-      setSuccess(`${result.saleNumber} eladás rögzítve • ${formatMoney(result.total)} • ${result.attributedTo || actor} nevére.`);
+      setSuccess(`${result.saleNumber} eladás rögzítve • ${formatMoney(result.total)}${result.cashCardPayment ? ` • KP: ${formatMoney(result.cashCardPayment.cash)} • Kártya: ${formatMoney(result.cashCardPayment.card)}` : ""} • ${result.attributedTo || actor} nevére.`);
       requestKeyRef.current = ""; fulfillPayloadRef.current = null;
       setFulfillRetry(false); setDiscountDrafts({}); setFulfillTarget(null);
+      setCashCardPayment(null); setSplitOpen(false); setPaymentMethod("cash");
       setFulfillCustomer(null); setFulfillCustomerQuery(""); setFulfillCustomers([]);
       await loadActive();
     } catch (caught) {
@@ -522,7 +654,7 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
               </div>
               <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
                 <div><p className="text-[10px] uppercase tracking-[0.12em] text-white/45">Termékek és kedvezmények</p><p className="mt-1 text-xs text-white/55">A félretételkor rögzített egységárból számolunk.</p></div>
-                <button type="button" disabled={fulfillInputsLocked} onClick={() => { setDiscountDrafts({}); setFulfillError(""); }} className="rounded-lg border border-white/12 px-3 py-1.5 text-xs text-white/65 disabled:opacity-40">Kedvezmények törlése</button>
+                <button type="button" disabled={fulfillInputsLocked} onClick={() => { setDiscountDrafts({}); setCashCardPayment(null); setFulfillError(""); }} className="rounded-lg border border-white/12 px-3 py-1.5 text-xs text-white/65 disabled:opacity-40">Kedvezmények törlése</button>
               </div>
               <div className="mt-2 space-y-2">
                 {fulfillPreview.rows.map(({ line, draft, valid, unitPrice, discount, netCents }) => (
@@ -545,14 +677,50 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
                   </div>
                 ))}
               </div>
-              <p className="mt-4 text-[10px] uppercase tracking-[0.12em] text-white/45">Fizetési mód</p>
-              <div className="mt-2 grid grid-cols-2 gap-2">
-                {PAYMENT_OPTIONS.map((option) => {
-                  const Icon = option.icon;
-                  const active = paymentMethod === option.method;
-                  return <button key={option.method} type="button" disabled={fulfillInputsLocked} onClick={() => { setPaymentMethod(option.method); setFulfillError(""); }} className={`min-h-14 rounded-2xl border p-3 text-left ${active ? "border-[#9be9e5]/55 bg-[#2a8d8b]" : "border-white/14 bg-[#293548]"}`}><span className="flex items-center gap-2 text-sm"><Icon size={17} />{option.label}</span></button>;
-                })}
-              </div>
+                <div className="mt-3">
+                  <p className="text-[10px] uppercase tracking-[0.14em] text-white/42">Fizetési mód</p>
+                  <div className="mt-2 grid grid-cols-2 gap-2" role="group" aria-label="Fizetési mód">
+                    {PAYMENT_OPTIONS.map((option) => {
+                      const Icon = option.icon;
+                      const mixed = option.method === "cash_card";
+                      const active = paymentMethod === option.method;
+                      const disabled = fulfillInputsLocked;
+                      return (
+                        <button
+                          key={option.method}
+                          type="button"
+                          onClick={() => choosePayment(option.method)}
+                          aria-pressed={active}
+                          aria-haspopup={mixed ? "dialog" : undefined}
+                          disabled={disabled}
+                          style={{ color: "#ffffff" }}
+                          className={`touch-manipulation rounded-2xl border p-3 text-left !text-white [&_span]:!text-white [&_svg]:!text-white transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${mixed ? "col-span-2 flex min-h-[66px] items-center justify-between gap-2" : "min-h-[78px]"} ${active ? "border-[#9be9e5]/60 bg-[#2a8d8b] shadow-[0_10px_22px_rgba(42,141,139,0.20)] ring-1 ring-[#7bd7d4]/25" : "border-white/13 bg-white/[0.05] hover:bg-white/[0.08]"}`}
+                        >
+                          <span className="block min-w-0">
+                            <span className="flex items-center gap-2 text-sm !text-white">
+                              <Icon size={18} className="shrink-0 !text-white" />
+                              {mixed ? <CreditCard size={18} className="-ml-1 shrink-0 !text-white" /> : null}
+                              <span className="!text-white">{option.label}</span>
+                              {active && !mixed ? <CheckCircle2 size={15} className="ml-auto shrink-0 !text-white" /> : null}
+                            </span>
+                            <span className="mt-1 block text-[10px] leading-snug !text-white">
+                              {mixed && active ? (splitReady && cashCardPayment ? `${formatMoney(cashCardPayment.cash)} készpénz + ${formatMoney(cashCardPayment.card)} kártya` : "A fizetési bontás újbóli jóváhagyása szükséges.") : option.description}
+                            </span>
+                          </span>
+                          {mixed ? <span className="flex shrink-0 items-center gap-1.5 !text-white">{active && splitReady ? <CheckCircle2 size={16} className="!text-white"/> : null}<ChevronDown size={18} className="-rotate-90 !text-white" /></span> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border border-[#9be9e5]/30 bg-[#244f55] px-3 py-2.5 text-xs !text-white [&_span]:!text-white" aria-live="polite">
+                    <span className="!text-white">Kiválasztott fizetés</span>
+                    <span className="ml-auto text-right tabular-nums !text-white">
+                      {paymentMethod === "cash_card"
+                        ? (splitReady && cashCardPayment ? `${formatMoney(cashCardPayment.cash)} KP + ${formatMoney(cashCardPayment.card)} kártya` : "Bontás jóváhagyása szükséges")
+                        : `${PAYMENT_OPTIONS.find(option => option.method === paymentMethod)?.label || ""} · ${formatMoney(fulfillPreview.total)}`}
+                    </span>
+                  </div>
+                </div>
 
               {paymentMethod === "credit" ? (
                 String(fulfillTarget.customer?.id || "").trim() ? (
@@ -601,12 +769,13 @@ export default function AllInShopReservations({ open, actor, locationCode, locat
               </div>
               <div className="mt-3 flex justify-end gap-2">
                 <button type="button" disabled={fulfillBusy} onClick={closeFulfill} className="h-11 rounded-xl border border-white/16 px-4 disabled:opacity-45">Mégse</button>
-                <button type="button" disabled={fulfillBusy || !fulfillPreview.valid || fulfillCreditZero || (paymentMethod === "credit" && !String(fulfillTarget.customer?.id || fulfillCustomer?.id || "").trim())} onClick={() => void fulfillReservation()} className="inline-flex h-11 items-center gap-2 rounded-xl border border-[#9be9e5]/45 bg-[#2a8d8b] px-5 disabled:cursor-not-allowed disabled:opacity-45">{fulfillBusy ? <Loader2 className="animate-spin" size={17} /> : <CheckCircle2 size={17} />} {fulfillRetry ? "Azonos kérés újra" : "Eladás lezárása"}</button>
+                <button type="button" disabled={fulfillBusy || splitOpen || !splitReady || !fulfillPreview.valid || fulfillCreditZero || (paymentMethod === "credit" && !String(fulfillTarget.customer?.id || fulfillCustomer?.id || "").trim())} onClick={() => void fulfillReservation()} className="inline-flex h-11 items-center gap-2 rounded-xl border border-[#9be9e5]/45 bg-[#2a8d8b] px-5 disabled:cursor-not-allowed disabled:opacity-45">{fulfillBusy ? <Loader2 className="animate-spin" size={17} /> : <CheckCircle2 size={17} />} {fulfillRetry ? "Azonos kérés újra" : "Eladás lezárása"}</button>
               </div>
             </footer>
           </section>
         </div>
       ) : null}
+      {fulfillTarget && splitOpen && <CashCardPaymentDialog total={fulfillPreview.total} initial={paymentMethod === "cash_card" && splitReady ? cashCardPayment : null} onConfirm={approveSplitPayment} onClose={() => setSplitOpen(false)} />}
     </div>,
     document.body,
   );
