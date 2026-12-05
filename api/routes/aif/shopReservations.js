@@ -121,6 +121,86 @@ export default function createAifShopReservationsRouter({
     return ["cash", "card", "bank_transfer", "credit"].includes(method) ? method : "";
   }
 
+  // AIF_RESERVATION_DISCOUNT_V1: read the original reservation price, never a client-supplied selling price.
+  const reservationMaxCents = 99999999999999; // numeric(14,2)
+  function reservationPricingError(message, code = "reservation_discount_invalid", statusCode = 400) {
+    return Object.assign(new Error(message), { code, statusCode });
+  }
+  function reservationMoneyCents(value, label) {
+    if ((typeof value !== "number" && typeof value !== "string") || !/^\d+(?:\.\d{1,2})?$/.test(String(value))) {
+      throw reservationPricingError(`${label}: nem negatív szám, legfeljebb két tizedessel szükséges.`);
+    }
+    const cents = Math.round(Number(value) * 100);
+    if (!Number.isSafeInteger(cents) || cents < 0 || cents > reservationMaxCents) {
+      throw reservationPricingError(`${label}: érvénytelen összeg.`);
+    }
+    return cents;
+  }
+  function reservationLinePrice(line, choice) {
+    const list = reservationMoneyCents(line.unit_price_snapshot, "Félretett egységár");
+    const qty = Number(line.quantity);
+    if (!Number.isSafeInteger(qty) || qty <= 0 || !Number.isSafeInteger(list * qty) || list * qty > reservationMaxCents) {
+      throw reservationPricingError("Érvénytelen félretett darabszám vagy érték.", "reservation_price_invalid", 409);
+    }
+    const mode = choice?.mode ?? "percent";
+    if (mode !== "percent" && mode !== "amount") throw reservationPricingError("Érvénytelen kedvezménytípus.");
+    const value = reservationMoneyCents(choice?.value ?? 0, "Kedvezmény");
+    if ((mode === "percent" && value > 10000) || (mode === "amount" && value > list)) {
+      throw reservationPricingError("A kedvezmény nem lehet nagyobb a termék áránál (100%).");
+    }
+    // Exact integer equivalent of ceil(listPrice * (1-percent/100) * 100).
+    const factor = 10000 - (mode === "percent" ? value : 0);
+    const base = Math.floor(list / 10000) * factor + Math.ceil((list % 10000) * factor / 10000);
+    const extra = mode === "amount" ? value : 0;
+    const unit = base - extra;
+    return { listPrice: list / 100, baseUnitPrice: base / 100, baseLineTotal: base * qty / 100,
+      unitPrice: unit / 100, lineTotal: unit * qty / 100, lineSubtotal: list * qty / 100,
+      discountPercent: mode === "percent" ? value / 100 : 0,
+      percentDiscountAmount: (list - base) * qty / 100, extraDiscountAmount: extra * qty / 100,
+      discountAmount: (list - unit) * qty / 100, mode, value: value / 100 };
+  }
+  function reservationPricePlan(lines, pricing) {
+    let choices = new Map();
+    if (pricing !== undefined) {
+      if (!pricing || pricing.version !== 1 || !Array.isArray(pricing.lines) || pricing.lines.length !== lines.length) {
+        throw reservationPricingError("A félretétel árlistája hiányos vagy megváltozott. Nyisd meg újra.", "reservation_price_changed", 409);
+      }
+      for (const choice of pricing.lines) {
+        if (!choice || typeof choice.lineId !== "string" || choices.has(choice.lineId) ||
+            !Number.isSafeInteger(choice.quantity) || typeof choice.expectedListPrice !== "number" ||
+            typeof choice.value !== "number" || !["percent", "amount"].includes(choice.mode)) {
+          throw reservationPricingError("Érvénytelen vagy ismételt kedvezményes terméksor.");
+        }
+        choices.set(choice.lineId, choice);
+      }
+    }
+    const byId = new Map();
+    const seenVariants = new Set();
+    let gross = 0, net = 0, extra = 0;
+    for (const line of lines) {
+      if (!line.id || !line.variant_id || byId.has(String(line.id)) || seenVariants.has(String(line.variant_id))) {
+        throw reservationPricingError("A félretétel terméksorai nem egyértelműek.", "reservation_lines_invalid", 409);
+      }
+      seenVariants.add(String(line.variant_id));
+      const choice = choices.get(String(line.id));
+      if (pricing !== undefined && (!choice || choice.quantity !== Number(line.quantity) ||
+          reservationMoneyCents(choice.expectedListPrice, "Várt egységár") !== reservationMoneyCents(line.unit_price_snapshot, "Félretett egységár"))) {
+        throw reservationPricingError("A félretett tétel ára vagy mennyisége megváltozott. Nyisd meg újra.", "reservation_price_changed", 409);
+      }
+      const priced = reservationLinePrice(line, choice);
+      byId.set(String(line.id), priced);
+      gross += Math.round(priced.lineSubtotal * 100);
+      net += Math.round(priced.lineTotal * 100);
+      extra += Math.round(priced.extraDiscountAmount * 100);
+      if (!Number.isSafeInteger(gross) || gross > reservationMaxCents) throw reservationPricingError("A félretétel összértéke túl nagy.");
+    }
+    if (pricing !== undefined && (typeof pricing.expectedTotal !== "number" || reservationMoneyCents(pricing.expectedTotal, "Várt végösszeg") !== net)) {
+      throw reservationPricingError("A fizetendő összeg megváltozott. Nyisd meg újra a félretételt.", "reservation_price_changed", 409);
+    }
+    return { byId, subtotal: gross / 100, total: net / 100, discountTotal: (gross - net) / 100,
+      extraDiscountAmount: extra / 100, percentDiscountTotal: (gross - net - extra) / 100 };
+  }
+
   async function allocateReservationNumber(client, location) {
     const yearResult = await client.query(`SELECT EXTRACT(YEAR FROM (now() AT TIME ZONE 'Europe/Bucharest'))::integer AS year`);
     const year = Number(yearResult.rows[0]?.year || new Date().getFullYear());
@@ -160,6 +240,10 @@ export default function createAifShopReservationsRouter({
       updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,
       fulfilledAt: row.fulfilled_at ? new Date(row.fulfilled_at).toISOString() : null,
       releasedAt: row.released_at ? new Date(row.released_at).toISOString() : null,
+      ...(row.status === "fulfilled" && row.raw?.fulfillmentPricing?.version === 1 ? {
+        fulfilledTotal: aifRoundMoney(row.raw.fulfillmentPricing.total),
+        fulfilledDiscountTotal: aifRoundMoney(row.raw.fulfillmentPricing.discountTotal),
+      } : {}),
       totalQty: rawLines.reduce((sum, line) => sum + aifNumber(line.quantity), 0),
       totalValue: aifRoundMoney(rawLines.reduce((sum, line) => sum + aifNumber(line.quantity) * aifNumber(line.unitPrice ?? line.unit_price_snapshot), 0)),
       lines: rawLines.map((line) => ({
@@ -454,13 +538,18 @@ export default function createAifShopReservationsRouter({
     }
   });
 
-  router.post("/:id/fulfill", requireAuthed, async (req, res) => {
+  // A separate priced route ensures a stale backend cannot silently ignore the discount.
+  async function fulfillReservation(req, res, pricedRoute = false) {
     const id = text(req.params.id);
     const body = req.body || {};
     const method = paymentMethod(body.paymentMethod || body.payment_method);
     const idempotencyKey = text(req.get("Idempotency-Key") || body.idempotencyKey || body.idempotency_key).slice(0, 200);
     if (!method) return res.status(400).json({ error: "Érvénytelen fizetési mód." });
     if (!idempotencyKey) return res.status(400).json({ error: "Hiányzik a biztonsági azonosító." });
+    const pricing = body.discountPricing;
+    if ((pricedRoute && (!pricing || pricing.version !== 1 || !Array.isArray(pricing.lines) || pricing.lines.some(x => !x || typeof x !== "object"))) || (!pricedRoute && pricing !== undefined)) {
+      return res.status(400).json({ error: "A kedvezményes átvételhez frissítsd a felületet.", code: "reservation_pricing_version" });
+    }
 
     const client = await pool.connect();
     try {
@@ -474,8 +563,21 @@ export default function createAifShopReservationsRouter({
       const duplicate = await client.query(`SELECT id FROM aif_shop_sales WHERE client_request_id=$1 LIMIT 1`, [idempotencyKey]);
       if (duplicate.rowCount) {
         const previous = await aifLoadShopSaleResult(client, duplicate.rows[0].id);
+        // Retry only the same reservation, store, payment method and priced payload.
+        const previousPricing = previous?.raw?.reservationDiscountRequest;
+        if (!previous || previous.status !== "completed" || String(previous.location_id) !== String(location.id) ||
+            String(previous.raw?.reservationId || "") !== id || previous.raw?.paymentMethod !== method ||
+            Boolean(previousPricing) !== pricedRoute ||
+            (body.customerId && String(previous.customer_id || "") !== String(body.customerId)) ||
+            (pricedRoute && JSON.stringify(previousPricing?.lines?.map(x => [x.lineId,x.quantity,x.expectedListPrice,x.mode,x.value]).sort()) !==
+              JSON.stringify(pricing.lines?.map(x => [x.lineId,x.quantity,x.expectedListPrice,x.mode,x.value]).sort())) ||
+            (pricedRoute && Number(previousPricing?.expectedTotal) !== Number(pricing.expectedTotal))) {
+          throw reservationPricingError("Ez a biztonsági azonosító már másik eladáshoz tartozik. Frissítsd a listát.", "reservation_idempotency_collision", 409);
+        }
         await client.query("COMMIT");
-        return res.json({ ...aifShopSaleResponse(previous, location, true), reservationId: id });
+        return res.json({ ...aifShopSaleResponse(previous, location, true), reservationId: id,
+          reservationNumber: previous.raw?.reservationNumber, attributedTo: previous.raw?.attributedTo || previous.actor,
+          fulfilledBy: previous.raw?.fulfilledBy, ...(pricedRoute ? { discountPricingVersion: 1 } : {}) });
       }
 
       const header = await client.query(`SELECT * FROM aif_shop_reservations WHERE id::text=$1 AND location_id=$2 FOR UPDATE`, [id, location.id]);
@@ -485,7 +587,10 @@ export default function createAifShopReservationsRouter({
       const linesResult = await client.query(`SELECT * FROM aif_shop_reservation_lines WHERE reservation_id=$1 ORDER BY line_no FOR UPDATE`, [reservation.id]);
       if (!linesResult.rowCount) throw Object.assign(new Error("A félretételhez nincs termék."), { statusCode: 409 });
 
+      const plan = reservationPricePlan(linesResult.rows, pricing);
+      const { subtotal, total, discountTotal, extraDiscountAmount, percentDiscountTotal } = plan;
       const isCredit = method === "credit";
+      if (pricedRoute && isCredit && total === 0) throw reservationPricingError("0 RON-os eladást ne hitelre rögzíts. Válassz másik fizetési módot.");
       const requestedCustomerId = text(body.customerId || body.customer_id);
       let saleCustomerId = reservation.customer_id ? String(reservation.customer_id) : "";
       let saleCustomerName = reservation.customer_name || null;
@@ -526,7 +631,6 @@ export default function createAifShopReservationsRouter({
         [location.id, variantIds],
       );
       const stockById = new Map(stocks.rows.map((row) => [String(row.variant_id), row]));
-      let subtotal = 0;
       let totalQty = 0;
       for (const line of linesResult.rows) {
         const stock = stockById.get(String(line.variant_id));
@@ -534,7 +638,6 @@ export default function createAifShopReservationsRouter({
         if (!stock || Number(stock.qty || 0) < qty || Number(stock.reserved_qty || 0) < qty) {
           throw Object.assign(new Error(`${line.product_title || "Termék"}: a félretett készlet már nem áll rendelkezésre.`), { statusCode: 409, code: "reservation_stock_mismatch" });
         }
-        subtotal = aifRoundMoney(subtotal + aifRoundMoney(line.unit_price_snapshot) * qty);
         totalQty += qty;
       }
 
@@ -545,9 +648,14 @@ export default function createAifShopReservationsRouter({
       const saleInsert = await client.query(
         `INSERT INTO aif_shop_sales (
            sale_number,location_id,customer_id,status,sale_type,payment_status,actor,sold_at,
-           subtotal,discount_total,total,paid_total,balance_due,currency_code,customer_name,customer_phone,note,client_request_id,raw
-         ) VALUES ($1,$2,$3,'completed',$4,$5,$6,now(),$7,0,$7,$8,$9,'RON',$10,$11,$12,$13,$14::jsonb) RETURNING *`,
-        [saleNumber, location.id, saleCustomerId || null, isCredit ? "credit" : "sale", isCredit ? "credit" : "paid", saleActor, subtotal, isCredit ? 0 : subtotal, isCredit ? subtotal : 0, saleCustomerName, saleCustomerPhone, text(body.note) || reservation.note || null, idempotencyKey, JSON.stringify({ source: "shop_reservation", reservationId: String(reservation.id), reservationNumber: reservation.reservation_number, reservedBy: reservation.created_by, attributedTo: saleActor, fulfilledBy: cashier, paymentMethod: method, customerId: saleCustomerId || null })],
+           subtotal,discount_total,extra_discount_amount,total,paid_total,balance_due,currency_code,customer_name,customer_phone,note,client_request_id,raw
+         ) VALUES ($1,$2,$3,'completed',$4,$5,$6,now(),$7,$8,$9,$10,$11,$12,'RON',$13,$14,$15,$16,$17::jsonb) RETURNING *`,
+        [saleNumber, location.id, saleCustomerId || null, isCredit ? "credit" : "sale", isCredit ? "credit" : "paid", saleActor,
+          subtotal, discountTotal, extraDiscountAmount, total, isCredit ? 0 : total, isCredit ? total : 0,
+          saleCustomerName, saleCustomerPhone, text(body.note) || reservation.note || null, idempotencyKey,
+          JSON.stringify({ source: "shop_reservation", reservationId: String(reservation.id), reservationNumber: reservation.reservation_number,
+            reservedBy: reservation.created_by, attributedTo: saleActor, fulfilledBy: cashier, paymentMethod: method, customerId: saleCustomerId || null,
+            percentDiscountTotal, extraDiscountAmount, discountTotal, ...(pricedRoute ? { reservationDiscountRequest: pricing } : {}) })],
       );
       const sale = saleInsert.rows[0];
 
@@ -559,14 +667,19 @@ export default function createAifShopReservationsRouter({
         const after = before - qty;
         const reservedBefore = Number(stock.reserved_qty || 0);
         const reservedAfter = reservedBefore - qty;
-        const unitPrice = aifRoundMoney(line.unit_price_snapshot);
-        const lineTotal = aifRoundMoney(unitPrice * qty);
+        const price = plan.byId.get(String(line.id));
+        const { listPrice, unitPrice, lineTotal, discountAmount, discountPercent } = price;
         await client.query(
           `INSERT INTO aif_shop_sale_lines (
-             sale_id,line_no,variant_id,quantity,list_price,unit_price,discount_amount,discount_percent,line_total,buy_price_snapshot,
+             sale_id,line_no,variant_id,quantity,list_price,unit_price,discount_amount,discount_percent,extra_discount_amount,line_total,buy_price_snapshot,
              product_title,product_code,barcode,brand_name,color_name,size,image_url,raw
-           ) VALUES ($1,$2,$3,$4,$5,$5,0,0,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb)`,
-          [sale.id, lineNo++, line.variant_id, qty, unitPrice, lineTotal, stock.buy_price, line.product_title, line.product_code, line.barcode, line.brand_name, line.color_name, line.size, line.image_url, JSON.stringify({ reservationId: String(reservation.id), reservedBefore, reservedAfter, fulfilledBy: cashier })],
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb)`,
+          [sale.id, lineNo++, line.variant_id, qty, listPrice, unitPrice, discountAmount, discountPercent, price.extraDiscountAmount, lineTotal,
+            stock.buy_price, line.product_title, line.product_code, line.barcode, line.brand_name, line.color_name, line.size, line.image_url,
+            JSON.stringify({ reservationId: String(reservation.id), reservationLineId: String(line.id), reservedBefore, reservedAfter, fulfilledBy: cashier,
+              listPriceSource: "reservation_snapshot", basePercentUnitPrice: price.baseUnitPrice, basePercentLineTotal: price.baseLineTotal,
+              percentDiscountAmount: price.percentDiscountAmount, extraDiscountAmount: price.extraDiscountAmount,
+              effectiveUnitPriceExact: unitPrice, discountCompositionVersion: 1, discountMode: price.mode, discountValue: price.value })],
         );
         await client.query(`UPDATE aif_stock SET qty=$3,reserved_qty=$4,updated_at=now() WHERE location_id=$1 AND variant_id=$2`, [location.id, line.variant_id, after, reservedAfter]);
         const logged = await insertStockMovementSafe(client, {
@@ -586,29 +699,30 @@ export default function createAifShopReservationsRouter({
         if (!logged) throw Object.assign(new Error("A félretett termék eladási készletmozgása nem naplózható."), { statusCode: 500 });
       }
 
-      if (subtotal > 0 && !isCredit) {
+      if (total > 0 && !isCredit) {
         await client.query(
           `INSERT INTO aif_shop_sale_payments (sale_id,method,amount,paid_at,actor,note,raw)
            VALUES ($1,$2,$3,now(),$4,$5,$6::jsonb)`,
-          [sale.id, method, subtotal, cashier, `Félretett termék átvétele • ${reservation.reservation_number}`, JSON.stringify({ reservationId: String(reservation.id), saleAttributedTo: saleActor, cashier })],
+          [sale.id, method, total, cashier, `Félretett termék átvétele • ${reservation.reservation_number}`, JSON.stringify({ reservationId: String(reservation.id), saleAttributedTo: saleActor, cashier })],
         );
       }
       await client.query(
         `INSERT INTO aif_shop_sale_events (sale_id,event_type,actor,note,payload)
          VALUES ($1,'completed',$2,$3,$4::jsonb)`,
-        [sale.id, saleActor, text(body.note) || reservation.note || null, JSON.stringify({ reservationId: String(reservation.id), reservationNumber: reservation.reservation_number, reservedBy: reservation.created_by, fulfilledBy: cashier, paymentMethod: method, total: subtotal, itemCount: totalQty })],
+        [sale.id, saleActor, text(body.note) || reservation.note || null, JSON.stringify({ reservationId: String(reservation.id), reservationNumber: reservation.reservation_number, reservedBy: reservation.created_by, fulfilledBy: cashier, paymentMethod: method, subtotal, discountTotal, extraDiscountAmount, total, itemCount: totalQty })],
       );
       await client.query(
-        `UPDATE aif_shop_reservations SET status='fulfilled',fulfilled_by=$2,fulfilled_sale_id=$3,fulfilled_at=now(),updated_at=now() WHERE id=$1`,
-        [reservation.id, cashier, sale.id],
+        `UPDATE aif_shop_reservations SET status='fulfilled',fulfilled_by=$2,fulfilled_sale_id=$3,fulfilled_at=now(),updated_at=now(),
+           raw=COALESCE(raw,'{}'::jsonb) || $4::jsonb WHERE id=$1`,
+        [reservation.id, cashier, sale.id, JSON.stringify({ fulfillmentPricing: { version: 1, subtotal, discountTotal, extraDiscountAmount, total } })],
       );
       await client.query(
         `INSERT INTO aif_shop_reservation_events (reservation_id,event_type,actor,payload) VALUES ($1,'fulfilled',$2,$3::jsonb)`,
-        [reservation.id, cashier, JSON.stringify({ saleId: String(sale.id), saleNumber, saleAttributedTo: saleActor, reservedBy: reservation.created_by, paymentMethod: method, customerId: saleCustomerId || null, total: subtotal })],
+        [reservation.id, cashier, JSON.stringify({ saleId: String(sale.id), saleNumber, saleAttributedTo: saleActor, reservedBy: reservation.created_by, paymentMethod: method, customerId: saleCustomerId || null, subtotal, discountTotal, extraDiscountAmount, total })],
       );
       const completed = await aifLoadShopSaleResult(client, sale.id);
       await client.query("COMMIT");
-      res.json({ ...aifShopSaleResponse(completed, location, false), reservationId: String(reservation.id), reservationNumber: reservation.reservation_number, reservedBy: reservation.created_by, attributedTo: saleActor, fulfilledBy: cashier });
+      res.json({ ...aifShopSaleResponse(completed, location, false), reservationId: String(reservation.id), reservationNumber: reservation.reservation_number, reservedBy: reservation.created_by, attributedTo: saleActor, fulfilledBy: cashier, ...(pricedRoute ? { discountPricingVersion: 1 } : {}) });
     } catch (error) {
       try { await client.query("ROLLBACK"); } catch {}
       const status = Number(error?.statusCode || 500);
@@ -616,7 +730,9 @@ export default function createAifShopReservationsRouter({
     } finally {
       client.release();
     }
-  });
+  }
+  router.post("/:id/fulfill", requireAuthed, (req, res) => fulfillReservation(req, res, false));
+  router.post("/:id/fulfill-priced", requireAuthed, (req, res) => fulfillReservation(req, res, true));
 
   return router;
 }
