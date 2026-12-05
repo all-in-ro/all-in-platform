@@ -4792,13 +4792,17 @@ export async function apiAifFulfillShopReservation(
   id: string,
   input: {
     location: string;
-    paymentMethod: AifShopSalePaymentMethod;
+    paymentMethod: AifShopSalePaymentMethod | "cash_card";
+    cashCardPayment?: AifCashCardPayment;
     customerId?: string | null;
     note?: string | null;
     idempotencyKey: string;
     discountPricing?: AifReservationDiscountPricing;
   },
 ) {
+  if (input.paymentMethod === "cash_card" && (!input.discountPricing || !input.cashCardPayment)) {
+    throw new Error("A vegyes fizetéshez jóváhagyott bontás szükséges.");
+  }
   const result = await fetchAifJSON<AifShopSaleResult & {
     reservationId: string;
     reservationNumber?: string;
@@ -4819,6 +4823,10 @@ export async function apiAifFulfillShopReservation(
   if (input.discountPricing && (result.discountPricingVersion !== 1 ||
       Math.round(Number(result.total) * 100) !== Math.round(input.discountPricing.expectedTotal * 100))) {
     throw new Error("A végösszeg visszaigazolása eltér. Ne rögzítsd újra, ellenőrizd az előzményeket.");
+  }
+  if (input.paymentMethod === "cash_card" && (!result.cashCardPayment ||
+      result.cashCardPayment.cash !== input.cashCardPayment?.cash || result.cashCardPayment.card !== input.cashCardPayment?.card)) {
+    throw new Error("A fizetési bontás visszaigazolása eltér. Ne rögzítsd újra, ellenőrizd az előzményeket.");
   }
   return result;
 }
