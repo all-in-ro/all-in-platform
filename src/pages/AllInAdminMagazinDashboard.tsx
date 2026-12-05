@@ -1612,6 +1612,93 @@ function RankingBars({
   );
 }
 
+// AIF_FILTERED_PRODUCT_CARD_V1_20261205
+// The date range is the normal scope of Top products, not a drill-down filter.
+function hasProductDrilldown(filters: {
+  employee: string; paymentStatus: string; saleType: string; brand: string;
+  category: string; snCod: string; search: string;
+}, historicalCredit: boolean) {
+  return historicalCredit || [filters.employee, filters.paymentStatus, filters.saleType,
+    filters.brand, filters.category, filters.snCod, filters.search].some(value => Boolean(value.trim()));
+}
+
+// A payment event is not a new sale. A replacement value is not the exchange's
+// cash difference. Display the corresponding visible row value with its own label.
+function filteredProductEventValue(sale: AifAdminShopRecentSale) {
+  if (isPaymentSettlement(sale)) return {
+    amount: numberValue(settlementInfo(sale).settlementAmount),
+    label: settlementInfo(sale).settlementApproximate ? "Becsült befizetés" : "Hitelbefizetés",
+    tone: "text-[#cfe5ff]",
+  };
+  if (isReturnOnly(sale)) return { amount: numberValue(sale.lineTotal), label: "Visszahozott érték", tone: "text-amber-100" };
+  if (sale.recordType === "exchange" || sale.saleType === "exchange") return {
+    amount: numberValue(sale.lineTotal), label: "Csere · elvitt érték", tone: "text-[#d7fffd]",
+  };
+  if (sale.status === "cancelled" || sale.status === "refunded") return {
+    amount: numberValue(sale.lineTotal), label: saleStatusLabel(sale.status), tone: "text-amber-100",
+  };
+  if (sale.dailyCategory === "credit" || sale.saleType === "credit") return {
+    amount: numberValue(sale.lineTotal), label: "Hiteles elvitel · tételérték", tone: "text-rose-100",
+  };
+  return { amount: numberValue(sale.lineTotal), label: "", tone: "text-white" };
+}
+
+function FilteredProductsCard({ sales, brand, category, search, pending, unavailable, capped, onSelect, onClear }: {
+  sales: AifAdminShopRecentSale[];
+  brand: string; category: string; search: string;
+  pending: boolean; unavailable: boolean; capped: boolean;
+  onSelect: (name: string) => void; onClear: () => void;
+}) {
+  const context = [brand, category].filter(Boolean).join(" · ");
+  return (
+    <section className={`${card} min-w-0 p-4`} aria-label="Szűrt termékek" aria-busy={pending}>
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[9px] uppercase tracking-[0.14em] text-white/42">Eseménynapló · szűrt tételek</p>
+          <h3 className="mt-1 text-base text-white">Szűrt termékek</h3>
+        </div>
+        <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#7bd7d4]/22 bg-[#2a8d8b]/12 text-[#bff8f5]">
+          <ShoppingBag size={17} />
+        </span>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+        {context ? <span className="min-w-0 truncate text-[#bff8f5]" title={context}>{context}</span> : <span className="text-white/50">A napló aktuális találatai</span>}
+        {!pending && !unavailable ? <span className="shrink-0 rounded-lg border border-[#7bd7d4]/22 bg-[#2a8d8b]/12 px-2 py-1 text-[10px] tabular-nums text-[#bff8f5]">{integer(sales.length)} sor</span> : null}
+      </div>
+      {search ? <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-[#2a8d8b]/20 px-2.5 py-2 text-xs text-[#bff8f5]">
+        <span className="min-w-0 truncate" title={search}>{search}</span>
+        <button type="button" onClick={onClear} aria-label="Termékkeresés törlése" className="shrink-0 rounded-md p-1 hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#63d8d3]"><X size={14} /></button>
+      </div> : null}
+      {pending ? <div role="status" className="mt-4 flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-8 text-xs text-white/55"><Loader2 size={16} className="animate-spin text-[#8ee6e2]" /> Szűrt termékek betöltése…</div>
+      : unavailable ? <div role="status" className="mt-4 rounded-xl border border-white/12 px-3 py-8 text-center text-xs text-white/55">A szűrt terméklista nem tölthető be.</div>
+      : sales.length ? <div className="mt-3 max-h-[440px] space-y-1.5 overflow-y-auto pr-1" aria-label="Az eseménynapló terméksorai">
+        {sales.map((sale, index) => {
+          const name = String(sale.productTitle || sale.productCode || "Nincs mentett termék").trim();
+          const filterName = String(sale.productTitle || sale.productCode || "").trim();
+          const active = Boolean(filterName && search === filterName);
+          const event = filteredProductEventValue(sale);
+          const meta = [sale.brandName, sale.subcategoryName, sale.size].filter(Boolean).join(" · ");
+          const row = <>
+            <div className="flex min-w-0 items-start justify-between gap-2 text-xs">
+              <span className="min-w-0 break-words leading-relaxed text-white/90" title={name}>{name}</span>
+              <span className={`shrink-0 whitespace-nowrap tabular-nums ${event.tone}`}>{money(event.amount)}</span>
+            </div>
+            <div className="mt-1 flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] leading-snug text-white/45">
+              <span className="min-w-0 break-words">{meta || sale.barcode || sale.productCode || "–"}</span>
+              <span className="shrink-0 tabular-nums">{isPaymentSettlement(sale) ? event.label : `${integer(sale.quantity)} db${event.label ? ` · ${event.label}` : ""}`}</span>
+            </div>
+            {sale.historyComplete === false ? <p className="mt-1 text-[10px] text-amber-100">Történeti adat ellenőrzendő</p> : null}
+          </>;
+          const className = `block w-full min-w-0 rounded-lg border px-2.5 py-2.5 text-left ${active ? "border-[#63d8d3]/60 bg-[#2a8d8b]/20" : "border-white/10 bg-[#293548]/65"}`;
+          return filterName ? <button key={`${sale.recordType || "sale"}:${sale.lineId || sale.id}:${index}`} type="button" aria-pressed={active} onClick={() => onSelect(filterName)} className={`${className} transition hover:border-[#63d8d3]/35 hover:bg-white/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#63d8d3]`}>{row}</button>
+            : <div key={`${sale.recordType || "sale"}:${sale.lineId || sale.id}:${index}`} className={className}>{row}</div>;
+        })}
+      </div> : <div className="mt-4 rounded-2xl border border-dashed border-white/14 bg-white/[0.03] px-4 py-8 text-center text-xs text-white/50">Nincs a szűrésnek megfelelő tétel.</div>}
+      {!pending && !unavailable && capped ? <p className="mt-2 text-[10px] leading-relaxed text-white/50">A lista a szervertől kapott, legfeljebb 500 eseménysor alapján jelenik meg. Szűkítsd az időszakot a további tételekhez.</p> : null}
+    </section>
+  );
+}
+
 function PaymentDonut({
   items,
   summary,
@@ -1813,6 +1900,9 @@ export default function AllInAdminMagazinDashboard({
   });
   const [applied, setApplied] = useState(draft);
   const [data, setData] = useState<AifAdminShopOverviewResponse | null>(null);
+  const overviewKey = JSON.stringify([locationCode, applied]);
+  const [loadedOverviewKey, setLoadedOverviewKey] = useState("");
+  const overviewRequestRef = useRef(0);
   // A kétféle fizetéssel rendezett bizonylatoknál az ikon terméksori legyen.
   const [correctedLineMethods, setCorrectedLineMethods] = useState<Record<string, "cash" | "card">>({});
   // A fő kintlévőség az Üzleti kliensek oldal aktuális összesítését használja,
@@ -1880,6 +1970,7 @@ export default function AllInAdminMagazinDashboard({
   }
 
   const load = useCallback(async () => {
+    const requestId = ++overviewRequestRef.current;
     setLoading(true);
     setError("");
     setCorrectedLineMethods({});
@@ -1919,8 +2010,10 @@ export default function AllInAdminMagazinDashboard({
           location: locationCode, from: applied.from, to: applied.to,
         }).catch(() => ({ ok: true as const, methods: {} as Record<string, "cash" | "card"> })),
       ]);
+      if (requestId !== overviewRequestRef.current) return;
       setCorrectedLineMethods(correctedPayments.methods || {});
       setData(response);
+      setLoadedOverviewKey(overviewKey);
       setShiftDay(shiftResponse);
       setVoucherReport(voucherResult.result);
       setVoucherReportError(voucherResult.error);
@@ -1945,7 +2038,9 @@ export default function AllInAdminMagazinDashboard({
           : customerResult.error || "A jelenlegi tartozás adata nem ellenőrizhető.");
       }
     } catch (loadError: any) {
+      if (requestId !== overviewRequestRef.current) return;
       setData(null);
+      setLoadedOverviewKey(overviewKey);
       setCorrectedLineMethods({});
       setVoucherReport(null);
       setVoucherReportError("A pénzügyi adatok lekérése nem sikerült.");
@@ -1953,12 +2048,13 @@ export default function AllInAdminMagazinDashboard({
       setLiveDebtError("A jelenlegi tartozás lekérése sikertelen.");
       setError(loadError?.message || "Az üzleti vezérlőpult adatai nem tölthetők be.");
     } finally {
-      setLoading(false);
+      if (requestId === overviewRequestRef.current) setLoading(false);
     }
-  }, [locationCode, applied]);
+  }, [locationCode, applied, overviewKey]);
 
   useEffect(() => {
     void load();
+    return () => { overviewRequestRef.current += 1; };
   }, [load]);
 
   useEffect(() => {
@@ -2228,6 +2324,8 @@ export default function AllInAdminMagazinDashboard({
     }),
     [data?.recentSales, showCreditRowsInEventLog, showHistoricalCreditRows],
   );
+  const productDrilldownActive = hasProductDrilldown(applied, showHistoricalCreditRows);
+  const productCardPending = loading || loadedOverviewKey !== overviewKey;
   const eventLogProductCount = useMemo(
     () => eventLogSales.filter((sale) => !isPaymentSettlement(sale) && !isReturnOnly(sale)).length,
     [eventLogSales],
@@ -2881,12 +2979,20 @@ export default function AllInAdminMagazinDashboard({
             onSelect={(item) => applyInstantFilter({ category: applied.category === item.name ? "" : item.name })}
             onClear={() => applyInstantFilter({ category: "" })}
           />
-          <RankingBars title="Top termékek" subtitle="Forgalom • hitelbefizetésekkel együtt" items={data?.products || []} icon={ShoppingBag}
-            filterLabel="Termékkeresés" selectLabel="szűrés erre a termékre"
-            selectedName={applied.search}
-            onSelect={(item) => applyInstantFilter({ search: applied.search === item.name ? "" : item.name })}
-            onClear={() => applyInstantFilter({ search: "" })}
-          />
+          {productDrilldownActive ? (
+            <FilteredProductsCard sales={eventLogSales} brand={applied.brand} category={applied.category} search={applied.search}
+              pending={productCardPending} unavailable={!data} capped={(data?.recentSales?.length || 0) >= 500}
+              onSelect={(name) => applyInstantFilter({ search: applied.search === name ? "" : name })}
+              onClear={() => applyInstantFilter({ search: "" })}
+            />
+          ) : (
+            <RankingBars title="Top termékek" subtitle="Forgalom • hitelbefizetésekkel együtt" items={productCardPending ? [] : data?.products || []} icon={ShoppingBag}
+              filterLabel="Termékkeresés" selectLabel="szűrés erre a termékre"
+              selectedName={applied.search}
+              onSelect={(item) => applyInstantFilter({ search: applied.search === item.name ? "" : item.name })}
+              onClear={() => applyInstantFilter({ search: "" })}
+            />
+          )}
         </section>
 
         {/* Independent read-only ledger; never used as an input to the financial cards. */}
