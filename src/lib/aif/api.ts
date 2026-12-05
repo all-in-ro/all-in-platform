@@ -4712,6 +4712,8 @@ export type AifShopReservation = {
   releasedAt?: string | null;
   totalQty: number;
   totalValue: number;
+  fulfilledTotal?: number;
+  fulfilledDiscountTotal?: number;
   lines: AifShopReservationLine[];
 };
 
@@ -4773,7 +4775,20 @@ export function apiAifReleaseShopReservation(
   );
 }
 
-export function apiAifFulfillShopReservation(
+export type AifReservationDiscountChoice = {
+  lineId: string;
+  quantity: number;
+  expectedListPrice: number;
+  mode: "percent" | "amount";
+  value: number;
+};
+export type AifReservationDiscountPricing = {
+  version: 1;
+  lines: AifReservationDiscountChoice[];
+  expectedTotal: number;
+};
+
+export async function apiAifFulfillShopReservation(
   id: string,
   input: {
     location: string;
@@ -4781,21 +4796,31 @@ export function apiAifFulfillShopReservation(
     customerId?: string | null;
     note?: string | null;
     idempotencyKey: string;
+    discountPricing?: AifReservationDiscountPricing;
   },
 ) {
-  return fetchAifJSON<AifShopSaleResult & {
+  const result = await fetchAifJSON<AifShopSaleResult & {
     reservationId: string;
     reservationNumber?: string;
     attributedTo?: string;
     fulfilledBy?: string;
+    discountPricingVersion?: 1;
   }>(
-    `/shop-reservations/${encodeURIComponent(id)}/fulfill`,
+    `/shop-reservations/${encodeURIComponent(id)}/${input.discountPricing ? "fulfill-priced" : "fulfill"}`,
     {
       method: "POST",
       headers: input.idempotencyKey ? { "Idempotency-Key": input.idempotencyKey } : undefined,
       body: JSON.stringify(input),
     },
   );
+  if (!result || result.ok !== true || result.reservationId !== id) {
+    throw new Error("A félretett termék eladásának visszaigazolása hiányos. Ellenőrizd az előzményeket.");
+  }
+  if (input.discountPricing && (result.discountPricingVersion !== 1 ||
+      Math.round(Number(result.total) * 100) !== Math.round(input.discountPricing.expectedTotal * 100))) {
+    throw new Error("A végösszeg visszaigazolása eltér. Ne rögzítsd újra, ellenőrizd az előzményeket.");
+  }
+  return result;
 }
 
 export type AifShopIncomingLine = {
