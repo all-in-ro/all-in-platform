@@ -1623,11 +1623,12 @@ function hasProductDrilldown(filters: {
 }
 
 // AIF_GROUPED_FILTERED_CARDS_V2_20261205
+// AIF_PRODUCT_MODEL_ALIASES_V3_20261205: reporting only; original codes are preserved.
 // All drill-down cards use the exact same visible event rows, not independent
 // ranking queries. A payment is not automatically an additional physical sale.
 type FilteredGroup = {
   key: string; name: string; filterValue: string; code: string;
-  brands: string[]; categories: string[];
+  brands: string[]; categories: string[]; productCodes: string[];
   cents: number; qty: number; creditQty: number; settledQty: number;
   paymentCents: number; includedPaymentCents: number; paymentCount: number;
   unverifiedPaymentCount: number; returnCents: number; returnQty: number;
@@ -1639,6 +1640,30 @@ function groupText(value: unknown) {
 }
 function groupKey(value: unknown) {
   return groupText(value).toLocaleLowerCase("hu-HU");
+}
+// A stable code remains the primary identity. Different codes can share a
+// model group only when their visible metadata consistently identifies the
+// exact same model within the same brand and subcategory. No fuzzy matching.
+function filteredProductIdentity(sale: AifAdminShopRecentSale, index: number) {
+  const code = groupText(sale.productCode);
+  const variant = groupText(sale.variantId);
+  const barcode = groupText(sale.barcode);
+  return JSON.stringify([
+    "identity", groupKey(sale.brandName), code ? "code" : variant ? "variant" : barcode ? "barcode" : "row",
+    groupKey(code || variant || barcode || sale.lineId || sale.id || `unknown-${index}`),
+  ]);
+}
+function filteredProductModelKey(sale: AifAdminShopRecentSale) {
+  const normalize = (value: unknown) => groupKey(value).normalize("NFC").replace(/\s+/g, " ");
+  const brand = normalize(sale.brandName);
+  const category = normalize(sale.subcategoryName);
+  const name = normalize(sale.productTitle);
+  if (!groupText(sale.productCode) || !brand || !category || !name ||
+    ["ismeretlen", "ismeretlen márka", "nincs márka", "-", "–"].includes(brand) ||
+    ["ismeretlen", "nincs alkategória", "-", "–"].includes(category) ||
+    ["ismeretlen", "ismeretlen termék", "nincs mentett termék", "termék", "-", "–"].includes(name) ||
+    name === normalize(sale.productCode)) return null;
+  return JSON.stringify(["model", brand, category, name]);
 }
 function groupCents(value: unknown) {
   return Math.round(numberValue(value) * 100);
@@ -1661,30 +1686,40 @@ function groupFilteredEvents(sales: AifAdminShopRecentSale[], by: "product" | "c
   const visibleIssues = new Set(events.filter(sale => !isPaymentSettlement(sale) &&
     String(sale.recordType || "sale") === "sale" && sale.status === "completed")
     .map(sale => groupText(sale.lineId || sale.id)).filter(Boolean));
+  // Resolve aliases before processing any payments so the credit-line identity
+  // and all previous accounting rules remain exactly as before. A code with
+  // conflicting titles/categories is kept as a code group, not used as a bridge.
+  const modelByIdentity = new Map<string, string | null>();
+  const identities = by === "product" ? events.map(filteredProductIdentity) : [];
+  if (by === "product") events.forEach((sale, index) => {
+    const identity = identities[index];
+    const model = filteredProductModelKey(sale);
+    if (!modelByIdentity.has(identity)) modelByIdentity.set(identity, model);
+    else if (modelByIdentity.get(identity) !== model) modelByIdentity.set(identity, null);
+  });
   const groups = new Map<string, FilteredGroup>();
   const credits = new Map<string, { group: FilteredGroup; cents: number; target: number; qty: number; valid: boolean; count: number }>();
-  for (const sale of events) {
+  for (const [index, sale] of events.entries()) {
     const code = groupText(sale.productCode);
     const brand = groupText(sale.brandName);
     const category = groupText(sale.subcategoryName) || "Nincs alkategória";
     const name = groupText(sale.productTitle) || code || "Nincs mentett termék";
-    const variant = groupText(sale.variantId);
     const barcode = groupText(sale.barcode);
-    // Product codes identify the model, not the size/color. Guard against
-    // unrelated brands reusing a code. Missing codes do not merge by title.
-    const key = by === "category" ? groupKey(category) : JSON.stringify([
-      groupKey(brand), code ? "code" : variant ? "variant" : barcode ? "barcode" : "row",
-      groupKey(code || variant || barcode || sale.lineId || sale.id || `unknown-${groups.size}`),
-    ]);
+    const key = by === "category" ? groupKey(category) : (modelByIdentity.get(identities[index]) || identities[index]);
     let group = groups.get(key);
     if (!group) {
       group = { key, name: by === "category" ? category : name,
         filterValue: by === "category" ? category : code || barcode || (name === "Nincs mentett termék" ? "" : name),
-        code: by === "product" ? code : "", brands: [], categories: [],
+        code: by === "product" ? code : "", brands: [], categories: [], productCodes: [],
         cents: 0, qty: 0, creditQty: 0, settledQty: 0, paymentCents: 0,
         includedPaymentCents: 0, paymentCount: 0, unverifiedPaymentCount: 0,
         returnCents: 0, returnQty: 0, exchangeQty: 0, invalidCount: 0, warning: false };
       groups.set(key, group);
+    }
+    if (by === "product" && code && !group.productCodes.some(value => groupKey(value) === groupKey(code))) {
+      group.productCodes.push(code);
+      // A name search retains both the old and new codes, unlike a code-only search.
+      if (group.productCodes.length > 1) group.filterValue = group.name;
     }
     if (brand && !group.brands.some(value => groupKey(value) === groupKey(brand))) group.brands.push(brand);
     if (!group.categories.some(value => groupKey(value) === groupKey(category))) group.categories.push(category);
@@ -1751,14 +1786,16 @@ function groupFilteredEvents(sales: AifAdminShopRecentSale[], by: "product" | "c
 function FilteredGroupRow({ group, categoryRow = false, active, onSelect }: {
   group: FilteredGroup; categoryRow?: boolean; active: boolean; onSelect: (value: string) => void;
 }) {
-  const details = categoryRow ? "" : [...group.brands, ...group.categories, group.code].filter(Boolean).join(" · ");
+  const codeLabel = group.productCodes.length > 1 ? `${integer(group.productCodes.length)} cikkszám` : group.code;
+  const details = categoryRow ? "" : [...group.brands, ...group.categories, codeLabel].filter(Boolean).join(" · ");
+  const detailsTitle = categoryRow ? undefined : [...group.brands, ...group.categories, ...group.productCodes].filter(Boolean).join(" · ") || undefined;
   const content = <>
     <div className="flex min-w-0 items-start justify-between gap-2 text-xs">
       <span className="min-w-0 break-words leading-relaxed text-white/90" title={group.name}>{group.name}</span>
       <span className="shrink-0 whitespace-nowrap tabular-nums text-[#d7fffd]">{money(group.cents / 100)}</span>
     </div>
     <div className="mt-1 flex min-w-0 items-start justify-between gap-2 text-[10px] leading-snug text-white/50">
-      <span className="min-w-0 break-words">{details}</span>
+      <span className="min-w-0 break-words" title={detailsTitle}>{details}</span>
       <span className="shrink-0 text-right tabular-nums text-[#d7fffd]/85">{integer(group.qty)} db</span>
     </div>
     {(group.paymentCount > 0 || group.creditQty > 0 || group.returnQty > 0 || group.exchangeQty > 0 || group.invalidCount > 0 || group.warning) ?
@@ -1789,7 +1826,7 @@ function FilteredProductsCard({ sales, brand, category, search, pending, unavail
     <section className={`${card} min-w-0 p-4`} aria-label="Szűrt termékek" aria-busy={pending}>
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[9px] uppercase tracking-[0.14em] text-white/42">Eseménynapló · termékkód szerint összevonva</p>
+          <p className="text-[9px] uppercase tracking-[0.14em] text-white/42">Eseménynapló · modell szerint összevonva</p>
           <h3 className="mt-1 text-base text-white">Szűrt termékek</h3>
         </div>
         <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#7bd7d4]/22 bg-[#2a8d8b]/12 text-[#bff8f5]">
@@ -1806,7 +1843,7 @@ function FilteredProductsCard({ sales, brand, category, search, pending, unavail
       </div> : null}
       {pending ? <div role="status" className="mt-4 flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-8 text-xs text-white/55"><Loader2 size={16} className="animate-spin text-[#8ee6e2]" /> Szűrt termékek betöltése…</div>
       : unavailable ? <div role="status" className="mt-4 rounded-xl border border-white/12 px-3 py-8 text-center text-xs text-white/55">A szűrt terméklista nem tölthető be.</div>
-      : groups.length ? <div className="mt-3 max-h-[440px] space-y-1.5 overflow-y-auto pr-1" aria-label="Termékkód szerint összevont tételek">
+      : groups.length ? <div className="mt-3 max-h-[440px] space-y-1.5 overflow-y-auto pr-1" aria-label="Modell szerint összevont tételek">
         {groups.map(group => <FilteredGroupRow key={group.key} group={group} active={Boolean(search && groupKey(search) === groupKey(group.filterValue))} onSelect={onSelect} />)}
       </div> : <div className="mt-4 rounded-2xl border border-dashed border-white/14 bg-white/[0.03] px-4 py-8 text-center text-xs text-white/50">Nincs a szűrésnek megfelelő tétel.</div>}
       {!pending && !unavailable && groups.some(group => group.exchangeQty > 0 || group.creditQty > 0 || group.returnQty > 0) ? <p className="mt-2 text-[10px] leading-relaxed text-white/50">A látható tételek és befizetések értéke; a csere elvitt értéke nem azonos a pénzügyi különbözettel.</p> : null}
@@ -1822,7 +1859,7 @@ function CategoryTotalsCard({ sales, ranking, filtered, selected, pending, unava
 }) {
   const groups = useMemo(() => groupFilteredEvents(sales, "category"), [sales]);
   const rows: FilteredGroup[] = filtered ? groups : ranking.slice(0,7).map(item => ({
-    key: groupKey(item.name), name: item.name, filterValue: item.name, code: "", brands: [], categories: [],
+    key: groupKey(item.name), name: item.name, filterValue: item.name, code: "", brands: [], categories: [], productCodes: [],
     cents: groupCents(item.revenue), qty: numberValue(item.qty), creditQty: 0, settledQty: 0,
     paymentCents: 0, includedPaymentCents: 0, paymentCount: 0, unverifiedPaymentCount: 0,
     returnCents: 0, returnQty: 0, exchangeQty: 0, invalidCount: 0, warning: false,
