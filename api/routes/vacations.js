@@ -1,6 +1,7 @@
 import express from "express";
 import crypto from "crypto";
 import fs from "fs";
+import { loadAifActiveCodeModules } from "./aif/shopModules.js";
 
 // ALL IN – Vacations / time-off
 // Admin-only endpoints.
@@ -397,28 +398,23 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
   async function requireVacationEmployee(req, res, next) {
     try {
       const requestedName = sessionEmployeeName(req);
-      const shopId = norm(req.session?.shopId);
+      const shopId = norm(req.session?.shopId || req.session?.shop_id);
       if (!requestedName || !shopId) {
         return res.status(403).json({ error: "Saját névre szóló dolgozói belépés szükséges." });
       }
-      const codeId = norm(req.session?.codeId);
-      // A név az ellenőrzött munkamenetből jön. Query/body/header névvel
-      // nem lehet másik dolgozó adatait kiválasztani.
-      const employee = await pool.query(
-        `SELECT trim(name) AS name
-         FROM login_codes
-         WHERE shop_id=$2 AND revoked_at IS NULL
-           AND (expires_at IS NULL OR expires_at > now())
-           AND ($3::text='' OR id::text=$3)
-           AND lower(regexp_replace(btrim(name), '[[:space:]]+', ' ', 'g')) =
-               lower(regexp_replace(btrim($1), '[[:space:]]+', ' ', 'g'))
-         ORDER BY id LIMIT 1`,
-        [requestedName, shopId, codeId]
-      );
-      if (!employee.rowCount) {
-        return res.status(403).json({ error: "A saját dolgozói belépőkód nem azonosítható vagy már inaktív." });
+      const codeId = norm(req.session?.codeId || req.session?.loginCodeId || req.session?.login_code_id);
+      // Same effective module configuration as the admin picker. Never accept a
+      // client-supplied actor or fall back from an invalid session code ID.
+      const matches = await loadAifActiveCodeModules(pool, {
+        shopId, actor: requestedName, ...(codeId ? { codeId } : {}),
+      });
+      if (matches.length !== 1) {
+        return res.status(403).json({ error: "A saját dolgozói belépőkód nem azonosítható egyértelműen vagy már inaktív." });
       }
-      req.vacationEmployeeName = employee.rows[0].name;
+      if (!matches[0].modules.includes("vacations")) {
+        return res.status(403).json({ error: "A Szabadságok modul nincs engedélyezve ehhez a belépőkódhoz." });
+      }
+      req.vacationEmployeeName = matches[0].name;
       next();
     } catch (error) {
       console.error("vacation employee resolution failed", error);
@@ -497,23 +493,18 @@ export default function createVacationsRouter({ pool, requireAuthed, requireAdmi
   }
 
   // GET /api/admin/vacations/employees
-  // Pull employees from the existing "user creation" module (login_codes).
-  // We intentionally ignore shops here (as requested).
+  // Only active employees whose effective module list includes vacations.
+  // Historical records and pending requests are deliberately NOT filtered or
+  // deleted when a login code is disabled or its permissions change.
   router.get("/employees", requireAdminOrSecret, async (req, res) => {
     try {
-      // Names come from login_codes.name (created in the Users module).
-      const r = await pool.query(
-        `
-        SELECT DISTINCT trim(name) AS name
-        FROM login_codes
-        WHERE name IS NOT NULL AND trim(name) <> ''
-        ORDER BY trim(name) ASC
-        `
-      );
-      res.json({ items: r.rows.map((x) => ({ name: x.name })) });
+      const codes = await loadAifActiveCodeModules(pool);
+      const names = [...new Set(codes.filter(code => code.modules.includes("vacations")).map(code => code.name))];
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ items: names.map(name => ({ name })) });
     } catch (e) {
       console.error("vacations employees failed", e);
-      res.status(500).json({ error: "Failed to load employees" });
+      res.status(500).json({ error: "A szabadságjogosultságok alapján szűrt dolgozólista nem tölthető be." });
     }
   });
 
