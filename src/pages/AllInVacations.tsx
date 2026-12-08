@@ -337,6 +337,12 @@ function initials(name: string) {
   return (parts.slice(0, 2).map((part) => part[0]?.toUpperCase()).join("") || "-").slice(0, 2);
 }
 
+function validEntryDate(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const time = Date.parse(`${value}T00:00:00Z`);
+  return Number.isFinite(time) && new Date(time).toISOString().slice(0, 10) === value;
+}
+
 function countVacationPeriod(dayFrom: string, dayTo: string, workingDays: number[]) {
   const start = new Date(`${dayFrom}T00:00:00Z`);
   const end = new Date(`${dayTo || dayFrom}T00:00:00Z`);
@@ -575,6 +581,12 @@ function AllInSelect({
 const VAC_MONTHS = ["január", "február", "március", "április", "május", "június", "július", "augusztus", "szeptember", "október", "november", "december"] as const;
 const VAC_WEEKDAYS = ["H", "K", "Sze", "Cs", "P", "Szo", "V"] as const;
 
+function vacationTodayIso() {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Bucharest", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const part = (type: string) => parts.find(item => item.type === type)?.value || "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
 function VacationDatePicker({
   value,
   onChange,
@@ -585,14 +597,14 @@ function VacationDatePicker({
   ariaLabel: string;
 }) {
   const [open, setOpen] = useState(false);
-  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : new Date().toISOString().slice(0, 10);
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : vacationTodayIso();
   const [year, month] = normalized.split("-").map(Number);
   const [viewYear, setViewYear] = useState(year);
   const [viewMonth, setViewMonth] = useState(month - 1);
 
   useEffect(() => {
     if (!open) return;
-    const valid = /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : new Date().toISOString().slice(0, 10);
+    const valid = /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : vacationTodayIso();
     const [y, m] = valid.split("-").map(Number);
     setViewYear(y);
     setViewMonth(m - 1);
@@ -615,7 +627,7 @@ function VacationDatePicker({
     date.setUTCDate(start.getUTCDate() + index);
     return date;
   });
-  const today = new Date().toISOString().slice(0, 10);
+  const today = vacationTodayIso();
   const toIso = (date: Date) => `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
   const shiftMonth = (delta: number) => {
     const next = new Date(Date.UTC(viewYear, viewMonth + delta, 1, 12));
@@ -628,15 +640,17 @@ function VacationDatePicker({
       <button
         type="button"
         aria-label={ariaLabel}
+        aria-haspopup="dialog"
+        aria-expanded={open}
         onClick={() => setOpen(true)}
         className="flex h-10 w-full min-w-0 items-center justify-between gap-2 overflow-hidden rounded-xl border border-white/18 bg-[#344154] px-3 text-left text-[12px] text-white outline-none transition hover:bg-[#3d4b5f] focus:border-[#7bd7d4]/55 focus:ring-2 focus:ring-[#7bd7d4]/16"
       >
-        <span className="flex min-w-0 flex-1 items-center gap-2"><CalendarDays className="h-3.5 w-3.5 shrink-0 text-[#8ee6e2]" /><span className="truncate">{formatRequestDate(value)}</span></span>
+        <span className="flex min-w-0 flex-1 items-center gap-2"><CalendarDays className="h-3.5 w-3.5 shrink-0 text-[#8ee6e2]" /><span className={`truncate ${value ? "text-white" : "text-white/65"}`}>{value ? formatRequestDate(value) : "Dátum választása"}</span></span>
         <ChevronDown className="h-3.5 w-3.5 shrink-0 text-white/50" />
       </button>
       {open && typeof document !== "undefined" ? createPortal(
         <div className="fixed inset-0 z-[2147483300] grid place-items-center bg-slate-950/72 p-4 backdrop-blur-sm" onMouseDown={(event) => { if (event.currentTarget === event.target) setOpen(false); }}>
-          <div className="w-full max-w-[310px] overflow-hidden rounded-[24px] border border-[#8ce7e2]/42 bg-[#202c3d] p-3 text-white shadow-[0_32px_90px_rgba(2,6,23,0.78)]" onMouseDown={(event) => event.stopPropagation()}>
+          <div role="dialog" aria-modal="true" aria-label={`${ariaLabel} naptár`} className="w-full max-w-[310px] overflow-hidden rounded-[24px] border border-[#8ce7e2]/42 bg-[#202c3d] p-3 text-white shadow-[0_32px_90px_rgba(2,6,23,0.78)]" onMouseDown={(event) => event.stopPropagation()}>
             <div className="flex items-center justify-between gap-3 rounded-xl border border-white/9 bg-[#29374b] px-2 py-2">
               <button type="button" onClick={() => shiftMonth(-1)} className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/12 bg-white/[0.04] text-white/78"><ChevronLeft className="h-4 w-4" /></button>
               <div className="min-w-0 text-center"><div className="text-[8px] uppercase tracking-[0.14em] text-[#cffffd]/45">Dátum</div><div className="mt-0.5 text-[14px] text-white">{viewYear}. {VAC_MONTHS[viewMonth]}</div></div>
@@ -653,6 +667,8 @@ function VacationDatePicker({
                   <button
                     key={iso}
                     type="button"
+                    aria-label={iso}
+                    aria-pressed={active}
                     onClick={() => { onChange(iso); setOpen(false); }}
                     className={`relative flex h-9 items-center justify-center rounded-lg border text-[11px] transition ${active ? "border-[#bff8f5]/60 bg-[#2a8d8b] text-white" : currentMonth ? "border-transparent bg-white/[0.025] text-white/82 hover:bg-white/[0.08]" : "border-transparent text-white/22"}`}
                   >
@@ -788,10 +804,11 @@ export default function AllInVacations({ api }: { api?: string }) {
   }, [selected, monthFrom, monthTo, mobilePane, restoredView]);
 
   // Create
-  const [day, setDay] = useState<string>(new Date().toISOString().slice(0, 10));
-  const [dayTo, setDayTo] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [day, setDay] = useState<string>("");
+  const [dayTo, setDayTo] = useState<string>("");
+  const [draftEmployee, setDraftEmployee] = useState(selected);
   const [kind, setKind] = useState<TimeEvent["kind"]>("vacation");
-  const [shortHours, setShortHours] = useState<number>(4);
+  const [shortHours, setShortHours] = useState<number | "">("");
   const [note, setNote] = useState<string>("");
   const [saveErr, setSaveErr] = useState("");
   const [saveBusy, setSaveBusy] = useState(false);
@@ -805,25 +822,31 @@ export default function AllInVacations({ api }: { api?: string }) {
     employee: string; kind: TimeEvent["kind"]; from: string; to: string;
     count: number; note: string; grantId: string | null;
   } | null>(null);
-  useEffect(() => { setSavedEntry(null); setSaveErr(""); }, [selected]);
 
   // Compensation (tartozas / kompenzacio)
-  const [compDay, setCompDay] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [compDay, setCompDay] = useState<string>("");
   const [compUnit, setCompUnit] = useState<"day" | "hour">("hour");
   const [compDir, setCompDir] = useState<"credit" | "debit">("credit");
-  const [compAmount, setCompAmount] = useState<number>(2);
+  const [compAmount, setCompAmount] = useState<number | "">("");
   const [compNote, setCompNote] = useState<string>("");
   const [compErr, setCompErr] = useState<string>("");
   const [compBusy, setCompBusy] = useState(false);
 
-  // Keep period end sane when switching types / changing start day.
+  const compLockRef = useRef(false);
+  const compConfirmDraftRef = useRef("");
+  // Viewing a worker is not an instruction to create an entry. Never carry
+  // another worker's unsaved dates, hours or notes into a new worker's form.
+  const resetEntryDraft = () => {
+    setDay(""); setDayTo(""); setShortHours(""); setNote(""); setSaveErr("");
+  };
+  const resetCompDraft = () => {
+    setCompDay(""); setCompAmount(""); setCompNote(""); setCompErr("");
+    setCompDir("credit"); setCompUnit("hour");
+  };
   useEffect(() => {
-    if (kind === "short") return;
-    if (!dayTo) setDayTo(day);
-    // If start > end, align end to start.
-    if (day && dayTo && day > dayTo) setDayTo(day);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kind, day]);
+    setDraftEmployee(selected);
+    resetEntryDraft(); resetCompDraft(); setSavedEntry(null);
+  }, [selected]);
 
   // Confirm modal
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -1132,11 +1155,8 @@ export default function AllInVacations({ api }: { api?: string }) {
   };
 
   const openVacationRequestPdf = () => {
-    if (kind !== "vacation") {
-      setSaveErr("Hivatalos szabadságkérés csak szabadság időszakra készül.");
-      return;
-    }
-    openVacationRequestPdfForPeriod(day, (dayTo || day).trim(), note);
+    if (!canPrintDraft) return;
+    openVacationRequestPdfForPeriod(day, dayTo, note);
   };
 
   const fetchEmployees = async () => {
@@ -1511,10 +1531,35 @@ export default function AllInVacations({ api }: { api?: string }) {
   }, [compSummary, selected]);
 
   const monthLabel = useMemo(() => formatMonthRangeLabel(monthFrom, monthTo), [monthFrom, monthTo]);
-  const vacationPreview = useMemo(
-    () => countVacationPeriod(day, dayTo || day, vacationSettings.workingDays),
-    [day, dayTo, vacationSettings.workingDays]
-  );
+  const vacationPreview = useMemo(() => {
+    if (!validEntryDate(day) || !validEntryDate(dayTo) || dayTo < day ||
+        (Date.parse(dayTo) - Date.parse(day)) / 86400000 >= 62) {
+      return { calendarDays: 0, workingDays: 0, excludedDays: 0 };
+    }
+    return countVacationPeriod(day, dayTo, vacationSettings.workingDays);
+  }, [day, dayTo, vacationSettings.workingDays]);
+
+  const hasEntryEmployee = Boolean(selected && draftEmployee === selected &&
+    employees.some(employee => empKey(employee.name) === empKey(selected)));
+  const entryValidationError = !hasEntryEmployee ? "Válassz jogosult dolgozót."
+    : !validEntryDate(day) ? "Válaszd ki a dátumot."
+    : kind === "short" ? (shortHours === "" || !Number.isInteger(shortHours) || shortHours < 1 || shortHours > 12
+      ? "Add meg az elkérés óraszámát (1–12)." : "")
+    : !validEntryDate(dayTo) ? "Válaszd ki a záró dátumot."
+    : dayTo < day ? "A záró dátum nem lehet a kezdő dátum előtt."
+    : (Date.parse(dayTo) - Date.parse(day)) / 86400000 >= 62 ? "Legfeljebb 62 naptári nap rögzíthető egyszerre."
+    : vacationPreview.workingDays <= 0 ? "A kiválasztott időszakban nincs elszámolható munkanap."
+    : kind === "granted" && note.trim().length > 1000 ? "A megjegyzés legfeljebb 1000 karakter lehet." : "";
+  const canSaveEntry = !saveBusy && !compBusy && !entryValidationError;
+  const canPrintDraft = kind === "vacation" && canSaveEntry;
+  const compValidationError = !hasEntryEmployee ? "Válassz jogosult dolgozót."
+    : !validEntryDate(compDay) ? "Válaszd ki a dátumot."
+    : compAmount === "" || !Number.isInteger(compAmount) || compAmount < 1 || compAmount > (compUnit === "hour" ? 12 : 31)
+      ? `Add meg a mennyiséget (1–${compUnit === "hour" ? 12 : 31}).`
+    : !compNote.trim() ? "A megjegyzés kötelező." : "";
+  const canSaveComp = !compBusy && !saveBusy && !compValidationError;
+  const compDraftSignature = JSON.stringify([selected, compDay, compDir, compUnit, compAmount, compNote]);
+  const inactiveSaveClass = "inline-flex h-9 items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-white/18 bg-[#4b5362] px-3 text-xs text-white/60 disabled:cursor-not-allowed";
 
   const selectedShortHours = useMemo(() => {
     const emp = selected.trim();
@@ -1530,47 +1575,11 @@ export default function AllInVacations({ api }: { api?: string }) {
   }, [items, selected]);
 
   const save = async () => {
-    if (saveLockRef.current) return;
+    if (saveLockRef.current || compLockRef.current) return;
+    if (!canSaveEntry) { if (entryValidationError) setSaveErr(entryValidationError); return; }
     setSaveErr("");
     setSavedEntry(null);
     const emp = selected.trim();
-    if (!emp) {
-      setSaveErr("Válassz alkalmazottat.");
-      return;
-    }
-    if (!/\d{4}-\d{2}-\d{2}/.test(day)) {
-      setSaveErr("A dátum formátuma hibás.");
-      return;
-    }
-
-    if (kind !== "short") {
-      const end = (dayTo || day).trim();
-      if (!/\d{4}-\d{2}-\d{2}/.test(end)) {
-        setSaveErr("A periódus vége dátum formátuma hibás.");
-        return;
-      }
-      if (end < day) {
-        setSaveErr("A periódus vége nem lehet a kezdő dátum előtt.");
-        return;
-      }
-    }
-
-    if (kind === "short") {
-      const h = Number(shortHours);
-      if (!Number.isFinite(h) || h < 1 || h > 12) {
-        setSaveErr("Az elkérezés óraszáma 1 és 12 között kell legyen.");
-        return;
-      }
-    }
-
-    if (kind === "granted" && note.trim().length > 1000) {
-      setSaveErr("A megjegyzés legfeljebb 1000 karakter lehet.");
-      return;
-    }
-    if (kind !== "short" && vacationPreview.workingDays <= 0) {
-      setSaveErr("A kiválasztott időszakban nincs elszámolható munkanap.");
-      return;
-    }
     saveLockRef.current = true;
     setSaveBusy(true);
     try {
@@ -1581,10 +1590,10 @@ export default function AllInVacations({ api }: { api?: string }) {
       };
       if (kind === "short") {
         payload.day = day;
-        payload.hoursOff = Math.trunc(Number(shortHours) || 4);
+        payload.hoursOff = Number(shortHours);
       } else {
         payload.dayFrom = day;
-        payload.dayTo = (dayTo || day).trim();
+        payload.dayTo = dayTo;
       }
 
       const r = await fetch(`${apiBase}/admin/vacations${kind === "granted" ? "/grants" : ""}`, {
@@ -1600,10 +1609,10 @@ export default function AllInVacations({ api }: { api?: string }) {
         throw new Error("Hiányos mentési visszaigazolás. Ellenőrizd az előzményeket, mielőtt újra mentenél.");
       }
       setSavedEntry({
-        employee: emp, kind, from: day, to: kind === "short" ? day : (dayTo || day),
+        employee: emp, kind, from: day, to: kind === "short" ? day : dayTo,
         count: savedCount, note: note.trim(), grantId: kind === "granted" ? String(j.grantId) : null,
       });
-      setNote("");
+      resetEntryDraft();
       if (kind !== "short") {
         const skippedDays = Number(j?.skippedDays ?? 0);
         setPageNotice(`${emp}: ${savedCount} ${kind === "granted" ? "plusz szabadnap elmentve" : "szabadságnap rögzítve"}${skippedDays > 0 ? `, ${skippedDays} pihenőnap kihagyva` : ""}.`);
@@ -1628,37 +1637,12 @@ export default function AllInVacations({ api }: { api?: string }) {
   };
 
   async function saveComp() {
+    if (compLockRef.current || saveLockRef.current) return;
+    if (!canSaveComp) { if (compValidationError) setCompErr(compValidationError); return; }
     setCompErr("");
     const emp = selected.trim();
-    if (!emp) {
-      setCompErr("Válassz alkalmazottat.");
-      return;
-    }
-    if (!/\d{4}-\d{2}-\d{2}/.test(compDay)) {
-      setCompErr("A dátum formátuma hibás.");
-      return;
-    }
-    if (!compNote.trim()) {
-      setCompErr("A megjegyzés kötelező.");
-      return;
-    }
-
-    const a = Math.trunc(Number(compAmount));
-    if (!Number.isFinite(a) || a <= 0) {
-      setCompErr("A mennyiség legyen pozitív szám.");
-      return;
-    }
-    if (compUnit === "hour" && a > 12) {
-      setCompErr("Óránál maximum 12 legyen.");
-      return;
-    }
-    if (compUnit === "day" && a > 31) {
-      setCompErr("Napnál maximum 31 legyen.");
-      return;
-    }
-
-    const signed = compDir === "credit" ? a : -a;
-
+    const signed = compDir === "credit" ? Number(compAmount) : -Number(compAmount);
+    compLockRef.current = true;
     setCompBusy(true);
     try {
       const payload = {
@@ -1676,13 +1660,15 @@ export default function AllInVacations({ api }: { api?: string }) {
         body: JSON.stringify(payload),
       });
       const j = await r.json().catch(() => null);
-      if (!r.ok) throw new Error(String(j?.error || j?.message || `HTTP ${r.status}`));
+      if (!r.ok || j?.ok !== true) throw new Error(String(j?.error || j?.message || "A szerver nem igazolta a kompenzáció mentését. Ellenőrizd az előzményeket, mielőtt újra mentenél."));
 
-      setCompNote("");
+      resetCompDraft();
+      setPageNotice(`${emp}: a kompenzáció elmentve.`);
       await fetchList(emp);
     } catch (e: any) {
       setCompErr(String(e?.message || e || "Hiba"));
     } finally {
+      compLockRef.current = false;
       setCompBusy(false);
     }
   }
@@ -1755,8 +1741,10 @@ export default function AllInVacations({ api }: { api?: string }) {
   };
 
   const openSaveCompConfirm = () => {
+    if (!canSaveComp || compLockRef.current || saveLockRef.current) return;
+    compConfirmDraftRef.current = compDraftSignature;
     setConfirmTitle("Kompenzáció mentése");
-    setConfirmMsg("Mentsem ezt a kompenzációs eseményt?");
+    setConfirmMsg(`${selected} • ${formatRequestDate(compDay)} • ${compDir === "credit" ? "Tartozunk" : "Kiegyenlítés"}: ${compAmount} ${compUnit === "hour" ? "óra" : "nap"}. Mentsem?`);
     setConfirmId(null);
     setConfirmAction("saveComp");
     setConfirmOpen(true);
@@ -1807,6 +1795,12 @@ export default function AllInVacations({ api }: { api?: string }) {
     }
 
     if (action === "saveComp") {
+      const confirmedDraft = compConfirmDraftRef.current;
+      compConfirmDraftRef.current = "";
+      if (confirmedDraft !== compDraftSignature || !canSaveComp) {
+        setCompErr("A kompenzáció adatai megváltoztak. Ellenőrizd, majd indítsd újra a mentést.");
+        return;
+      }
       await saveComp();
     }
   };
@@ -1901,7 +1895,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                         : "border-[#b7f1ed]/18 bg-[#55717a] hover:border-[#b7f1ed]/34 hover:bg-[#607d84]")
                   }
                   onClick={() => {
-                    if (saveLockRef.current) return;
+                    if (saveLockRef.current || compLockRef.current) return;
                     setSelected(e.name);
                     if (isMobile) setMobilePane("details");
                   }}
@@ -2143,14 +2137,14 @@ export default function AllInVacations({ api }: { api?: string }) {
       <section id="vacation-new-entry" className={panel}>
         <div className={panelHead}>
           <div>
-            <div className="text-[10px] uppercase tracking-[0.17em] text-white/40">Új távollét</div>
+            <div className="text-[10px] uppercase tracking-[0.17em] text-white/65">Vezetői rögzítés · új távollét</div>
             <div className="mt-1 flex items-center gap-2 text-base"><CalendarPlus className="h-4 w-4" /> Szabadság, plusz szabadnap vagy elkérés rögzítése</div>
           </div>
           <span className="rounded-full border border-white/12 bg-white/[0.06] px-2.5 py-1 text-[10px] text-white/55">{selected || "Nincs kiválasztva"}</span>
         </div>
         <div className="p-4">
 
-        <fieldset disabled={saveBusy} className="min-w-0 disabled:opacity-70">
+        <fieldset disabled={saveBusy || compBusy || !hasEntryEmployee} className="min-w-0 disabled:opacity-70">
         <div className="mb-4">
           <div className="mb-2 text-[10px] uppercase tracking-[0.10em] text-white/65">Mit szeretnél rögzíteni?</div>
           <div className="grid gap-2 sm:grid-cols-3" role="group" aria-label="Távollét típusa">
@@ -2160,7 +2154,7 @@ export default function AllInVacations({ api }: { api?: string }) {
               { value: "short", label: "Elkérezés", Icon: Clock3 },
             ] as const).map(({ value, label, Icon }) => (
               <button key={value} type="button" aria-pressed={kind === value}
-                onClick={() => { setKind(value); setSaveErr(""); setSavedEntry(null); }}
+                onClick={() => { if (value !== kind) { setKind(value); resetEntryDraft(); setSavedEntry(null); } }}
                 className={`flex min-h-12 items-center justify-center gap-2 rounded-xl border px-3 py-2 text-sm transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9be9e5] ${kind === value ? (value === "granted" ? "border-amber-200/70 bg-[#70572f] text-white" : "border-[#9be9e5]/55 bg-[#2a8d8b] text-white") : "border-white/18 bg-[#293548] text-white/78 hover:bg-white/10"}`}>
                 <Icon className="h-4 w-4 shrink-0" />{label}
                 {kind === value ? <CheckCircle2 className="h-4 w-4 shrink-0" /> : null}
@@ -2177,22 +2171,22 @@ export default function AllInVacations({ api }: { api?: string }) {
                   value={day}
                   ariaLabel="Kezdő nap"
                   onChange={(value) => {
-                    setDay(value);
+                    setDay(value); setSaveErr(""); setSavedEntry(null);
                     if (!dayTo || dayTo < value) setDayTo(value);
                   }}
                 />
               </label>
               <label className="grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46">Vége
-                <VacationDatePicker value={dayTo} ariaLabel="Szabadság vége" onChange={setDayTo} />
+                <VacationDatePicker value={dayTo} ariaLabel="Szabadság vége" onChange={value => { setDayTo(value); setSaveErr(""); setSavedEntry(null); }} />
               </label>
             </>
           ) : (
             <>
               <label className="grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46">Dátum
-                <VacationDatePicker value={day} ariaLabel="Elkérezés dátuma" onChange={setDay} />
+                <VacationDatePicker value={day} ariaLabel="Elkérezés dátuma" onChange={value => { setDay(value); setSaveErr(""); setSavedEntry(null); }} />
               </label>
               <label className="grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46">Óra
-                <input type="number" min={1} max={12} step={1} className={input} value={shortHours} onChange={(event) => setShortHours(Number(event.target.value))} />
+                <input type="number" min={1} max={12} step={1} className={input} aria-label="Elkérezés óraszáma" placeholder="1–12" value={shortHours} onChange={(event) => setShortHours(event.target.value === "" ? "" : Number(event.target.value))} />
               </label>
             </>
           )}
@@ -2216,19 +2210,19 @@ export default function AllInVacations({ api }: { api?: string }) {
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 text-xs leading-relaxed text-white/75">
               <p className="text-sm text-white">{selected || "Válassz dolgozót"} • {fmtKind(kind)}</p>
-              <p className="mt-1">{kind === "short" ? `${formatRequestDate(day)} • ${shortHours} óra` : `${formatRequestDate(day)}${dayTo !== day ? ` – ${formatRequestDate(dayTo)}` : ""} • ${vacationPreview.workingDays} nap`}</p>
-              <p className="mt-1 text-amber-100">{saveBusy ? "Mentés folyamatban…" : savedEntry && empKey(savedEntry.employee) === empKey(selected) ? "Az előző bejegyzés elmentve. Új bejegyzéshez válassz másik időszakot." : "A bejegyzés csak a Mentés gombbal kerül a nyilvántartásba."}</p>
+              <p className="mt-1">{!day && !dayTo ? "Nincs kiválasztott dátum." : kind === "short" ? `${formatRequestDate(day)}${shortHours === "" ? "" : ` • ${shortHours} óra`}` : `${formatRequestDate(day)}${dayTo && dayTo !== day ? ` – ${formatRequestDate(dayTo)}` : ""}${vacationPreview.calendarDays ? ` • ${vacationPreview.workingDays} nap` : ""}`}</p>
+              <p className="mt-1 text-white/80">{saveBusy ? "Mentés folyamatban…" : entryValidationError || "Új, vezetői bejegyzés. Csak a Mentés gombbal kerül a nyilvántartásba."}</p>
             </div>
-            <button type="button" disabled={saveBusy || !selected} onClick={() => void save()}
-              className="inline-flex min-h-12 w-full shrink-0 items-center justify-center gap-2.5 rounded-xl border border-emerald-200/65 bg-[#108D8B] px-5 py-3 text-sm font-semibold text-white shadow-[0_6px_20px_rgba(16,141,139,0.32)] transition hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9be9e5] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
-              style={{ backgroundColor: "#108D8B" }}>
+            <button type="button" disabled={!canSaveEntry} onClick={() => void save()}
+              className={`inline-flex min-h-12 w-full shrink-0 items-center justify-center gap-2.5 rounded-xl border px-5 py-3 text-sm font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9be9e5] disabled:cursor-not-allowed sm:w-auto ${canSaveEntry ? "border-emerald-200/65 bg-[#108D8B] text-white shadow-[0_6px_20px_rgba(16,141,139,0.32)] hover:brightness-110" : "border-white/18 bg-[#4b5362] text-white/60"}`}
+              style={{ backgroundColor: canSaveEntry ? "#108D8B" : "#4b5362" }}>
               {saveBusy ? <RefreshCw className="h-5 w-5 animate-spin" /> : <Save className="h-5 w-5" />}
               {saveBusy ? "Mentés folyamatban…" : kind === "granted" ? "PLUSZ SZABADNAP MENTÉSE" : kind === "short" ? "ELKÉRÉS MENTÉSE" : "SZABADSÁG MENTÉSE"}
             </button>
           </div>
           {kind === "vacation" ? (
             <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-white/10 pt-3">
-              <button type="button" className={btnSoft} disabled={saveBusy || !selected || vacationPreview.workingDays <= 0} onClick={openVacationRequestPdf}>
+              <button type="button" className={btnSoft} disabled={!canPrintDraft} onClick={openVacationRequestPdf}>
                 <PdfIcon className="h-5 w-5" /> Szabadságkérés PDF
               </button>
               <span className="text-[11px] text-white/60">Csak dokumentumot készít, nem ment szabadságnapot.</span>
@@ -2242,6 +2236,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                   <p className="font-medium">Sikeresen elmentve</p>
                   <p className="mt-1 text-xs leading-relaxed">{savedEntry.employee} • {fmtKind(savedEntry.kind)} • {formatRequestDate(savedEntry.from)}{savedEntry.to !== savedEntry.from ? ` – ${formatRequestDate(savedEntry.to)}` : ""} • {savedEntry.count} {savedEntry.kind === "short" ? "óra" : "nap"}</p>
                   {savedEntry.note ? <p className="mt-1 break-words text-xs text-white/85">Megjegyzés: {savedEntry.note}</p> : null}
+                  {savedEntry.kind === "vacation" ? <button type="button" onClick={() => openVacationRequestPdfForPeriod(savedEntry.from, savedEntry.to, savedEntry.note)} className="mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg border border-white/35 bg-black/10 px-3 py-1.5 text-xs hover:bg-white/10"><PdfIcon className="h-5 w-5" /> Elmentett szabadságkérés PDF</button> : null}
                   {savedEntry.grantId ? <a href={`${apiBase}/admin/vacations/grants/${encodeURIComponent(savedEntry.grantId)}/pdf`} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg border border-white/35 bg-black/10 px-3 py-1.5 text-xs hover:bg-white/10"><PdfIcon className="h-5 w-5" /> Elmentett plusz szabadnap PDF</a> : null}
                   {savedEntry.grantId ? <button type="button" onClick={() => openGrantNoteEditor(savedEntry.grantId!, savedEntry.employee, savedEntry.note)} className="ml-2 mt-2 inline-flex min-h-9 items-center gap-2 rounded-lg border border-white/35 bg-black/10 px-3 py-1.5 text-xs hover:bg-white/10"><Pencil className="h-4 w-4" /> {savedEntry.note ? "Megjegyzés szerkesztése" : "Megjegyzés hozzáadása"}</button> : null}
                 </div>
@@ -2262,7 +2257,7 @@ export default function AllInVacations({ api }: { api?: string }) {
           <span className="rounded-full border border-[#7bd7d4]/24 bg-[#2a8d8b]/12 px-2.5 py-1 text-[10px] text-[#d7fffd]">{selectedComp.balanceDays}n / {selectedComp.balanceHours}ó</span>
         </div>
         <div className="p-3 sm:p-4">
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <fieldset disabled={compBusy || saveBusy || !hasEntryEmployee} className="grid min-w-0 grid-cols-2 gap-2.5 sm:grid-cols-4">
             <label className="col-span-2 grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46 sm:col-span-1">Dátum
               <VacationDatePicker value={compDay} ariaLabel="Kompenzáció dátuma" onChange={setCompDay} />
             </label>
@@ -2281,24 +2276,24 @@ export default function AllInVacations({ api }: { api?: string }) {
                 onChange={(next) => {
                   const unit = next as "hour" | "day";
                   setCompUnit(unit);
-                  if (unit === "hour" && compAmount > 12) setCompAmount(2);
-                  if (unit === "day" && compAmount > 31) setCompAmount(1);
+                  if (unit !== compUnit) setCompAmount("");
                 }}
                 ariaLabel="Kompenzáció mértéke"
               />
             </label>
             <label className="grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46">Mennyiség
-              <input type="number" min={1} max={compUnit === "hour" ? 12 : 31} step={1} className={input} value={compAmount} onChange={(event) => setCompAmount(Number(event.target.value))} />
+              <input type="number" min={1} max={compUnit === "hour" ? 12 : 31} step={1} className={input} aria-label="Kompenzáció mennyisége" placeholder="Mennyiség" value={compAmount} onChange={(event) => setCompAmount(event.target.value === "" ? "" : Number(event.target.value))} />
             </label>
             <label className="col-span-2 grid min-w-0 gap-1 text-[9px] uppercase tracking-[0.09em] text-white/46 sm:col-span-4">Megjegyzés
               <input className={input} value={compNote} onChange={(event) => setCompNote(event.target.value)} placeholder="Kötelező rövid indok" />
             </label>
             <div className="col-span-2 sm:col-span-4">
-              <Button type="button" className={`${btnPrimary} w-full sm:w-auto`} disabled={compBusy || !selected} onClick={() => { setCompErr(""); openSaveCompConfirm(); }}>
+              <Button type="button" className={`${canSaveComp ? btnPrimary : inactiveSaveClass} w-full sm:w-auto`} style={{ backgroundColor: canSaveComp ? "#2a8d8b" : "#4b5362" }} disabled={!canSaveComp} onClick={() => { setCompErr(""); openSaveCompConfirm(); }}>
                 <Save className="h-4 w-4" /> {compBusy ? "Mentés…" : "Kompenzáció mentése"}
               </Button>
+              {compValidationError && !compBusy ? <p className="mt-1.5 text-xs text-white/75">{compValidationError}</p> : null}
             </div>
-          </div>
+          </fieldset>
 
         {compErr ? <div className="mt-3 rounded-xl border border-rose-200/25 bg-rose-500/12 px-3 py-2 text-sm text-rose-50 whitespace-pre-wrap">{compErr}</div> : null}
 
@@ -2613,7 +2608,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                         type="button"
                         className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-200/36 bg-rose-50 text-xs text-[#E21C2A] transition hover:bg-white"
                         onClick={() => {
-                          if (saveLockRef.current) return;
+                          if (saveLockRef.current || compLockRef.current) return;
                           setSelected(request.employeeName);
                           if (isMobile) setMobilePane("details");
                         }}
@@ -2628,7 +2623,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                             type="button"
                             className="truncate text-left text-sm text-white transition hover:text-[#bdf8f5]"
                             onClick={() => {
-                              if (saveLockRef.current) return;
+                              if (saveLockRef.current || compLockRef.current) return;
                           setSelected(request.employeeName);
                               if (isMobile) setMobilePane("details");
                             }}
