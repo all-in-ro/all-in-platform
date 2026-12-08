@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { createElement, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 // Browser view telemetry is deliberately separate from authentication heartbeats.
-// No storage/cookie/session inspection, input contents, full URLs or key logging.
+// No cookie inspection, full URLs or key logging. Only the explicitly selected
+// warehouse product-search result is reported separately, with server redaction.
 // It never extends a login or interprets a network failure as a logout.
 export function useAifSecurityAuditConfig(api:string) {
   const [enabled,setEnabled]=useState(false);
@@ -16,7 +17,41 @@ export function useAifSecurityAuditConfig(api:string) {
 
 // Mount only after the actual route has committed inside Suspense. The visit
 // identifier is stable during a React StrictMode effect replay.
-export function AifSecurityPageObserver({api,scope,page,enabled}:{api:string;scope:string;page:string;enabled:boolean}) {
+type ViewProps={api:string;scope:string;page:string;enabled:boolean};
+// Only fixed business-module identifiers, no DOM scraping or extra user action.
+const SUBPAGE_EVENT="aif:audit-subpage";
+const SEARCH_EVENT="aif:audit-warehouse-result";
+export function useAifAuditSubpage(base:string,subpage:string|null,enabled:boolean) {
+  useLayoutEffect(()=>{
+    if(!enabled)return;
+    const dispatch=(page:string|null)=>window.dispatchEvent(new CustomEvent(SUBPAGE_EVENT,{detail:{base,page}}));
+    dispatch(subpage);
+    return ()=>{dispatch(null);};
+  },[base,subpage,enabled]);
+}
+export function reportAifWarehouseResult(scope:string,search:string,count:number) {
+  if(!scope||!search.trim()||count<=0)return;
+  window.dispatchEvent(new CustomEvent(SEARCH_EVENT,{detail:{scope,search:search.trim().slice(0,160),count}}));
+}
+export function AifSecurityPageObserver({api,scope,page,enabled}:ViewProps) {
+  const [subpage,setSubpage]=useState<string|null>(null);
+  useLayoutEffect(()=>{
+    const onSubpage=(event:Event)=>{const d=(event as CustomEvent).detail;if(d?.base===page)setSubpage(typeof d.page==="string"&&d.page.startsWith(page+"_")?d.page:null);};
+    window.addEventListener(SUBPAGE_EVENT,onSubpage);
+    return ()=>window.removeEventListener(SUBPAGE_EVENT,onSubpage);
+  },[page]);
+  useEffect(()=>{
+    if(!enabled||!scope||page!=="warehouse")return;
+    const onSearch=(event:Event)=>{const d=(event as CustomEvent).detail;if(d?.scope!==scope||document.visibilityState!=="visible"||typeof d?.search!=="string"||!Number.isSafeInteger(d?.count)||d.count<=0)return;
+      void fetch(`${api}/auth/audit-view`,{method:"POST",credentials:"include",cache:"no-store",headers:{"Content-Type":"application/json","X-AllIn-Session-Scope":scope},body:JSON.stringify({kind:"search",page:"warehouse",search:d.search,resultCount:d.count})}).catch(()=>{});
+    };
+    window.addEventListener(SEARCH_EVENT,onSearch);
+    return ()=>window.removeEventListener(SEARCH_EVENT,onSearch);
+  },[api,scope,page,enabled]);
+  const effectivePage=subpage||page;
+  return createElement(AuditPageVisit,{key:effectivePage,api,scope,page:effectivePage,enabled});
+}
+function AuditPageVisit({api,scope,page,enabled}:ViewProps) {
   const lastActivity=useRef(0);
   const identity=useRef({scope,page});
   identity.current={scope,page};
@@ -26,6 +61,7 @@ export function AifSecurityPageObserver({api,scope,page,enabled}:{api:string;sco
     const controller=new AbortController();
     let lastTick=Date.now(),seconds=0,visibleSeconds=0,busy=false,disposed=false;
     lastActivity.current=0;
+    let wasVisible=document.visibilityState==="visible";
     const stillCurrent=()=>!disposed&&identity.current.scope===scope&&identity.current.page===page;
     const post=async(kind:"open"|"pulse",active=0,visible=0,final=false)=>{
       if(!final&&!stillCurrent())return;
@@ -40,15 +76,15 @@ export function AifSecurityPageObserver({api,scope,page,enabled}:{api:string;sco
     const tick=()=>{
       const now=Date.now();
       const elapsed=Math.max(0,Math.min(5,(now-lastTick)/1000));lastTick=now;
-      if(document.visibilityState==="visible"){visibleSeconds=Math.min(30,visibleSeconds+elapsed);if(lastActivity.current>0&&now-lastActivity.current<=60_000)seconds=Math.min(30,seconds+elapsed);}
+      if(wasVisible){visibleSeconds=Math.min(30,visibleSeconds+elapsed);if(lastActivity.current>0&&now-lastActivity.current<=60_000)seconds=Math.min(30,seconds+elapsed);}
     };
     const flushPartial=(final=false)=>{const visible=Math.floor(visibleSeconds),active=Math.min(visible,Math.floor(seconds));if(visible<1)return;visibleSeconds=0;seconds=0;void post("pulse",active,visible,final);};
-    const visibility=()=>{lastTick=Date.now();if(document.visibilityState!=="visible"){flushPartial(true);lastActivity.current=0;}};
+    const visibility=()=>{tick();wasVisible=document.visibilityState==="visible";if(!wasVisible){flushPartial(true);lastActivity.current=0;}};
     const pageHide=()=>{tick();flushPartial(true);};
     document.addEventListener("visibilitychange",visibility);
     window.addEventListener("pagehide",pageHide);
     let opened=false;
-    const reportOpen=()=>{if(!opened&&stillCurrent()&&document.visibilityState==="visible"){opened=true;void post("open");}};
+    const reportOpen=()=>{if(!opened&&stillCurrent()&&document.visibilityState==="visible"){opened=true;void post("open",0,0,true);}};
     const frame=window.requestAnimationFrame(reportOpen);
     document.addEventListener("visibilitychange",reportOpen,{signal:controller.signal});
     const sample=window.setInterval(tick,5000);
