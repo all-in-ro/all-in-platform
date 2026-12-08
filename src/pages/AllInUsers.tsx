@@ -18,6 +18,7 @@ import {
   Printer,
   RefreshCw,
   ShieldCheck,
+  Search,
   Store,
   Trash2,
   UserPlus,
@@ -979,6 +980,7 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
                 <div className="mt-0.5 truncate text-[10px] text-white/44">{shopLabel || "Helyszín"} • {activeCount} aktív</div>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
+                <button type="button" onClick={() => (window.location.hash = "#allinsecurityaudit")} className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#8ce7e2]/42 bg-[#2a8d8b] text-white" title="Biztonsági napló" aria-label="Biztonsági napló"><ShieldCheck className="h-4 w-4" /></button>
                 <button type="button" onClick={openPlaceModal} className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#8ce7e2]/42 bg-[#2a8d8b] text-white shadow-[0_8px_18px_rgba(42,141,139,.22)] active:scale-[0.97]" aria-label="Helyszínek"><MapPin className="h-4 w-4" /></button>
                 <button type="button" disabled={listBusy} onClick={() => { void fetchShops(); void fetchList(); }} className={iconBtn} aria-label="Frissítés"><RefreshCw className={`h-4 w-4 ${listBusy ? "animate-spin" : ""}`} /></button>
                 <button type="button" onClick={() => (window.location.hash = "#allin")} className={iconBtn} aria-label="Kezdőlap"><Home className="h-4 w-4" /></button>
@@ -996,6 +998,7 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
               </div>
             </div>
             <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+              <Button className={btnPrimary} type="button" onClick={() => (window.location.hash = "#allinsecurityaudit")}><ShieldCheck className="h-4 w-4" /> Biztonsági napló</Button>
               <Button className={btnSoft} type="button" onClick={openPlaceModal}><MapPin className="h-4 w-4" /> Helyszínek</Button>
               <Button className={btnSoft} type="button" disabled={listBusy} onClick={() => { void fetchShops(); void fetchList(); }}><RefreshCw className={`h-4 w-4 ${listBusy ? "animate-spin" : ""}`} /> Frissítés</Button>
               <Button className={btn} type="button" onClick={() => (window.location.hash = "#allin")}><Home className="h-4 w-4" /> Kezdőlap</Button>
