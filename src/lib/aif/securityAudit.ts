@@ -14,6 +14,7 @@ export function useAifSecurityAuditConfig(api:string) {
   return enabled;
 }
 
+
 // Mount only after the actual route has committed inside Suspense. The visit
 // identifier is stable during a React StrictMode effect replay.
 export function AifSecurityPageObserver({api,scope,page,enabled}:{api:string;scope:string;page:string;enabled:boolean}) {
