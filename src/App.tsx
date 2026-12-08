@@ -3,6 +3,7 @@ import { LogOut, UserRound, X } from "lucide-react";
 import Login from "./pages/Login";
 import AllInHome from "./pages/AllInHome";
 import AllInVoucherLaunchButtons from "./components/AllInVoucherLaunchButtons";
+import { useAifSecurityAudit } from "./lib/aif/securityAudit";
 
 const AllInVouchers = lazy(() => import("./pages/AllInVouchers"));
 const AllInIncoming = lazy(() => import("./pages/AllInIncoming"));
@@ -38,6 +39,7 @@ const AllInBarcodes = lazy(() => import("./pages/AllInBarcodes"));
 const AllInProductMoves = lazy(() => import("./pages/AllInProductMoves"));
 const AllInVacations = lazy(() => import("./pages/AllInVacations"));
 const AllInUsers = lazy(() => import("./pages/AllInUsers"));
+const AllInSecurityAudit = lazy(() => import("./pages/AllInSecurityAudit"));
 const AllInCars = lazy(() => import("./pages/AllInCars"));
 const AllInCarExpenses = lazy(() => import("./pages/AllInCarExpenses"));
 
@@ -71,6 +73,7 @@ type ScreenName =
   | "productmoves"
   | "vacations"
   | "users"
+  | "securityaudit"
   | "cars"
   | "carexpenses";
 
@@ -359,6 +362,7 @@ function hashToScreen(rawHash: string): Screen {
   if (key === "allinproductmoves" || key === "allinstockdocuments" || key === "allin-stock-documents") return { name: "productmoves" };
   if (key === "allinvacations" || key === "allin-vacations" || key === "aif-vacations") return { name: "vacations" };
   if (key === "allinusers") return { name: "users" };
+  if (key === "securityaudit" || key === "allinsecurityaudit") return { name: "securityaudit" };
   if (key === "allincars") return { name: "cars" };
   if (key === "allincarexpenses" || key === "allin-carexpenses" || key === "allin-car-expenses") return { name: "carexpenses" };
   if (key === "admincars") return { name: "cars" };
@@ -500,6 +504,13 @@ export default function App() {
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState("");
   const api = useMemo(() => "/api", []);
+  const auditEnabled = useAifSecurityAudit({
+    api,
+    scope: authReady && session && screen.name !== "login" &&
+      (session.role === "admin" || isShopScreenAllowed(session.shopId, screen.name))
+      ? sessionScope(session) : "",
+    page: screen.name,
+  });
   const warehouseMobile = useIsWarehouseMobile();
   const inventoryMobile = warehouseMobile;
   const adminShopMobile = warehouseMobile;
@@ -860,6 +871,8 @@ export default function App() {
 
   if (!session || screen.name === "login") {
     return (
+      <>
+      {auditEnabled ? <aside className="border-b border-[#9be9e5]/35 bg-[#303b4d] px-4 py-2 text-center text-xs leading-5 text-white/85" role="note">A céges alkalmazás belépési, hozzáférési és üzleti műveleteit biztonsági célból naplózzuk. Nem rögzítünk jelszavakat vagy az alkalmazáson kívüli tevékenységet. Részletes adatkezelési tájékoztatás a munkáltatónál.</aside> : null}
       <Login
         api={api}
         onLoggedIn={(nextSession) => {
@@ -880,6 +893,7 @@ export default function App() {
           if (!sessionScope(nextSession)) void recheckSession(nextSession);
         }}
       />
+      </>
     );
   }
 
@@ -995,6 +1009,7 @@ export default function App() {
         {screen.name === "productmoves" && <AllInProductMoves {...(commonProps as any)} />}
         {screen.name === "vacations" && <AllInVacations {...(commonProps as any)} />}
         {screen.name === "users" && <AllInUsers {...(commonProps as any)} />}
+        {screen.name === "securityaudit" && session.role === "admin" && <AllInSecurityAudit apiBase={api} scope={sessionScope(session)} />}
         {screen.name === "carexpenses" && <AllInCarExpenses {...(commonProps as any)} />}
         {screen.name === "cars" && <AllInCars {...(commonProps as any)} />}
       </Suspense>
