@@ -404,6 +404,12 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
   const iconBtn =
     "inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/18 bg-[#354153] text-white transition hover:bg-[#3e4d63] disabled:cursor-not-allowed disabled:opacity-45";
 
+  // One size per action row, independent of the shared Button component's variants.
+  const headerBtn = `${btnSoft} aif-users-action`;
+  const headerPrimary = `${btnPrimary} aif-users-action aif-users-action-primary`;
+  const headerBack = `${btn} aif-users-action`;
+  const headerIcon = `${iconBtn} aif-users-action aif-users-header-icon`;
+
   const [createCodeOpen, setCreateCodeOpen] = useState(false);
   const [shops, setShops] = useState<Shop[]>([]);
   const [shopsErr, setShopsErr] = useState("");
@@ -952,8 +958,8 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
         type="button"
         className={
           copied
-            ? `inline-flex ${compact ? "h-8 px-2.5" : "h-9 px-3"} items-center justify-center gap-1.5 rounded-xl border border-emerald-200/35 bg-emerald-500/18 text-xs text-emerald-50 transition`
-            : `inline-flex ${compact ? "h-8 px-2.5" : "h-9 px-3"} items-center justify-center gap-1.5 rounded-xl border border-white/16 bg-white/[0.07] text-xs text-white transition hover:bg-white/[0.12]`
+            ? `aif-users-action inline-flex h-9 ${compact ? "px-2.5" : "px-3"} items-center justify-center gap-1.5 rounded-xl border border-emerald-200/35 bg-emerald-500/18 text-xs text-emerald-50 transition`
+            : `aif-users-action inline-flex h-9 ${compact ? "px-2.5" : "px-3"} items-center justify-center gap-1.5 rounded-xl border border-white/16 bg-white/[0.07] text-xs text-white transition hover:bg-white/[0.12]`
         }
         onClick={() => void copyText(value, copyKey)}
         title={copied ? "A kód másolva" : "Kód másolása"}
@@ -966,7 +972,36 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
   };
 
   return (
-    <div className="min-h-screen overflow-x-hidden bg-gradient-to-b from-[#5a6575] via-[#505b6b] to-[#454f5e] px-3 pb-8 pt-0 text-white font-normal sm:px-4 sm:py-5">
+    <div className="aif-users-page min-h-screen overflow-x-hidden bg-gradient-to-b from-[#5a6575] via-[#505b6b] to-[#454f5e] px-3 pb-8 pt-0 text-white font-normal sm:px-4 sm:py-5">
+      <style>{`
+        .aif-users-page button.aif-users-action {
+          box-sizing: border-box;
+          height: 36px !important;
+          min-height: 36px !important;
+          max-height: 36px !important;
+          padding-top: 0 !important;
+          padding-bottom: 0 !important;
+          line-height: 1;
+          flex-shrink: 0;
+        }
+        .aif-users-page button.aif-users-header-icon {
+          height: 40px !important;
+          min-height: 40px !important;
+          max-height: 40px !important;
+          width: 40px !important;
+          min-width: 40px !important;
+          padding-inline: 0 !important;
+        }
+        .aif-users-page button.aif-users-action-primary {
+          background-color: #2a8d8b !important;
+          background-image: none !important;
+          border-color: rgba(123,215,212,.4) !important;
+          color: #fff !important;
+        }
+        .aif-users-page button.aif-users-action-primary:hover:not(:disabled) {
+          background-color: #319c99 !important;
+        }
+      `}</style>
       <div className="mx-auto w-full min-w-0 max-w-[1500px] space-y-3 sm:space-y-4">
         <header className="sticky top-0 z-40 -mx-3 border-b border-white/12 bg-[#2d394b]/96 px-3 pb-3 pt-[calc(0.75rem+env(safe-area-inset-top))] shadow-[0_14px_34px_rgba(15,23,42,0.28)] backdrop-blur-xl sm:top-2 sm:mx-0 sm:rounded-2xl sm:border sm:border-white/20 sm:px-4 sm:py-3">
           <div className="sm:hidden">
@@ -980,10 +1015,10 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
                 <div className="mt-0.5 truncate text-[10px] text-white/44">{shopLabel || "Helyszín"} • {activeCount} aktív</div>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
-                <button type="button" onClick={() => (window.location.hash = "#allinsecurityaudit")} className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#8ce7e2]/42 bg-[#2a8d8b] text-white" title="Biztonsági napló" aria-label="Biztonsági napló"><ShieldCheck className="h-4 w-4" /></button>
-                <button type="button" onClick={openPlaceModal} className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#8ce7e2]/42 bg-[#2a8d8b] text-white shadow-[0_8px_18px_rgba(42,141,139,.22)] active:scale-[0.97]" aria-label="Helyszínek"><MapPin className="h-4 w-4" /></button>
-                <button type="button" disabled={listBusy} onClick={() => { void fetchShops(); void fetchList(); }} className={iconBtn} aria-label="Frissítés"><RefreshCw className={`h-4 w-4 ${listBusy ? "animate-spin" : ""}`} /></button>
-                <button type="button" onClick={() => (window.location.hash = "#allin")} className={iconBtn} aria-label="Kezdőlap"><Home className="h-4 w-4" /></button>
+                <button type="button" onClick={() => (window.location.hash = "#allinsecurityaudit")} className={`${headerIcon} aif-users-action-primary`} title="Biztonsági napló" aria-label="Biztonsági napló"><ShieldCheck className="h-4 w-4" /></button>
+                <button type="button" onClick={openPlaceModal} className={headerIcon} aria-label="Helyszínek"><MapPin className="h-4 w-4" /></button>
+                <button type="button" disabled={listBusy} onClick={() => { void fetchShops(); void fetchList(); }} className={headerIcon} aria-label="Frissítés"><RefreshCw className={`h-4 w-4 ${listBusy ? "animate-spin" : ""}`} /></button>
+                <button type="button" onClick={() => (window.location.hash = "#allin")} className={headerIcon} aria-label="Kezdőlap"><Home className="h-4 w-4" /></button>
               </div>
             </div>
           </div>
@@ -998,10 +1033,10 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
               </div>
             </div>
             <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
-              <Button className={btnPrimary} type="button" onClick={() => (window.location.hash = "#allinsecurityaudit")}><ShieldCheck className="h-4 w-4" /> Biztonsági napló</Button>
-              <Button className={btnSoft} type="button" onClick={openPlaceModal}><MapPin className="h-4 w-4" /> Helyszínek</Button>
-              <Button className={btnSoft} type="button" disabled={listBusy} onClick={() => { void fetchShops(); void fetchList(); }}><RefreshCw className={`h-4 w-4 ${listBusy ? "animate-spin" : ""}`} /> Frissítés</Button>
-              <Button className={btn} type="button" onClick={() => (window.location.hash = "#allin")}><Home className="h-4 w-4" /> Kezdőlap</Button>
+              <button className={headerPrimary} type="button" onClick={() => (window.location.hash = "#allinsecurityaudit")}><ShieldCheck className="h-4 w-4 shrink-0" /> Biztonsági napló</button>
+              <button className={headerBtn} type="button" onClick={openPlaceModal}><MapPin className="h-4 w-4 shrink-0" /> Helyszínek</button>
+              <button className={headerBtn} type="button" disabled={listBusy} onClick={() => { void fetchShops(); void fetchList(); }}><RefreshCw className={`h-4 w-4 shrink-0 ${listBusy ? "animate-spin" : ""}`} /> Frissítés</button>
+              <button className={headerBack} type="button" onClick={() => (window.location.hash = "#allin")}><Home className="h-4 w-4 shrink-0" /> Kezdőlap</button>
             </div>
           </div>
         </header>
@@ -1112,10 +1147,10 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
               <span className="rounded-full border border-white/12 bg-white/[0.06] px-2.5 py-1 text-[10px] text-white/55">
                 {items.length} találat
               </span>
-              <Button type="button" className={btnSoft} disabled={listBusy} onClick={() => void fetchList()}>
+              <button type="button" className={`${btnSoft} aif-users-action`} disabled={listBusy} onClick={() => void fetchList()}>
                 <RefreshCw className={`h-4 w-4 ${listBusy ? "animate-spin" : ""}`} />
                 <span className="hidden sm:inline">Frissítés</span>
-              </Button>
+              </button>
             </div>
           </div>
 
@@ -1186,17 +1221,17 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
                         <div className="mt-3 flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            className={`inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl border px-2 text-[10px] transition disabled:opacity-45 ${inactive ? "border-[#7bd7d4]/35 bg-[#2a8d8b] text-white hover:bg-[#319c99]" : "border-white/16 bg-[#354153] text-white hover:bg-[#3e4d63]"}`}
+                            className={`aif-users-action inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl border px-2 text-[10px] transition disabled:opacity-45 ${inactive ? "border-[#7bd7d4]/35 bg-[#2a8d8b] text-white hover:bg-[#319c99]" : "border-white/16 bg-[#354153] text-white hover:bg-[#3e4d63]"}`}
                             disabled={rowBusyId === item.id}
                             onClick={() => openConfirmToggle(item.id, inactive)}
                           >
                             <Power className="h-4 w-4" />
                             {inactive ? "Aktiválás" : "Inaktiválás"}
                           </button>
-                          <button type="button" onClick={() => void openUserModuleEditor(item)} className="inline-flex h-9 items-center justify-center gap-1 rounded-xl border border-white/18 bg-[#354153] px-2 text-[10px] text-white"><SlidersHorizontal className="h-3.5 w-3.5"/> Jogosultságok</button>
+                          <button type="button" onClick={() => void openUserModuleEditor(item)} className="aif-users-action inline-flex h-9 items-center justify-center gap-1 rounded-xl border border-white/18 bg-[#354153] px-2 text-[10px] text-white"><SlidersHorizontal className="h-3.5 w-3.5"/> Jogosultságok</button>
                           <button
                             type="button"
-                            className="inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl border border-[#7bd7d4]/35 bg-[#2a8d8b] px-2 text-[10px] text-white transition hover:bg-[#319c99] disabled:opacity-45"
+                            className="aif-users-action inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl border border-[#7bd7d4]/35 bg-[#2a8d8b] px-2 text-[10px] text-white transition hover:bg-[#319c99] disabled:opacity-45"
                             disabled={!item.code || rowBusyId === item.id}
                             onClick={() => setCardItem(item)}
                             title="PVC belépőkártya"
@@ -1206,7 +1241,7 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
                           </button>
                           <button
                             type="button"
-                            className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/75 bg-[#E21C2A] text-white shadow-[0_8px_18px_rgba(226,28,42,.24)] transition hover:bg-[#C91522] disabled:opacity-45"
+                            className="aif-users-action inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/75 bg-[#E21C2A] text-white shadow-[0_8px_18px_rgba(226,28,42,.24)] transition hover:bg-[#C91522] disabled:opacity-45"
                             disabled={rowBusyId === item.id}
                             onClick={() => openConfirmDelete(item.id)}
                             title="Végleges törlés"
@@ -1255,10 +1290,10 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
                         </div>
                         <div className="text-xs text-white/52">{fmt(item.createdAt)}</div>
                         <div className="flex items-center justify-end gap-2">
-                          <button type="button" onClick={() => void openUserModuleEditor(item)} className="inline-flex h-8 items-center justify-center gap-1.5 rounded-xl border border-white/18 bg-[#354153] px-2.5 text-xs text-white hover:bg-[#3e4d63]"><SlidersHorizontal className="h-4 w-4"/> Jogosultságok</button>
+                          <button type="button" onClick={() => void openUserModuleEditor(item)} className="aif-users-action inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-white/18 bg-[#354153] px-2.5 text-xs text-white hover:bg-[#3e4d63]"><SlidersHorizontal className="h-4 w-4"/> Jogosultságok</button>
                           <button
                             type="button"
-                            className="inline-flex h-8 items-center justify-center gap-1.5 rounded-xl border border-[#7bd7d4]/35 bg-[#2a8d8b] px-2.5 text-xs text-white transition hover:bg-[#319c99] disabled:opacity-45"
+                            className="aif-users-action inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[#7bd7d4]/35 bg-[#2a8d8b] px-2.5 text-xs text-white transition hover:bg-[#319c99] disabled:opacity-45"
                             disabled={!item.code || rowBusyId === item.id}
                             onClick={() => setCardItem(item)}
                             title="PVC belépőkártya nyomtatása"
@@ -1268,7 +1303,7 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
                           </button>
                           <button
                             type="button"
-                            className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs transition disabled:opacity-45 ${inactive ? "border-[#7bd7d4]/35 bg-[#2a8d8b] text-white hover:bg-[#319c99]" : "border-white/16 bg-[#354153] text-white hover:bg-[#3e4d63]"}`}
+                            className={`aif-users-action inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-xs transition disabled:opacity-45 ${inactive ? "border-[#7bd7d4]/35 bg-[#2a8d8b] text-white hover:bg-[#319c99]" : "border-white/16 bg-[#354153] text-white hover:bg-[#3e4d63]"}`}
                             disabled={rowBusyId === item.id}
                             onClick={() => openConfirmToggle(item.id, inactive)}
                           >
@@ -1277,7 +1312,7 @@ export default function AllInUsers({ api, actor }: { api?: string; actor?: strin
                           </button>
                           <button
                             type="button"
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/75 bg-[#E21C2A] text-white shadow-[0_8px_18px_rgba(226,28,42,.24)] transition hover:bg-[#C91522] disabled:opacity-45"
+                            className="aif-users-action inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/75 bg-[#E21C2A] text-white shadow-[0_8px_18px_rgba(226,28,42,.24)] transition hover:bg-[#C91522] disabled:opacity-45"
                             disabled={rowBusyId === item.id}
                             onClick={() => openConfirmDelete(item.id)}
                             title="Végleges törlés"
