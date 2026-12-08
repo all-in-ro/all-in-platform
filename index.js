@@ -1,4 +1,4 @@
-import { createAifSecurityAudit, validSessionSql, CLEAN_EXPIRED_AUTH_SQL } from "./api/lib/aifSecurityAudit.js";
+import { createAifSecurityAudit, deviceCookieToken, validSessionSql, CLEAN_EXPIRED_AUTH_SQL } from "./api/lib/aifSecurityAudit.js";
 import { requireAifImagePermission } from "./api/lib/aifImagePermissions.js";
 import express from "express";
 import path from "path";
@@ -243,6 +243,8 @@ async function ensureSessionStore() {
       `);
       // Külön időbélyeg: háttérlekérés / auth-me nem számít dolgozói aktivitásnak.
       await sessionPool.query(`ALTER TABLE app_sessions ADD COLUMN IF NOT EXISTS last_user_activity_at timestamptz NULL`);
+      await sessionPool.query(`ALTER TABLE app_sessions ADD COLUMN IF NOT EXISTS browser_key text NULL`);
+      await sessionPool.query(`CREATE INDEX IF NOT EXISTS app_sessions_browser_key_idx ON app_sessions(browser_key)`);
       await sessionPool.query(`
         CREATE INDEX IF NOT EXISTS app_sessions_expires_at_idx
         ON app_sessions (expires_at)
@@ -270,33 +272,58 @@ function cacheSession(key, session, expiresAt, lastActivityAt) {
   });
 }
 
-async function saveSession(sid, session) {
+// A successful credential check precedes this operation. Browser identity is
+// only a revocation/grouping hint, never a means of authenticating a user.
+async function saveSession(sid, session, req, res) {
   await ensureSessionStore();
   const key = sessionStorageKey(sid);
-  const result = await sessionPool.query(
-    `INSERT INTO app_sessions
-       (session_key, session_data, created_at, last_seen_at, expires_at, last_user_activity_at)
-     VALUES
-       ($1, $2::jsonb, now(), now(), now() + ($3::bigint * interval '1 millisecond'), now())
-     ON CONFLICT (session_key) DO UPDATE SET
-       session_data=EXCLUDED.session_data,
-       last_user_activity_at=now(),
-       last_seen_at=now(),
-       expires_at=now() + ($3::bigint * interval '1 millisecond')
-     RETURNING expires_at, created_at, last_user_activity_at`,
-    [key, JSON.stringify(session), SESSION_TTL_MS]
-  );
-  cacheSession(key, session, result.rows[0].expires_at, result.rows[0].last_user_activity_at);
+  const previous = getSid(req);
+  const token = deviceCookieToken(req) || crypto.randomBytes(32).toString("hex");
+  if (!deviceCookieToken(req)) {
+    req.auditDeviceToken = token;
+    res.append("Set-Cookie", `aif_audit_device_v1=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000${secureCookieEnabled()?"; Secure":""}`);
+  }
+  const browserKey = crypto.createHmac("sha256", SESSION_SECRET).update("aif-auth-browser:v4\0"+token).digest("hex");
+  const legacyAuditReady = auditEnabled && securityAudit.stats.ready;
+  const deviceKey = legacyAuditReady ? crypto.createHmac("sha256",auditSecret).update("aif-audit-device:v1\0"+token).digest("hex") : null;
+  const client = await sessionPool.connect();
+  let result, revoked;
+  try {
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [browserKey]);
+    // Same browser + same verified credential, plus the presented old SID
+    // (account switch). Never revoke sessions on another browser by username.
+    const legacy = legacyAuditReady ? ` OR (a.browser_key IS NULL AND EXISTS (SELECT 1 FROM aif_security_sessions s JOIN aif_security_devices d ON d.id=s.device_id WHERE s.auth_key=a.session_key AND d.device_key=$6))` : "";
+    const args = [previous ? sessionStorageKey(previous) : null, browserKey, session.role, session.codeId || null, session.shopId || null];
+    if (legacyAuditReady) args.push(deviceKey);
+    revoked = await client.query(`DELETE FROM app_sessions a WHERE a.session_key=$1 OR ((a.browser_key=$2${legacy}) AND a.session_data->>'role'=$3 AND ($3='admin' OR (a.session_data->>'codeId'=$4 AND a.session_data->>'shopId'=$5))) RETURNING session_key, expires_at, session_data->>'role' AS role, COALESCE(last_user_activity_at,created_at)+interval '10 minutes' AS idle_at`,args);
+    result = await client.query(`INSERT INTO app_sessions(session_key,session_data,created_at,last_seen_at,expires_at,last_user_activity_at,browser_key) VALUES($1,$2::jsonb,now(),now(),now()+($3::bigint*interval '1 millisecond'),now(),$4) RETURNING expires_at,created_at,last_user_activity_at`,[key,JSON.stringify(session),SESSION_TTL_MS,browserKey]);
+    await client.query("COMMIT");
+  } catch (e) { await client.query("ROLLBACK").catch(()=>{}); throw e; }
+  finally { client.release(); }
+  for (const old of revoked.rows) {
+    sessionCache.delete(old.session_key);
+    const expiry = new Date(old.expires_at).getTime(), idle = old.role === "shop" ? new Date(old.idle_at).getTime() : Infinity;
+    const end = Math.min(expiry,idle), expired=end<=Date.now();
+    await securityAudit.end(old.session_key,expired?(idle<=expiry?"idle_logout":"ttl_expired"):"replaced_login",expired?new Date(end).toISOString():undefined);
+  }
+  cacheSession(key,session,result.rows[0].expires_at,result.rows[0].last_user_activity_at);
   return result.rows[0].created_at;
 }
 
-async function loadSession(sid, { fresh = false } = {}) {
+async function loadSession(sid, { fresh = false, verify = false } = {}) {
   if (!sid) return null;
   const key = sessionStorageKey(sid);
   const cached = sessionCache.get(key);
   const now = Date.now();
   if (!fresh && cached && cached.cacheUntil > now && cached.expiresAt > now) {
-    return cached.session;
+    if (!verify) return cached.session;
+    // Revocation is authoritative across Render instances. Keep the existing
+    // TTL write cadence instead of writing to PostgreSQL on every cached read.
+    const valid = await sessionPool.query(`SELECT 1 FROM app_sessions WHERE session_key=$1 AND ${validSessionSql()}`, [key]);
+    if (valid.rowCount) return cached.session;
+    sessionCache.delete(key);
+    return null;
   }
   if (cached) sessionCache.delete(key);
 
@@ -322,12 +349,23 @@ async function loadSession(sid, { fresh = false } = {}) {
 }
 
 async function deleteSession(sid) {
-  if (!sid) return;
+  if (!sid) return [];
   const key = sessionStorageKey(sid);
   sessionCache.delete(key);
   await ensureSessionStore();
-  const deleted = await sessionPool.query(`DELETE FROM app_sessions WHERE session_key=$1 RETURNING expires_at, session_data->>'role' AS role, COALESCE(last_user_activity_at,created_at)+interval '10 minutes' AS idle_at`, [key]);
-  return deleted.rows[0] || null;
+  // Close pre-V4 duplicates belonging to the exact current credential and
+  // registered browser. An old request must never delete a later login.
+  const legacy = auditEnabled && securityAudit.stats.ready ? ` OR EXISTS (
+    SELECT 1 FROM aif_security_sessions old_s JOIN aif_security_sessions owner_s ON owner_s.device_id=old_s.device_id
+    WHERE old_s.auth_key=a.session_key AND owner_s.auth_key=o.session_key AND owner_s.device_id IS NOT NULL)` : "";
+  const deleted = await sessionPool.query(`WITH owner AS (SELECT session_key,session_data,browser_key,created_at FROM app_sessions WHERE session_key=$1)
+    DELETE FROM app_sessions a USING owner o WHERE a.session_key=o.session_key OR (
+      a.created_at<=o.created_at AND a.session_data->>'role'=o.session_data->>'role'
+      AND (o.session_data->>'role'='admin' OR (a.session_data->>'codeId'=o.session_data->>'codeId' AND a.session_data->>'shopId'=o.session_data->>'shopId'))
+      AND ((a.browser_key IS NOT NULL AND a.browser_key=o.browser_key)${legacy}))
+    RETURNING a.session_key, a.expires_at, a.session_data->>'role' AS role, COALESCE(a.last_user_activity_at,a.created_at)+interval '10 minutes' AS idle_at`,[key]);
+  for(const row of deleted.rows) sessionCache.delete(row.session_key);
+  return deleted.rows;
 }
 
 const captureShopifyWebhookRawBody = (req, _res, buffer) => {
@@ -371,7 +409,7 @@ function secureCookieEnabled() {
 }
 
 function setCookie(res, sid) {
-  res.setHeader(
+  res.append(
     "Set-Cookie",
     `sid=${sid}; Path=/; HttpOnly; SameSite=Lax${secureCookieEnabled() ? "; Secure" : ""}`
   );
@@ -413,7 +451,7 @@ async function requireAdminOrSecret(req, res, next) {
     }
 
     const sid = getSid(req);
-    const s = sid ? await loadSession(sid) : null;
+    const s = sid ? await loadSession(sid, { verify: true }) : null;
     if (!s) return rejectExpiredSession(res);
     req.session = s;
     req.auditSessionKey = sessionStorageKey(sid);
@@ -427,7 +465,7 @@ async function requireAdminOrSecret(req, res, next) {
 async function requireAdmin(req, res, next) {
   try {
     const sid = getSid(req);
-    const s = sid ? await loadSession(sid) : null;
+    const s = sid ? await loadSession(sid, { verify: true }) : null;
     if (!s) return rejectExpiredSession(res);
     req.session = s;
     req.auditSessionKey = sessionStorageKey(sid);
@@ -450,7 +488,7 @@ async function requireAuthed(req, res, next) {
     }
 
     const sid = getSid(req);
-    const s = sid ? await loadSession(sid) : null;
+    const s = sid ? await loadSession(sid, { verify: true }) : null;
     if (!s) return rejectExpiredSession(res);
     req.session = s;
     req.auditSessionKey = sessionStorageKey(sid);
@@ -674,7 +712,7 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
     if (body.password !== ADMIN_PASSWORD) return res.status(401).send("Hibás admin jelszó");
     const sid = newId("s");
     const session = { role: "admin", actor: "ADMIN" };
-    req.auditLoginAt = await saveSession(sid, session);
+    req.auditLoginAt = await saveSession(sid, session, req, res);
     setCookie(res, sid);
     await securityAudit.open(req, res, sid, session, "login");
     return res.json({ session: browserSession(session, sid) });
@@ -734,6 +772,15 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
     if (r.rowCount === 0) return res.status(401).send("Hibás vagy inaktív belépőkód");
     const row = r.rows[0];
 
+    if (body.reauthenticate === true) {
+      if (!auditOriginAllowed(req)) return res.status(403).json({error:"Tiltott eredet."});
+      const currentSid = getSid(req);
+      const current = currentSid ? await loadSession(currentSid,{fresh:true}) : null;
+      if (!current || current.role!=="shop" || String(current.codeId)!==String(row.id) || current.shopId!==row.shop_id)
+        return res.status(403).json({error:"A feloldáshoz a jelenlegi eladó saját kártyája szükséges. Másik eladóhoz jelentkezz ki."});
+      await securityAudit.reauthenticated(req,currentSid,current);
+      return res.json({session:browserSession(current,currentSid),reauthenticated:true});
+    }
     await pool.query("UPDATE login_codes SET used_at = now(), used_by = $1 WHERE id = $2", ["SHOP", row.id]);
     await pool.query("INSERT INTO login_events (code_id, event_type, actor) VALUES ($1,'used',$2)", [row.id, "SHOP"]);
 
@@ -748,7 +795,7 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
       locationName: row.location_name || row.shop_name || row.shop_id,
       actor,
     };
-    req.auditLoginAt = await saveSession(sid, session);
+    req.auditLoginAt = await saveSession(sid, session, req, res);
     setCookie(res, sid);
     await securityAudit.open(req, res, sid, session, "login");
     return res.json({ session: browserSession(session, sid) });
@@ -782,7 +829,7 @@ app.post("/api/auth/activity", asyncRoute(async (req, res) => {
   // A régi frontend még nem küld scope-ot. A régi heartbeat marad kompatibilis,
   // de az új, scope-os klienshez tartozó tétlenségi órát nem állítjuk át vele.
   if (!req.get(SESSION_SCOPE_HEADER)) {
-    const s = await loadSession(sid);
+    const s = await loadSession(sid, { fresh: true });
     if (!s) return rejectExpiredSession(res);
     return res.json({ ok: true, role: s.role });
   }
@@ -846,14 +893,15 @@ app.post("/api/auth/logout", asyncRoute(async (req, res) => {
     const sid = getSid(req);
     const scope = req.get(SESSION_SCOPE_HEADER);
     if (scope && sid && !scopeMatches(req, sid)) return rejectChangedSession(res);
+    if (scope && !sid) return rejectExpiredSession(res);
     if (sid) {
       const deleted = await deleteSession(sid);
-      if (deleted) {
-        const expiry = new Date(deleted.expires_at).getTime();
-        const idleAt = deleted.role === "shop" ? new Date(deleted.idle_at).getTime() : Infinity;
+      for (const row of deleted) {
+        const expiry = new Date(row.expires_at).getTime();
+        const idleAt = row.role === "shop" ? new Date(row.idle_at).getTime() : Infinity;
         const endedAt = Math.min(expiry, idleAt);
         const expired = endedAt <= Date.now();
-        await securityAudit.end(sessionStorageKey(sid), expired ? (idleAt <= expiry ? "idle_logout" : "ttl_expired") : "manual_logout", expired ? new Date(endedAt).toISOString() : undefined);
+        await securityAudit.end(row.session_key, expired ? (idleAt <= expiry ? "idle_logout" : "ttl_expired") : row.session_key===sessionStorageKey(sid)?"manual_logout":"duplicate_closed", expired ? new Date(endedAt).toISOString() : undefined);
       }
     }
     // Az új kliensnél a szerveres visszavonás a döntő, nem egy késői cookie-törlés.
