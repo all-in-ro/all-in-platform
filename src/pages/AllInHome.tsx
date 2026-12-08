@@ -28,6 +28,20 @@ import AllInAdminShopWorkflows, { type AllInAdminShopWorkflowMode } from "./AllI
 import AllInLegacyExport from "./AllInLegacyExport";
 
 const API = (import.meta as any).env?.VITE_API_BASE || "/api";
+// Only the last confirmed pending count is stored for this browser tab (no personnel data).
+const VACATION_PENDING_COUNT_KEY = "allinfashion:vacations:pending-count:v1";
+function readPendingVacationCount(): number | null {
+  try {
+    const raw = window.sessionStorage.getItem(VACATION_PENDING_COUNT_KEY);
+    if (raw === null || !/^\d+$/.test(raw)) return null;
+    const count = Number(raw);
+    return Number.isSafeInteger(count) ? count : null;
+  } catch { return null; }
+}
+function writePendingVacationCount(count: number) {
+  try { window.sessionStorage.setItem(VACATION_PENDING_COUNT_KEY, String(count)); } catch { /* Optional cache. */ }
+}
+
 const AIF_LEGACY_IMPORT_MODE_KEY = "allinfashion:incoming:legacy-import:v1";
 
 const ShopifyMenuIcon = ({className}:{className?:string}) => <img src="https://pub-7c1132f9a7f148848302a0e037b8080d.r2.dev/smoke/spfyicon.png" alt="" className={`${className||""} object-contain`} />;
@@ -201,11 +215,11 @@ function ChildMenuButton({
 }) {
   const Icon = item.icon;
   const toneClass = tone === "danger"
-    ? "border-red-300/55 bg-[#a7192a] hover:bg-[#b51d30]"
+    ? "border-red-300/55 bg-[#E21C2A] hover:bg-[#C91522]"
     : tone === "warning"
-      ? "border-orange-200/70 bg-gradient-to-r from-[#e67817] to-[#bd5410] shadow-[0_7px_18px_rgba(234,88,12,0.24)] hover:from-[#f28724] hover:to-[#ce6016]"
+      ? "border-orange-200/70 bg-[#d66b12] hover:bg-[#e67817]"
       : tone === "accent"
-        ? "border-[#7bd7d4]/55 bg-gradient-to-r from-[#247f7c] to-[#2c6674] shadow-[0_8px_20px_rgba(42,141,139,0.20)] hover:from-[#2b918d] hover:to-[#337989]"
+        ? "border-[#7bd7d4]/55 bg-[#2a8d8b] hover:bg-[#319c99]"
         : "border-white/14 bg-[#354153] hover:border-[#67d4d1]/55 hover:bg-[#3e4d63]";
 
   return (
@@ -315,11 +329,11 @@ function MainMenuButton({
 }) {
   const toneClass =
     tone === "danger"
-      ? "border-[#b60e21] bg-gradient-to-r from-[#b60e21] via-[#c9142b] to-[#a91020] text-white hover:from-[#c9142b] hover:to-[#b60e21]"
+      ? "border-white/30 bg-[#E21C2A] text-white hover:bg-[#C91522]"
       : tone === "warning"
-        ? "border-[#f6ca3c] bg-gradient-to-r from-[#ee9d10] via-[#e5890f] to-[#d7770c] !text-white hover:from-[#f2a817] hover:via-[#e99413] hover:to-[#de8010]"
+        ? "border-orange-200/55 bg-[#d66b12] !text-white hover:bg-[#e67817]"
         : tone === "accent"
-          ? "border-[#7bd7d4]/55 bg-gradient-to-r from-[#247f7c] to-[#2c6674] hover:brightness-110"
+          ? "border-[#7bd7d4]/55 bg-[#2a8d8b] hover:bg-[#319c99]"
           : "border-white/30 bg-[#354153] hover:border-white/45 hover:bg-[#3c485b]";
 
   const iconToneClass =
@@ -366,7 +380,8 @@ export default function AllInHome(props: { onLogout?: () => void }) {
   const [openGroup, setOpenGroup] = useState<GroupKey | null>(null);
   const [carsLevel, setCarsLevel] = useState<CarLevel>("ok");
   const [carsSoonDays, setCarsSoonDays] = useState<number | null>(null);
-  const [vacationPendingCount, setVacationPendingCount] = useState(0);
+  const [vacationPendingCount, setVacationPendingCount] = useState<number | null>(readPendingVacationCount);
+  const [vacationCountState, setVacationCountState] = useState<"checking" | "ready" | "error">("checking");
   const [shopAdminModule, setShopAdminModule] = useState<AllInAdminShopWorkflowMode | null>(null);
   const [foritExportOpen, setForitExportOpen] = useState(false);
   const [hourlySalesOpen, setHourlySalesOpen] = useState(isHourlyHomeEntry);
@@ -444,23 +459,30 @@ export default function AllInHome(props: { onLogout?: () => void }) {
 
   useEffect(() => {
     let alive = true;
-    let timer = 0;
-
+    let controller: AbortController | null = null;
     const loadPendingVacations = async () => {
+      if (!alive || controller) return;
+      const current = new AbortController(); controller = current;
+      const timeout = window.setTimeout(() => current.abort(), 12000);
       try {
-        const data = await fetchJson(`${API}/admin/vacations/requests/pending-count`);
-        if (alive) setVacationPendingCount(Math.max(0, Number(data?.count || 0)));
+        const response = await fetch(`${API}/admin/vacations/requests/pending-count`, {credentials:"include",cache:"no-store",headers:{Accept:"application/json"},signal:current.signal});
+        const data = await response.json();
+        if (!response.ok || data?.ok === false || data?.count == null || !/^\d+$/.test(String(data.count)) || !Number.isSafeInteger(Number(data.count))) throw new Error("Érvénytelen kérelemszám");
+        if (alive) {
+          const count = Number(data.count);
+          setVacationPendingCount(count); writePendingVacationCount(count); setVacationCountState("ready");
+        }
       } catch {
-        if (alive) setVacationPendingCount(0);
-      }
+        // A hálózati hiba nem nulla függő kérelmet jelent.
+        if (alive) setVacationCountState("error");
+      } finally { window.clearTimeout(timeout); if (controller === current) controller = null; }
     };
-
+    const onVisible = () => { if (!document.hidden) void loadPendingVacations(); };
     void loadPendingVacations();
-    timer = window.setInterval(() => void loadPendingVacations(), 30000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
+    const timer = window.setInterval(onVisible, 30000);
+    window.addEventListener("focus", onVisible);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { alive = false; controller?.abort(); window.clearInterval(timer); window.removeEventListener("focus", onVisible); document.removeEventListener("visibilitychange", onVisible); };
   }, []);
 
   useEffect(() => {
@@ -510,6 +532,7 @@ export default function AllInHome(props: { onLogout?: () => void }) {
   const logout = async () => {
     writeGiveawayHomeEntry(false);
     writeHourlyHomeEntry(false);
+    try { window.sessionStorage.removeItem(VACATION_PENDING_COUNT_KEY); } catch { /* Optional cache. */ }
     try {
       await props.onLogout?.();
     } finally {
@@ -643,8 +666,8 @@ export default function AllInHome(props: { onLogout?: () => void }) {
             label="Szabadságok"
             hash="#allinvacations"
             icon={Calendar}
-            tone={vacationPendingCount > 0 ? "danger" : "normal"}
-            badge={vacationPendingCount > 0 ? `${vacationPendingCount} kérés` : undefined}
+            tone={(vacationPendingCount ?? 0) > 0 ? "danger" : vacationCountState === "error" ? "warning" : "normal"}
+            badge={(vacationPendingCount ?? 0) > 0 ? `${vacationPendingCount} kérés${vacationCountState === "error" ? " · ellenőrizd" : vacationCountState === "checking" ? " · ellenőrzés" : ""}` : vacationCountState === "error" ? "Ellenőrizd" : vacationCountState === "checking" ? "Ellenőrzés…" : undefined}
           />
           <MainMenuButton label="Felhasználók" hash="#allinusers" icon={Users} />
           <MainMenuButton

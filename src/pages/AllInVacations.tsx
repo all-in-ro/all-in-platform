@@ -676,6 +676,20 @@ function VacationDatePicker({
 
 // Restore the same employee and period on a browser reload in this tab.
 // No personnel notes, credentials or unsaved form data are persisted here.
+// Only the last confirmed pending count is stored for this browser tab (no personnel data).
+const VACATION_PENDING_COUNT_KEY = "allinfashion:vacations:pending-count:v1";
+function readPendingVacationCount(): number | null {
+  try {
+    const raw = window.sessionStorage.getItem(VACATION_PENDING_COUNT_KEY);
+    if (raw === null || !/^\d+$/.test(raw)) return null;
+    const count = Number(raw);
+    return Number.isSafeInteger(count) ? count : null;
+  } catch { return null; }
+}
+function writePendingVacationCount(count: number) {
+  try { window.sessionStorage.setItem(VACATION_PENDING_COUNT_KEY, String(count)); } catch { /* Optional cache. */ }
+}
+
 const VACATION_VIEW_KEY = "allinfashion:vacations:view:v2";
 type VacationViewState = { selected: string; monthFrom: string; monthTo: string; mobilePane: "employees" | "details"; scrollY: number };
 function readVacationView(): VacationViewState | null {
@@ -853,7 +867,11 @@ export default function AllInVacations({ api }: { api?: string }) {
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [pageNotice, setPageNotice] = useState("");
   const [pendingRequests, setPendingRequests] = useState<VacationRequestItem[]>([]);
-  const [pendingRequestsBusy, setPendingRequestsBusy] = useState(false);
+  const [pendingRequestsBusy, setPendingRequestsBusy] = useState(true);
+  const [pendingCountHint, setPendingCountHint] = useState<number | null>(readPendingVacationCount);
+  const [pendingLoaded, setPendingLoaded] = useState(false);
+  const pendingRequestSeq = useRef(0);
+  const pendingController = useRef<AbortController | null>(null);
   const [pendingRequestsError, setPendingRequestsError] = useState("");
   const [decisionTarget, setDecisionTarget] = useState<VacationRequestItem | null>(null);
   const [decisionMode, setDecisionMode] = useState<"approved" | "rejected" | "edit">("approved");
@@ -962,7 +980,7 @@ export default function AllInVacations({ api }: { api?: string }) {
     if (nextMonth < monthFrom) setMonthFrom(nextMonth);
   };
 
-  const listRef = useRef<HTMLDivElement | null>(null);
+
 
   useEffect(() => {
     if (!confirmOpen && !summaryOpen && !pdfOpen && !settingsOpen && !decisionTarget) return;
@@ -1140,24 +1158,30 @@ export default function AllInVacations({ api }: { api?: string }) {
     }
   };
 
-  const fetchPendingRequests = async () => {
+  const fetchPendingRequests = useCallback(async () => {
+    const sequence = ++pendingRequestSeq.current;
+    pendingController.current?.abort();
+    const controller = new AbortController(); pendingController.current = controller;
+    const timeout = window.setTimeout(() => controller.abort(), 12000);
     setPendingRequestsBusy(true);
     setPendingRequestsError("");
     try {
       const response = await fetch(`${apiBase}/admin/vacations/requests?status=pending`, {
-        credentials: "include",
-        cache: "no-store",
+        credentials: "include", cache: "no-store", signal:controller.signal,
       });
       const body = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(String(body?.error || body?.message || `HTTP ${response.status}`));
-      setPendingRequests(Array.isArray(body?.items) ? body.items : []);
+      if (!response.ok || body?.ok === false || !Array.isArray(body?.items) || body.items.some((item:VacationRequestItem) => !item?.id || item.status !== "pending")) throw new Error(String(body?.error || body?.message || "A függő kérelmek nem tölthetők be."));
+      if (sequence !== pendingRequestSeq.current) return;
+      const next = body.items as VacationRequestItem[];
+      setPendingRequests(next); setPendingLoaded(true); setPendingCountHint(next.length);
+      // Only a verified list response updates this hint. The home still checks its count endpoint.
+      writePendingVacationCount(next.length);
     } catch (error: any) {
-      setPendingRequestsError(String(error?.message || error || "A függő szabadságkérelmek nem tölthetők be."));
-      setPendingRequests([]);
-    } finally {
-      setPendingRequestsBusy(false);
-    }
-  };
+      if (sequence !== pendingRequestSeq.current) return;
+      setPendingRequestsError(controller.signal.aborted ? "A kérelmek lekérése időtúllépés miatt megszakadt. Az utolsó ismert állapot megmarad." : String(error?.message || error || "A függő szabadságkérelmek nem tölthetők be."));
+      // Keep the last confirmed list, never replace it with a false empty list on error.
+    } finally { window.clearTimeout(timeout); if (sequence === pendingRequestSeq.current) { setPendingRequestsBusy(false); pendingController.current = null; } }
+  }, [apiBase]);
 
   const openRequestDecision = (request: VacationRequestItem, decision: "approved" | "rejected" | "edit") => {
     setDecisionTarget(request);
@@ -1275,6 +1299,9 @@ export default function AllInVacations({ api }: { api?: string }) {
       });
       const body = await response.json().catch(() => null);
       if (!response.ok) throw new Error(String(body?.error || body?.message || `HTTP ${response.status}`));
+      ++pendingRequestSeq.current;
+      pendingController.current?.abort(); pendingController.current = null;
+      setPendingRequests(current => current.filter(item => item.id !== target.id));
       const employeeName = target.employeeName;
       const approvedPreview = target.kind === "vacation"
         ? countVacationPeriod(target.dayFrom, target.dayTo || target.dayFrom, vacationSettings.workingDays)
@@ -1420,9 +1447,17 @@ export default function AllInVacations({ api }: { api?: string }) {
   useEffect(() => {
     void fetchEmployees();
     void fetchVacationSettings();
-    void fetchPendingRequests();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [apiBase]);
+
+  useEffect(() => {
+    void fetchPendingRequests();
+    const refresh = () => { if (!document.hidden && !pendingController.current) void fetchPendingRequests(); };
+    const timer = window.setInterval(refresh, 30000);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { ++pendingRequestSeq.current; pendingController.current?.abort(); pendingController.current = null; window.clearInterval(timer); window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", refresh); };
+  }, [fetchPendingRequests]);
 
   useEffect(() => {
     if (!selected) {
@@ -1793,18 +1828,9 @@ export default function AllInVacations({ api }: { api?: string }) {
     [items, vacationSettings.workingDays]
   );
 
-  const scrollToSelected = () => {
-    const el = listRef.current?.querySelector<HTMLButtonElement>(`button[data-emp="${CSS.escape(selected)}"]`);
-    if (el) el.scrollIntoView({ block: "nearest" });
-  };
-  useEffect(() => {
-    scrollToSelected();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected]);
-
   const EmployeesPane = (
-    <section className={`${panel} border-[#7bd7d4]/22 bg-gradient-to-b from-[#496b70] via-[#455f68] to-[#3f5360]`}>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#7bd7d4]/18 bg-gradient-to-r from-[#2a8d8b] via-[#347f7d] to-[#426775] px-4 py-3">
+    <section className={`${panel} border-[#7bd7d4]/22 bg-[#496b70]`}>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#7bd7d4]/18 bg-[#2a8d8b] px-4 py-3">
         <div>
           <div className="text-[10px] uppercase tracking-[0.17em] text-white/40">Dolgozói törzs</div>
           <div className="mt-1 flex items-center gap-2 text-base text-white">
@@ -1835,11 +1861,8 @@ export default function AllInVacations({ api }: { api?: string }) {
         ) : null}
       </div>
 
-      <div
-        ref={listRef}
-        className="max-h-[calc(100vh-300px)] min-h-[280px] overflow-y-auto p-2 sm:max-h-[720px]"
-      >
-        {empBusy ? (
+      <div className="p-2">
+        {empBusy && !employees.length ? (
           <div className="flex min-h-[220px] items-center justify-center text-sm text-white/48">
             <RefreshCw className="mr-2 h-4 w-4 animate-spin" />
             Dolgozók betöltése…
@@ -1872,7 +1895,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                   className={
                     "group w-full rounded-2xl border px-3 py-3 text-left transition " +
                     (pendingCount > 0
-                      ? "border-rose-200/72 bg-gradient-to-br from-[#b6132b] to-[#7f1023] shadow-[0_12px_30px_rgba(190,18,60,0.30)] hover:brightness-110"
+                      ? "border-rose-200/72 bg-[#E21C2A] shadow-[0_12px_30px_rgba(190,18,60,0.30)] hover:brightness-110"
                       : active
                         ? "border-[#b7f1ed]/62 bg-[#247f7d] shadow-[0_10px_26px_rgba(21,92,91,0.24)]"
                         : "border-[#b7f1ed]/18 bg-[#55717a] hover:border-[#b7f1ed]/34 hover:bg-[#607d84]")
@@ -1888,7 +1911,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                       className={
                         "inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border text-sm " +
                         (pendingCount > 0
-                          ? "border-rose-100/65 bg-white text-[#a31128]"
+                          ? "border-rose-100/65 bg-white text-[#E21C2A]"
                           : active
                             ? "border-white/45 bg-white text-[#247f7d]"
                             : "border-white/25 bg-[#e7faf8] text-[#247f7d]")
@@ -1925,7 +1948,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                     <div className="mt-3 rounded-xl border border-rose-100/36 bg-white/[0.13] px-3 py-2.5">
                       <div className="flex items-end justify-between gap-3">
                         <div>
-                          <div className="text-[9px] uppercase tracking-[0.14em] text-rose-50/72">Most ezt kéri</div>
+                          <div className="text-[9px] uppercase tracking-[0.14em] text-white/90">Most ezt kéri</div>
                           {pendingRequested.vacationWorkingDays > 0 ? (
                             <div className="mt-0.5 flex items-baseline gap-1.5 text-white">
                               <strong className="text-2xl font-medium leading-none">{pendingRequested.vacationWorkingDays}</strong>
@@ -1939,7 +1962,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                             </div>
                           ) : null}
                         </div>
-                        <CalendarRange className="h-6 w-6 shrink-0 text-rose-50/72" />
+                        <CalendarRange className="h-6 w-6 shrink-0 text-white/90" />
                       </div>
                     </div>
                   ) : null}
@@ -2076,7 +2099,7 @@ export default function AllInVacations({ api }: { api?: string }) {
       </div>
 
       {selectedPendingRequests.length ? (
-        <section className="overflow-hidden rounded-2xl border border-rose-200/34 bg-gradient-to-r from-[#6f1729] via-[#5b2431] to-[#3d3744] shadow-[0_12px_28px_rgba(127,16,35,0.18)]">
+        <section className="overflow-hidden rounded-2xl border border-rose-200/34 bg-[#404a5b] shadow-[0_12px_28px_rgba(127,16,35,0.18)]">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-100/12 px-4 py-3">
             <div>
               <div className="text-[9px] uppercase tracking-[0.14em] text-rose-100/58">Függő szabadságkérés</div>
@@ -2093,15 +2116,15 @@ export default function AllInVacations({ api }: { api?: string }) {
                 <button
                   key={request.id}
                   type="button"
-                  onClick={() => openRequestDecision(request, "edit")}
+                  disabled={Boolean(pendingRequestsError)} onClick={() => openRequestDecision(request, "edit")}
                   className="rounded-2xl border border-white/12 bg-black/12 p-3 text-left transition hover:border-rose-100/32 hover:bg-black/18"
                 >
                   <div className="grid gap-3 sm:grid-cols-[145px_minmax(0,1fr)] sm:items-center">
-                    <div className="rounded-xl border border-rose-100/28 bg-gradient-to-br from-[#a90f2b] to-[#741326] px-3 py-3 text-center">
+                    <div className="rounded-xl border border-rose-100/28 bg-[#E21C2A] px-3 py-3 text-center">
                       <div className="text-[8px] uppercase tracking-[0.15em] text-rose-50/70">{request.kind === "vacation" ? "Kért szabadság" : "Kért elkérés"}</div>
                       <div className="mt-1 flex items-baseline justify-center gap-1.5 text-white">
                         <strong className="text-3xl font-medium leading-none">{request.kind === "vacation" ? (preview?.workingDays || 0) : (request.hoursOff || 0)}</strong>
-                        <span className="text-[11px] uppercase tracking-[0.08em] text-rose-50/86">{request.kind === "vacation" ? "munkanap" : "óra"}</span>
+                        <span className="text-[11px] uppercase tracking-[0.08em] text-white">{request.kind === "vacation" ? "munkanap" : "óra"}</span>
                       </div>
                     </div>
                     <div className="min-w-0">
@@ -2481,9 +2504,9 @@ export default function AllInVacations({ api }: { api?: string }) {
   );
 
   return (
-    <div className="min-h-screen overflow-x-hidden bg-gradient-to-b from-[#5a6575] via-[#505b6b] to-[#454f5e] px-3 pb-6 pt-0 text-white font-normal sm:px-4 sm:py-5">
+    <div className="min-h-screen overflow-x-hidden bg-[#5a6575] px-3 pb-6 pt-0 text-white font-normal sm:px-4 sm:py-5">
       <div className="mx-auto w-full min-w-0 max-w-[1500px] space-y-3 sm:space-y-4">
-        <header className="sticky top-0 z-40 -mx-3 border-b border-white/12 bg-[#2d394b]/96 px-3 pb-3 pt-[calc(0.75rem+env(safe-area-inset-top))] shadow-[0_14px_34px_rgba(15,23,42,0.28)] backdrop-blur-xl sm:top-2 sm:mx-0 sm:rounded-2xl sm:border sm:border-white/20 sm:px-4 sm:py-3">
+        <header className="sticky top-0 z-40 -mx-3 border-b border-white/12 bg-[#2d394b] sm:bg-[#5a6575] px-3 pb-3 pt-[calc(0.75rem+env(safe-area-inset-top))] shadow-[0_14px_34px_rgba(15,23,42,0.28)] backdrop-blur-xl sm:top-2 sm:mx-0 sm:rounded-2xl sm:border sm:border-white/20 sm:px-4 sm:py-3">
           <div className="sm:hidden">
             <div className="flex items-center gap-3">
               <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-[#8ce7e2]/34 bg-[#2a8d8b]/22 text-[#d7fffd]">
@@ -2553,42 +2576,42 @@ export default function AllInVacations({ api }: { api?: string }) {
           </div>
         ) : null}
 
-        {pendingRequests.length > 0 || pendingRequestsBusy ? (
-          <section className="overflow-hidden rounded-[20px] border border-rose-200/42 bg-[#3b2c37] shadow-[0_14px_34px_rgba(95,15,38,0.22)]">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-100/14 bg-gradient-to-r from-[#7c1025] via-[#681125] to-[#4c1b28] px-3 py-2.5 sm:px-4">
+        {pendingRequests.length > 0 || pendingRequestsError || (!pendingLoaded && (pendingRequestsBusy || (pendingCountHint ?? 0) > 0)) ? (
+          <section className="overflow-hidden rounded-[20px] border border-white/14 bg-white/[0.06] shadow-sm">
+            <div className={`flex flex-wrap items-center justify-between gap-2 border-b border-white/12 px-3 py-2.5 sm:px-4 ${pendingRequests.length > 0 || (pendingCountHint ?? 0) > 0 ? "bg-[#E21C2A]" : "bg-[#404a5b]"}`}>
               <div className="flex min-w-0 items-center gap-2.5">
                 <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-100/30 bg-white/10 text-rose-50">
                   <BellRing className="h-4.5 w-4.5" />
                 </span>
                 <div className="min-w-0">
-                  <div className="text-[9px] uppercase tracking-[0.16em] text-rose-100/56">Vezetői döntésre vár</div>
+                  <div className="text-[9px] uppercase tracking-[0.16em] text-white/90">Vezetői döntésre vár</div>
                   <div className="truncate text-sm text-white sm:text-base">Függő kérelmek</div>
                 </div>
               </div>
               <span className="rounded-full border border-rose-100/28 bg-white/10 px-2.5 py-1 text-[10px] text-rose-50">
-                {pendingRequests.length} új
+                {pendingRequests.length > 0 ? `${pendingRequests.length} új` : pendingRequestsBusy ? (pendingCountHint != null && pendingCountHint > 0 ? `${pendingCountHint} · ellenőrzés` : "Betöltés…") : pendingRequestsError ? "Ellenőrizd" : "0 új"}
               </span>
             </div>
 
             <div className="grid gap-2 p-2.5 xl:grid-cols-2">
-              {pendingRequestsBusy ? (
-                <div className="col-span-full flex min-h-[76px] items-center justify-center gap-2 rounded-xl border border-rose-100/14 bg-black/10 text-sm text-rose-50/72">
+              {pendingRequestsBusy && !pendingRequests.length ? (
+                <div className="col-span-full flex min-h-[76px] items-center justify-center gap-2 rounded-xl border border-rose-100/14 bg-black/10 text-sm text-white/90">
                   <RefreshCw className="h-4 w-4 animate-spin" /> Kérelmek betöltése…
                 </div>
-              ) : pendingRequests.map((request) => {
+              ) : pendingRequests.length ? pendingRequests.map((request) => {
                 const requestPreview = request.kind === "vacation"
                   ? countVacationPeriod(request.dayFrom, request.dayTo || request.dayFrom, vacationSettings.workingDays)
                   : null;
                 return (
                 <article
                   key={request.id}
-                  className="grid gap-2 rounded-2xl border border-rose-100/18 bg-[#303746] px-3 py-2.5 shadow-[0_8px_20px_rgba(0,0,0,0.14)] sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"
+                  className="grid gap-2 rounded-2xl border border-rose-100/18 bg-[#404a5b] px-3 py-2.5 shadow-[0_8px_20px_rgba(0,0,0,0.14)] sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center"
                 >
                   <div className="min-w-0">
                     <div className="flex min-w-0 items-center gap-2.5">
                       <button
                         type="button"
-                        className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-200/36 bg-rose-50 text-xs text-[#9f1730] transition hover:bg-white"
+                        className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-200/36 bg-rose-50 text-xs text-[#E21C2A] transition hover:bg-white"
                         onClick={() => {
                           if (saveLockRef.current) return;
                           setSelected(request.employeeName);
@@ -2623,11 +2646,11 @@ export default function AllInVacations({ api }: { api?: string }) {
                     </div>
 
                     <div className="mt-2 grid min-w-0 gap-2 sm:grid-cols-[150px_minmax(0,1fr)]">
-                      <div className="rounded-xl border border-rose-100/34 bg-gradient-to-br from-[#a90f2b] to-[#741326] px-3 py-2.5 text-center shadow-[0_8px_20px_rgba(150,15,43,0.20)]">
-                        <div className="text-[8px] uppercase tracking-[0.16em] text-rose-50/72">{request.kind === "vacation" ? "Kért szabadság" : "Kért elkérés"}</div>
+                      <div className="rounded-xl border border-rose-100/34 bg-[#E21C2A] px-3 py-2.5 text-center shadow-[0_8px_20px_rgba(150,15,43,0.20)]">
+                        <div className="text-[8px] uppercase tracking-[0.16em] text-white/90">{request.kind === "vacation" ? "Kért szabadság" : "Kért elkérés"}</div>
                         <div className="mt-1 flex items-baseline justify-center gap-1.5 text-white">
                           <strong className="text-3xl font-medium leading-none">{request.kind === "vacation" ? (requestPreview?.workingDays || 0) : (request.hoursOff || 0)}</strong>
-                          <span className="text-[11px] uppercase tracking-[0.08em] text-rose-50/86">{request.kind === "vacation" ? "munkanap" : "óra"}</span>
+                          <span className="text-[11px] uppercase tracking-[0.08em] text-white">{request.kind === "vacation" ? "munkanap" : "óra"}</span>
                         </div>
                       </div>
 
@@ -2655,21 +2678,21 @@ export default function AllInVacations({ api }: { api?: string }) {
                   <div className="grid grid-cols-3 gap-2 sm:w-[326px]">
                     <button
                       type="button"
-                      onClick={() => openRequestDecision(request, "edit")}
+                      disabled={Boolean(pendingRequestsError)} onClick={() => openRequestDecision(request, "edit")}
                       className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-amber-200/28 bg-amber-400/10 px-3 text-[11px] text-amber-50 transition hover:bg-amber-400/18 active:scale-[0.98]"
                     >
                       <Pencil className="h-3.5 w-3.5" /> Szerkesztés
                     </button>
                     <button
                       type="button"
-                      onClick={() => openRequestDecision(request, "rejected")}
-                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-rose-200/22 bg-rose-950/26 px-3 text-[11px] text-rose-50 transition hover:bg-rose-950/42 active:scale-[0.98]"
+                      disabled={Boolean(pendingRequestsError)} onClick={() => openRequestDecision(request, "rejected")}
+                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-rose-200/22 bg-[#E21C2A] px-3 text-[11px] text-white transition hover:bg-[#C91522] active:scale-[0.98]"
                     >
                       <ThumbsDown className="h-3.5 w-3.5" /> Elutasítás
                     </button>
                     <button
                       type="button"
-                      onClick={() => openRequestDecision(request, "approved")}
+                      disabled={Boolean(pendingRequestsError)} onClick={() => openRequestDecision(request, "approved")}
                       className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-[#9be9e5]/45 bg-[#208d8b] px-3 text-[11px] text-white shadow-[0_6px_16px_rgba(32,141,139,0.24)] transition hover:bg-[#267f7d] active:scale-[0.98]"
                     >
                       <ThumbsUp className="h-3.5 w-3.5" /> Elfogadás
@@ -2677,7 +2700,7 @@ export default function AllInVacations({ api }: { api?: string }) {
                   </div>
                 </article>
                 );
-              })}            </div>
+              }) : <div className="col-span-full rounded-xl bg-white/[0.06] p-3 text-sm text-white">A függő kérelmek állapota nem ellenőrizhető. Frissítsd újra.</div>}            </div>
           </section>
         ) : null}
 
@@ -2740,7 +2763,7 @@ export default function AllInVacations({ api }: { api?: string }) {
       {grantNoteTarget && (
         <div className="fixed inset-0 z-[160] grid place-items-center bg-slate-950/82 px-3 backdrop-blur-sm" onMouseDown={event => { if (event.currentTarget === event.target && !grantNoteBusy) setGrantNoteTarget(null); }}>
           <section role="dialog" aria-modal="true" aria-label="Plusz szabadnap megjegyzése" className="w-full max-w-[580px] overflow-hidden rounded-[24px] border border-[#9be9e5]/36 bg-[#303a4c] text-white shadow-2xl">
-            <header className="flex items-start justify-between gap-3 border-b border-white/12 bg-gradient-to-r from-[#28545b] to-[#2a8d8b] px-4 py-4">
+            <header className="flex items-start justify-between gap-3 border-b border-white/12 bg-[#2a8d8b] px-4 py-4">
               <div><div className="text-[10px] uppercase tracking-widest text-white/65">{grantNoteTarget.employee} • Adott plusz szabadnap</div><h3 className="mt-1 text-lg">Megjegyzés szerkesztése</h3></div>
               <button type="button" aria-label="Bezárás" disabled={grantNoteBusy} className={iconBtn} onClick={() => setGrantNoteTarget(null)}><X className="h-4 w-4" /></button>
             </header>
@@ -2763,7 +2786,7 @@ export default function AllInVacations({ api }: { api?: string }) {
       {decisionTarget && (
         <div className="fixed inset-0 z-[136] grid place-items-center bg-slate-950/80 px-3 backdrop-blur-sm" onMouseDown={(event) => { if (event.currentTarget === event.target && !decisionBusy) setDecisionTarget(null); }}>
           <section className={`w-full max-w-[680px] overflow-hidden rounded-[26px] border text-white shadow-[0_34px_110px_rgba(0,0,0,0.58)] ${decisionMode === "approved" ? "border-[#7bd7d4]/38 bg-[#344452]" : decisionMode === "edit" ? "border-amber-200/34 bg-[#443f3a]" : "border-rose-200/38 bg-[#4b3039]"}`}>
-            <header className={`flex items-start justify-between gap-3 border-b border-white/12 px-5 py-4 ${decisionMode === "approved" ? "bg-gradient-to-r from-[#1f6d62] to-[#2a8d8b]" : decisionMode === "edit" ? "bg-gradient-to-r from-[#705925] to-[#4f4737]" : "bg-gradient-to-r from-[#8f1730] to-[#5c2230]"}`}>
+            <header className={`flex items-start justify-between gap-3 border-b border-white/12 px-5 py-4 ${decisionMode === "approved" ? "bg-[#2a8d8b]" : decisionMode === "edit" ? "bg-[#8a6b25]" : "bg-[#E21C2A]"}`}>
               <div className="flex min-w-0 items-center gap-3">
                 <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-white/28 bg-white/12">
                   {decisionMode === "approved" ? <ThumbsUp className="h-5 w-5" /> : decisionMode === "edit" ? <Pencil className="h-5 w-5" /> : <ThumbsDown className="h-5 w-5" />}
@@ -2885,7 +2908,7 @@ export default function AllInVacations({ api }: { api?: string }) {
       {settingsOpen && (
         <div className="fixed inset-0 z-[118] grid place-items-center bg-slate-950/76 px-3 backdrop-blur-sm" onMouseDown={(event) => { if (event.currentTarget === event.target && !settingsBusy) setSettingsOpen(false); }}>
           <div className="w-full max-w-2xl overflow-hidden rounded-[24px] border border-white/18 bg-[#4b5362] shadow-2xl">
-            <div className="flex items-start justify-between gap-3 border-b border-white/12 bg-gradient-to-r from-[#236d6b] via-[#2a8d8b] to-[#426775] px-4 py-3.5">
+            <div className="flex items-start justify-between gap-3 border-b border-white/12 bg-[#2a8d8b] px-4 py-3.5">
               <div className="flex items-start gap-3">
                 <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-white/30 bg-white/[0.14] text-white"><Settings2 className="h-5 w-5" /></span>
                 <div><div className="text-[10px] uppercase tracking-[0.18em] text-white/65">Admin settings</div><div className="mt-0.5 text-xl text-white">Heti munkanapok</div><div className="mt-1 text-xs text-white/62">Csak a kijelölt napok számítanak bele a szabadságkeretbe.</div></div>
