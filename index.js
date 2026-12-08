@@ -1,4 +1,4 @@
-import { createAifSecurityAudit } from "./api/lib/aifSecurityAudit.js";
+import { createAifSecurityAudit, validSessionSql, CLEAN_EXPIRED_AUTH_SQL } from "./api/lib/aifSecurityAudit.js";
 import { requireAifImagePermission } from "./api/lib/aifImagePermissions.js";
 import express from "express";
 import path from "path";
@@ -247,8 +247,9 @@ async function ensureSessionStore() {
         CREATE INDEX IF NOT EXISTS app_sessions_expires_at_idx
         ON app_sessions (expires_at)
       `);
+      // V3: independent auth checks remain active even with audit switched off.
       if (securityAudit.enabled) await securityAudit.sweep();
-      await sessionPool.query(`DELETE FROM app_sessions WHERE expires_at <= now()`);
+      else await sessionPool.query(CLEAN_EXPIRED_AUTH_SQL);
     })().catch((error) => {
       sessionStoreReadyPromise = null;
       throw error;
@@ -257,13 +258,15 @@ async function ensureSessionStore() {
   return sessionStoreReadyPromise;
 }
 
-function cacheSession(key, session, expiresAt) {
+function cacheSession(key, session, expiresAt, lastActivityAt) {
   const expiresMs = new Date(expiresAt).getTime();
   if (!Number.isFinite(expiresMs)) return;
+  const idleUntil = session.role === "shop" ? new Date(lastActivityAt || 0).getTime() + SHOP_IDLE_MS : Infinity;
+  if (Number.isNaN(idleUntil)) return;
   sessionCache.set(key, {
     session,
     expiresAt: expiresMs,
-    cacheUntil: Math.min(expiresMs, Date.now() + SESSION_CACHE_MS),
+    cacheUntil: Math.min(expiresMs, idleUntil, Date.now() + SESSION_CACHE_MS),
   });
 }
 
@@ -280,10 +283,10 @@ async function saveSession(sid, session) {
        last_user_activity_at=now(),
        last_seen_at=now(),
        expires_at=now() + ($3::bigint * interval '1 millisecond')
-     RETURNING expires_at, created_at`,
+     RETURNING expires_at, created_at, last_user_activity_at`,
     [key, JSON.stringify(session), SESSION_TTL_MS]
   );
-  cacheSession(key, session, result.rows[0].expires_at);
+  cacheSession(key, session, result.rows[0].expires_at, result.rows[0].last_user_activity_at);
   return result.rows[0].created_at;
 }
 
@@ -303,8 +306,8 @@ async function loadSession(sid, { fresh = false } = {}) {
      SET last_seen_at=now(),
          expires_at=now() + ($2::bigint * interval '1 millisecond')
      WHERE session_key=$1
-       AND expires_at > now()
-     RETURNING session_data, expires_at`,
+       AND ${validSessionSql()}
+     RETURNING session_data, expires_at, COALESCE(last_user_activity_at,created_at) AS last_user_activity_at`,
     [key, SESSION_TTL_MS]
   );
   if (!result.rowCount) return null;
@@ -314,7 +317,7 @@ async function loadSession(sid, { fresh = false } = {}) {
     await sessionPool.query(`DELETE FROM app_sessions WHERE session_key=$1`, [key]);
     return null;
   }
-  cacheSession(key, session, result.rows[0].expires_at);
+  cacheSession(key, session, result.rows[0].expires_at, result.rows[0].last_user_activity_at);
   return session;
 }
 
@@ -323,7 +326,7 @@ async function deleteSession(sid) {
   const key = sessionStorageKey(sid);
   sessionCache.delete(key);
   await ensureSessionStore();
-  const deleted = await sessionPool.query(`DELETE FROM app_sessions WHERE session_key=$1 RETURNING expires_at`, [key]);
+  const deleted = await sessionPool.query(`DELETE FROM app_sessions WHERE session_key=$1 RETURNING expires_at, session_data->>'role' AS role, COALESCE(last_user_activity_at,created_at)+interval '10 minutes' AS idle_at`, [key]);
   return deleted.rows[0] || null;
 }
 
@@ -791,8 +794,8 @@ app.post("/api/auth/activity", asyncRoute(async (req, res) => {
     `UPDATE app_sessions
      SET last_user_activity_at=now(), last_seen_at=now(),
          expires_at=now() + ($2::bigint * interval '1 millisecond')
-     WHERE session_key=$1 AND expires_at>now() AND session_data->>'role'='shop'
-     RETURNING session_data, expires_at`, [key, SESSION_TTL_MS]
+     WHERE session_key=$1 AND ${validSessionSql()} AND session_data->>'role'='shop'
+     RETURNING session_data, expires_at, last_user_activity_at`, [key, SESSION_TTL_MS]
   );
   if (!result.rowCount) {
     sessionCache.delete(key);
@@ -800,7 +803,7 @@ app.post("/api/auth/activity", asyncRoute(async (req, res) => {
     if (!s) return rejectExpiredSession(res);
     return rejectForbidden(res);
   }
-  cacheSession(key, result.rows[0].session_data, result.rows[0].expires_at);
+  cacheSession(key, result.rows[0].session_data, result.rows[0].expires_at, result.rows[0].last_user_activity_at);
   return res.json({ ok: true, role: "shop" });
 }));
 
@@ -817,17 +820,17 @@ app.post("/api/auth/idle-logout", asyncRoute(async (req, res) => {
     `DELETE FROM app_sessions
      WHERE session_key=$1 AND expires_at>now() AND session_data->>'role'='shop'
        AND COALESCE(last_user_activity_at, created_at) <= now() - ($2::bigint * interval '1 millisecond')
-     RETURNING session_key`, [key, SHOP_IDLE_MS]
+     RETURNING session_key, COALESCE(last_user_activity_at,created_at)+interval '10 minutes' AS idle_at`, [key, SHOP_IDLE_MS]
   );
   if (deleted.rowCount) {
     sessionCache.delete(key);
-    await securityAudit.end(key, "idle_logout");
+    await securityAudit.end(key, "idle_logout", deleted.rows[0].idle_at);
     // Szándékosan nincs Set-Cookie: régi HTTP-válasz nem törölhet újabb sid-et.
     return res.json({ ok: true, status: "expired" });
   }
   const current = await sessionPool.query(
     `SELECT session_data->>'role' AS role
-     FROM app_sessions WHERE session_key=$1 AND expires_at>now()`, [key]
+     FROM app_sessions WHERE session_key=$1 AND ${validSessionSql()}`, [key]
   );
   if (!current.rowCount) {
     sessionCache.delete(key);
@@ -846,8 +849,11 @@ app.post("/api/auth/logout", asyncRoute(async (req, res) => {
     if (sid) {
       const deleted = await deleteSession(sid);
       if (deleted) {
-        const expired = new Date(deleted.expires_at).getTime() <= Date.now();
-        await securityAudit.end(sessionStorageKey(sid), expired ? "ttl_expired" : "manual_logout", expired ? deleted.expires_at : undefined);
+        const expiry = new Date(deleted.expires_at).getTime();
+        const idleAt = deleted.role === "shop" ? new Date(deleted.idle_at).getTime() : Infinity;
+        const endedAt = Math.min(expiry, idleAt);
+        const expired = endedAt <= Date.now();
+        await securityAudit.end(sessionStorageKey(sid), expired ? (idleAt <= expiry ? "idle_logout" : "ttl_expired") : "manual_logout", expired ? new Date(endedAt).toISOString() : undefined);
       }
     }
     // Az új kliensnél a szerveres visszavonás a döntő, nem egy késői cookie-törlés.
@@ -1312,7 +1318,14 @@ app.use(apiErrorHandler);
 
 initializeSessionStoreWithRetry(ensureSessionStore)
   .then(() => {
-    app.listen(PORT, () => { console.log(`Server running on port ${PORT}`); securityAudit.start(); });
+    app.listen(PORT, () => {
+      console.log(`Server running on port ${PORT}`);
+      securityAudit.start();
+      if (!securityAudit.enabled) {
+        const cleanup = setInterval(() => { void sessionPool.query(CLEAN_EXPIRED_AUTH_SQL).catch(() => console.warn("Session cleanup temporarily unavailable.")); }, 60000);
+        cleanup.unref?.();
+      }
+    });
   })
   .catch((error) => {
     console.error("Session store initialization failed", error);
