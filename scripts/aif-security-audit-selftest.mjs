@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { runInNewContext } from 'node:vm';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { AUDIT_SCHEMA, AUDIT_PAGES, createAifSecurityAudit, deviceInfo, deviceCookieToken, safeProductSearch, resultCount, routeTemplate, buildEventFilter } from '../api/lib/aifSecurityAudit.js';
+import { AUDIT_SCHEMA, AUDIT_PAGES, createAifSecurityAudit, deviceInfo, deviceCookieToken, safeProductSearch, resultCount, routeTemplate, buildEventFilter, effectiveDeviceCategory, AUDIT_EVENT_TYPES, validSessionSql, EXPIRE_IDLE_SQL, CLEAN_EXPIRED_AUTH_SQL } from '../api/lib/aifSecurityAudit.js';
 
 let checks=0;
 function eq(a,b){assert.deepEqual(a,b);checks++;}
@@ -58,7 +59,7 @@ await audit.end('hash:three','idle_logout');await audit.end('hash:two','manual_l
 const failure=baseReq({method:'POST',originalUrl:'/api/auth/login',route:{path:'/api/auth/login'},baseUrl:'',body:{kind:'admin',password,code:'AB123CD4'}});const failureRes=fakeRes();audit.middleware(failure,failureRes,()=>failureRes.status(401).json({error:password}));await audit.flush();const fail=rows.events.at(-1);eq(fail.event_type,'login_failed');eq(fail.role,'admin');eq(fail.actor,undefined);ok(!JSON.stringify(fail).includes(password));ok(!JSON.stringify(fail).includes('AB123CD4'));ok(!JSON.stringify(fail).includes(token));
 const searchReq=baseReq({session:seller,auditSessionKey:'hash:three'});const searchRes=fakeRes();audit.middleware(searchReq,searchRes,()=>searchRes.json({ok:true,items:[]}));await audit.flush();eq(rows.events.at(-1).event_type,'product_search_empty');eq(rows.events.at(-1).result_count,0);eq(rows.events.at(-1).search_term,'JACKET');
 const errorRes=fakeRes();audit.middleware(searchReq,errorRes,()=>errorRes.status(503).json({error:password}));await audit.flush();eq(rows.events.at(-1).event_type,'product_search_error');ok(!JSON.stringify(rows.events.at(-1)).includes(password));
-const privateReq=baseReq({originalUrl:'/api/aif/shop-customers?search=PERSONAL_NAME',route:{path:'/shop-customers'},query:{search:'PERSONAL_NAME'},session:admin,auditSessionKey:'hash:one'});const privateRes=fakeRes();audit.middleware(privateReq,privateRes,()=>privateRes.json({items:[]}));await audit.flush();eq(rows.events.at(-1).event_type,'business_search_empty');eq(rows.events.at(-1).search_term,null);ok(!JSON.stringify(rows.events.at(-1)).includes('PERSONAL_NAME'));
+const privateReq=baseReq({originalUrl:'/api/aif/shop-customers?search=PERSONAL_NAME',route:{path:'/shop-customers'},query:{search:'PERSONAL_NAME'},session:admin,auditSessionKey:'hash:one'});const privateRes=fakeRes();const privateBefore=rows.events.length;audit.middleware(privateReq,privateRes,()=>privateRes.json({items:[]}));await audit.flush();eq(rows.events.length,privateBefore);ok(!JSON.stringify(rows.events).includes('PERSONAL_NAME'));
 const routes=new Map(),app={get:(path,...handlers)=>routes.set('GET '+path,handlers),post:(path,...handlers)=>routes.set('POST '+path,handlers),patch:(path,...handlers)=>routes.set('PATCH '+path,handlers)};
 audit.register(app,fn=>fn);
 const call=async(method,path,req)=>{const res=fakeRes(),h=routes.get(method+' '+path);let i=0;async function next(){if(h[i])return h[i++](req,res,next);}await next();return res;};
@@ -74,10 +75,60 @@ eq((await call('PATCH','/api/admin/security-audit/devices/:id',{...adminReq,para
 eq((await call('POST','/api/auth/audit-view',{...shopReq,body:{kind:'pulse',page:'securityaudit',seconds:99,visibleSeconds:99}})).statusCode,403);
 eq((await call('POST','/api/auth/audit-view',{...shopReq,body:{kind:'pulse',page:'magazintargusale',seconds:99,visibleSeconds:99}})).statusCode,403);
 eq((await call('POST','/api/auth/audit-view',{...adminReq,headers:{scope:'invalid'},body:{kind:'pulse',page:'warehouse',seconds:99,visibleSeconds:99}})).statusCode,401);
-eq((await call('POST','/api/auth/audit-view',{...adminReq,body:{kind:'pulse',page:'warehouse',seconds:99,visibleSeconds:15}})).data.ok,true);eq(rows.pulse[2],15);eq(rows.pulse[7],15);ok(typeof rows.pulse[6]==='string'&&rows.pulse[6].length===64);
+eq((await call('POST','/api/auth/audit-view',{...adminReq,body:{kind:'pulse',page:'warehouse',seconds:99,visibleSeconds:15}})).data.ok,true);eq(rows.pulse[2],15);eq(rows.pulse[6],15);ok(Number.isInteger(rows.pulse[5]));
 const allEvents=JSON.stringify(rows.events);ok(!allEvents.includes(password));ok(!allEvents.includes(token));ok(!allEvents.includes(token2));ok(!allEvents.includes('PERSONAL_NAME'));ok(!allEvents.includes('AB123CD4'));
 const index=readFileSync(new URL('../index.js',import.meta.url),'utf8'),appSource=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),users=readFileSync(new URL('../src/pages/AllInUsers.tsx',import.meta.url),'utf8');
-eq((index.match(/securityAudit\.open\(req, res, sid, session, "login"\)/g)||[]).length,2);ok(index.includes('securityAudit.end(key, "idle_logout")'));ok(index.includes('"manual_logout"'));ok(index.includes('AIF_SECURITY_AUDIT_ENABLED === "1"'));ok(appSource.includes('useAifSecurityAudit'));ok(appSource.includes('screen.name === "securityaudit" && session.role === "admin"'));ok(users.includes('#allinsecurityaudit'));
+eq((index.match(/securityAudit\.open\(req, res, sid, session, "login"\)/g)||[]).length,2);ok(index.includes('securityAudit.end(key, "idle_logout", deleted.rows[0].idle_at)'));ok(index.includes('"manual_logout"'));ok(index.includes('AIF_SECURITY_AUDIT_ENABLED === "1"'));ok(appSource.includes('useAifSecurityAudit'));ok(appSource.includes('screen.name === "securityaudit" && session.role === "admin"'));ok(users.includes('#allinsecurityaudit'));
+// V3 regression: real application middleware only records meaningful events.
+for (const path of ['/api/cars','/api/vacations','/api/aif/meta','/api/admin/security-audit/overview','/api/admin/security-audit/events','/api/auth/me','/api/aif/shop-sales','/api/aif/stock?location=main_warehouse']) {
+ const req=baseReq({originalUrl:path,query:{},session:admin,auditSessionKey:'hash:one'});const res=fakeRes();const n=rows.events.length;
+ audit.middleware(req,res,()=>res.json({ok:true,items:[1]}));await audit.flush();eq(rows.events.length,n);
+}
+const repeatBefore=rows.events.length;audit.middleware(searchReq,fakeRes(),()=>{});
+const repeat=fakeRes();audit.middleware(searchReq,repeat,()=>repeat.json({ok:true,items:[]}));await audit.flush();eq(rows.events.length,repeatBefore);
+for (const [label,c,expected] of [['GURU','unknown','other'],['GURU',null,'other'],['','unknown','unknown'],['  ','unknown','unknown'],['Csik','shop','shop'],['Phone','owner','owner']])eq(effectiveDeviceCategory(label,c),expected);
+const named=await call('PATCH','/api/admin/security-audit/devices/:id',{...adminReq,params:{id:randomUUID()},body:{label:'GURU',category:'unknown'}});eq(named.data.item.category,'other');eq(named.data.item.label,'GURU');
+for(const type of ['api_read','api_write','api_error','page_activity','session_observed','business_search_empty'])ok(!AUDIT_EVENT_TYPES.includes(type));
+ok(buildEventFilter({unknown:'1'}).where.includes('btrim(d.label)'));ok(buildEventFilter({}).where.includes('e.event_type IN'));
+const viewBefore=rows.events.length;
+eq((await call('POST','/api/auth/audit-view',{...adminReq,body:{kind:'open',page:'users',visitId:randomUUID()}})).statusCode,200);ok(rows.queries.at(-1).sql.includes("SELECT 'page_open'"));
+eq((await call('POST','/api/auth/audit-view',{...adminReq,body:{kind:'pulse',page:'users',seconds:10,visibleSeconds:15}})).statusCode,200);ok(rows.queries.at(-1).sql.includes('INSERT INTO aif_security_page_totals'));ok(!rows.queries.at(-1).sql.includes('INSERT INTO aif_security_events'));eq(rows.events.length,viewBefore);
+ok(validSessionSql().includes("interval '10 minutes'"));ok(validSessionSql('a').includes('a.last_user_activity_at'));ok(EXPIRE_IDLE_SQL.includes("'idle_logout'"));ok(EXPIRE_IDLE_SQL.includes('DELETE FROM app_sessions'));ok(EXPIRE_IDLE_SQL.includes('INSERT INTO aif_security_events'));ok(CLEAN_EXPIRED_AUTH_SQL.includes("session_data->>'role'='shop'"));
+ok(index.includes('Math.min(expiresMs, idleUntil, Date.now() + SESSION_CACHE_MS)'));ok(index.includes("WHERE session_key=$1 AND ${validSessionSql()} AND session_data->>'role'='shop'"));ok(index.includes('else await sessionPool.query(CLEAN_EXPIRED_AUTH_SQL)'));
+const ui=readFileSync(new URL('../src/pages/AllInSecurityAudit.tsx',import.meta.url),'utf8');ok(ui.includes('e.event_type==="page_open"&&e.page?pageName(e.page):eventName(e.event_type)'));ok(!ui.includes('HTTP ${e.status}'));ok(!ui.includes('JSON.stringify(e.details'));ok(ui.includes('category(s.device_category,s.device_label)'));ok(ui.includes('effectiveCategory(d.category,d.label)'));ok(ui.includes('AuditDatePicker'));ok(ui.includes('AuditTimePicker'));
+// Execute the actual session functions in an isolated VM with a synthetic clock.
+// This verifies the cached and DB-backed paths; PostgreSQL itself is not mocked as verified SQL execution.
+const authFns=index.slice(index.indexOf('function cacheSession('),index.indexOf('const captureShopifyWebhookRawBody'));
+let clock=Date.parse('2026-12-08T12:00:00Z'),dbReads=0;
+const fakeClock=class extends Date {static now(){return clock;}};
+const authState=new Map(),sessionCache=new Map();
+const fakeSessionPool={query:async(sql,args)=>{
+ dbReads++;const row=authState.get(args[0]);
+ if(sql.startsWith('UPDATE app_sessions')){
+  ok(sql.includes(validSessionSql()));
+  if(!row||row.expires_at.getTime()<=clock||(row.session_data.role==='shop'&&row.last_user_activity_at.getTime()<=clock-600000))return result();
+  row.expires_at=new Date(clock+86400000);return result([row]);
+ }
+ throw Error('Unexpected mocked auth SQL');
+}};
+const vm=runInNewContext(authFns+'\n;({cacheSession,loadSession})',{Date:fakeClock,sessionCache,SHOP_IDLE_MS:600000,SESSION_CACHE_MS:60000,SESSION_TTL_MS:86400000,sessionStorageKey:x=>x,ensureSessionStore:async()=>{},sessionPool:fakeSessionPool,validSessionSql});
+const initialClock=clock;
+const shopRow={session_data:seller,expires_at:new Date(initialClock+86400000),last_user_activity_at:new Date(initialClock)};
+authState.set('seller-boundary',shopRow);
+clock=initialClock+580000;
+vm.cacheSession('seller-boundary',seller,shopRow.expires_at,shopRow.last_user_activity_at);
+eq(sessionCache.get('seller-boundary').cacheUntil,initialClock+600000);
+clock=initialClock+599999;eq(await vm.loadSession('seller-boundary'),seller);eq(dbReads,0);
+clock=initialClock+600000;eq(await vm.loadSession('seller-boundary'),null);eq(dbReads,1);
+clock=initialClock+601000;eq(await vm.loadSession('seller-boundary',{fresh:true}),null);
+// A different tab sent legitimate activity before the previous cached cutoff.
+shopRow.last_user_activity_at=new Date(initialClock+590000);
+eq(await vm.loadSession('seller-boundary'),seller);ok(sessionCache.get('seller-boundary').cacheUntil>clock);
+const adminRow={session_data:admin,expires_at:new Date(initialClock+86400000),last_user_activity_at:new Date(initialClock)};
+authState.set('admin-boundary',adminRow);eq(await vm.loadSession('admin-boundary'),admin);
+const observer=readFileSync(new URL('../src/lib/aif/securityAudit.ts',import.meta.url),'utf8');ok(observer.includes('visitId,seconds:active'));ok(observer.includes('requestAnimationFrame(reportOpen)'));ok(appSource.includes('<AifSecurityPageObserver'));ok(appSource.indexOf('<AifSecurityPageObserver')<appSource.indexOf('</Suspense>'));ok(appSource.includes('setAutomaticLanding(nextSession.role === "admin" && nextScreen.name === "home")'));
+eq(resultCount({items:[],total:42}),42);eq(resultCount({items:[],ok:false}),null);
+await audit.sweep();ok(rows.queries.some(q=>q.sql===EXPIRE_IDLE_SQL));ok(rows.queries.some(q=>q.sql.includes('DELETE FROM aif_security_page_totals')));
 audit.stop();
 const disabled=createAifSecurityAudit({pool:null,secret:'',enabled:false,sessionKey:()=>{throw Error('must not run');}});eq(await disabled.open(req1,fakeRes(),'test',admin),false);eq(await disabled.ensure(),false);let nextCalled=false;disabled.middleware(req1,fakeRes(),()=>{nextCalled=true;});ok(nextCalled);disabled.stop();
-console.log(`AIF SECURITY AUDIT V1: ${checks} assertions passed. Actual audit module + mocked DB and HTTP; NO real DB writes.`);
+console.log(`AIF SECURITY AUDIT V3: ${checks} assertions passed. Actual audit module + mocked DB and HTTP; NO real DB writes.`);
