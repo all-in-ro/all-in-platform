@@ -291,12 +291,12 @@ async function saveSession(sid, session, req, res) {
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [browserKey]);
-    // Same browser + same verified credential, plus the presented old SID
-    // (account switch). Never revoke sessions on another browser by username.
-    const legacy = legacyAuditReady ? ` OR (a.browser_key IS NULL AND EXISTS (SELECT 1 FROM aif_security_sessions s JOIN aif_security_devices d ON d.id=s.device_id WHERE s.auth_key=a.session_key AND d.device_key=$6))` : "";
-    const args = [previous ? sessionStorageKey(previous) : null, browserKey, session.role, session.codeId || null, session.shopId || null];
+    // One registered browser has one authenticated session, even on account switch.
+    // Never revoke sessions on another browser by username or an IP address.
+    const legacy = legacyAuditReady ? ` OR (a.browser_key IS NULL AND EXISTS (SELECT 1 FROM aif_security_sessions s JOIN aif_security_devices d ON d.id=s.device_id WHERE s.auth_key=a.session_key AND d.device_key=$3))` : "";
+    const args = [previous ? sessionStorageKey(previous) : null, browserKey];
     if (legacyAuditReady) args.push(deviceKey);
-    revoked = await client.query(`DELETE FROM app_sessions a WHERE a.session_key=$1 OR ((a.browser_key=$2${legacy}) AND a.session_data->>'role'=$3 AND ($3='admin' OR (a.session_data->>'codeId'=$4 AND a.session_data->>'shopId'=$5))) RETURNING session_key, expires_at, session_data->>'role' AS role, COALESCE(last_user_activity_at,created_at)+interval '10 minutes' AS idle_at`,args);
+    revoked = await client.query(`DELETE FROM app_sessions a WHERE a.session_key=$1 OR (a.browser_key=$2${legacy}) RETURNING session_key, expires_at, session_data->>'role' AS role, COALESCE(last_user_activity_at,created_at)+interval '10 minutes' AS idle_at`,args);
     result = await client.query(`INSERT INTO app_sessions(session_key,session_data,created_at,last_seen_at,expires_at,last_user_activity_at,browser_key) VALUES($1,$2::jsonb,now(),now(),now()+($3::bigint*interval '1 millisecond'),now(),$4) RETURNING expires_at,created_at,last_user_activity_at`,[key,JSON.stringify(session),SESSION_TTL_MS,browserKey]);
     await client.query("COMMIT");
   } catch (e) { await client.query("ROLLBACK").catch(()=>{}); throw e; }
