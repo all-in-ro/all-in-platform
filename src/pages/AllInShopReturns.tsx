@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
@@ -45,8 +45,7 @@ import {
   type AifShopSaleCatalogItem,
 } from "../lib/aif/api";
 
-// AIF_RETURN_CALENDAR_V1_20261208: V4.1 magyar dátumválasztó, helyi UI.
-type ReturnCalendarPopupPosition = { left: number; top: number; width: number; maxHeight: number };
+// AIF_RETURN_CALENDAR_V2_20261208: középre igazított, önálló modális dátumválasztó.
 const RETURN_CALENDAR_MONTHS = ["január", "február", "március", "április", "május", "június", "július", "augusztus", "szeptember", "október", "november", "december"];
 const RETURN_CALENDAR_WEEKDAYS = ["H", "K", "Sze", "Cs", "P", "Szo", "V"];
 const returnCalendarPad = (n: number) => String(n).padStart(2, "0");
@@ -71,103 +70,125 @@ function returnCalendarMonthDays(year: number, month: number) {
     return { iso: `${date.getUTCFullYear()}-${returnCalendarPad(date.getUTCMonth() + 1)}-${returnCalendarPad(date.getUTCDate())}`, day: date.getUTCDate(), inMonth: date.getUTCMonth() === month, weekend: date.getUTCDay() === 0 || date.getUTCDay() === 6 };
   });
 }
-function returnCalendarPopupPosition(anchor: {left:number;top:number;bottom:number;width:number}, viewport: {left:number;top:number;width:number;height:number}, desiredWidth:number, naturalHeight:number): ReturnCalendarPopupPosition {
-  const edgeX = Math.min(10, Math.max(0, (viewport.width - 1) / 2));
-  const edgeY = Math.min(10, Math.max(0, (viewport.height - 1) / 2));
-  const leftEdge = viewport.left + edgeX, topEdge = viewport.top + edgeY;
-  const rightEdge = viewport.left + viewport.width - edgeX, bottomEdge = viewport.top + viewport.height - edgeY;
-  const width = Math.max(1, Math.min(Math.max(anchor.width, desiredWidth), rightEdge - leftEdge));
-  const maxHeight = Math.max(1, bottomEdge - topEdge);
-  const height = Math.min(maxHeight, Math.max(1, naturalHeight));
-  const below = anchor.bottom + 7, above = anchor.top - 7 - height;
-  const fits = (top:number) => top >= topEdge && top + height <= bottomEdge;
-  const preferred = fits(below) ? below : fits(above) ? above : bottomEdge - below >= anchor.top - topEdge - 7 ? below : above;
-  return { left: Math.max(leftEdge, Math.min(anchor.left, rightEdge - width)), top: Math.max(topEdge, Math.min(preferred, bottomEdge - height)), width, maxHeight };
+function returnCalendarManualIso(value: string) {
+  const match = /^(\d{4})[.\-\s]+(\d{1,2})[.\-\s]+(\d{1,2})\.?$/.exec(value.trim());
+  if (!match) return "";
+  const iso = `${match[1]}-${returnCalendarPad(Number(match[2]))}-${returnCalendarPad(Number(match[3]))}`;
+  return returnCalendarDateParts(iso) ? iso : "";
 }
-function useReturnCalendarPopup(desiredWidth:number, desiredHeight:number, heightLimit = Infinity) {
-  const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<ReturnCalendarPopupPosition | null>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const id = useId();
-  const close = useCallback((restoreFocus = false) => {
-    setOpen(false);
-    if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
-  }, []);
-  const reposition = useCallback(() => {
-    const anchor = triggerRef.current?.getBoundingClientRect();
-    if (!anchor) return;
-    const vv = window.visualViewport;
-    const menu = menuRef.current;
-    const height = menu ? Math.max(menu.getBoundingClientRect().height, menu.scrollHeight + menu.offsetHeight - menu.clientHeight) : desiredHeight;
-    const next = returnCalendarPopupPosition(anchor, {left: vv?.offsetLeft ?? 0, top: vv?.offsetTop ?? 0, width: vv?.width ?? document.documentElement.clientWidth, height: vv?.height ?? document.documentElement.clientHeight}, desiredWidth, Math.min(heightLimit, height));
-    next.maxHeight = Math.min(heightLimit, next.maxHeight);
-    setPosition(previous => previous && previous.left === next.left && previous.top === next.top && previous.width === next.width && previous.maxHeight === next.maxHeight ? previous : next);
-  }, [desiredWidth, desiredHeight, heightLimit]);
-  const show = () => { reposition(); setOpen(true); };
-  useLayoutEffect(() => { if (open) reposition(); }, [open, position?.width, position?.maxHeight, reposition]);
-  useEffect(() => {
-    if (!open) return;
-    const outside = (e: PointerEvent) => { const target = e.target as Node; if (!triggerRef.current?.contains(target) && !menuRef.current?.contains(target)) close(); };
-    const focusOutside = (e: FocusEvent) => { const target = e.target as Node; if (!triggerRef.current?.contains(target) && !menuRef.current?.contains(target)) close(); };
-    // Capture Escape before the surrounding return dialog's bubble handler.
-    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); } };
-    const vv = window.visualViewport;
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(reposition) : null;
-    if (menuRef.current) observer?.observe(menuRef.current);
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("focusin", focusOutside);
-    window.addEventListener("keydown", escape, true);
-    window.addEventListener("resize", reposition);
-    window.addEventListener("scroll", reposition, true);
-    vv?.addEventListener("resize", reposition); vv?.addEventListener("scroll", reposition);
-    return () => {
-      document.removeEventListener("pointerdown", outside, true); document.removeEventListener("focusin", focusOutside);
-      window.removeEventListener("keydown", escape, true); window.removeEventListener("resize", reposition); window.removeEventListener("scroll", reposition, true);
-      vv?.removeEventListener("resize", reposition); vv?.removeEventListener("scroll", reposition); observer?.disconnect();
-    };
-  }, [open, close, reposition]);
-  return {open,position,triggerRef,menuRef,id,show,close};
+// Saját, szűken célzott CSS: a kontraszt nem függ a Tailwind opacity-osztályaitól.
+const RETURN_CALENDAR_MODAL_CSS = `
+.aif-return-date-dialog {
+  position:fixed; inset:0; margin:auto; box-sizing:border-box;
+  width: min(460px, calc(100vw - 24px)); max-width:calc(100vw - 24px);
+  height:fit-content; max-height:calc(100vh - 24px); max-height:calc(100dvh - 24px);
+  padding:0; overflow:auto; overscroll-behavior:contain;
+  border:1px solid #8397a7; border-radius:22px;
+  background:#e9eff4; color:#26384a; color-scheme:light;
+  box-shadow:0 24px 80px rgba(11,24,36,.40); font-family:inherit;
 }
-const returnCalendarTrigger = (open:boolean) => `group flex h-11 w-full min-w-0 items-center justify-between gap-2 rounded-xl border px-3 text-left text-xs font-normal normal-case tracking-normal text-white outline-none transition focus-visible:ring-2 focus-visible:ring-[#7bd7d4]/45 ${open ? "border-[#8ce7e2]/65 bg-[#315268] ring-2 ring-[#7bd7d4]/14" : "border-[#718296]/18 bg-gradient-to-b from-[#2d394b] to-[#263346] hover:border-[#7bd7d4]/40 hover:from-[#324157] hover:to-[#2c3a4e]"}`;
-const returnCalendarPopup = "box-border overflow-x-hidden overflow-y-auto overscroll-contain rounded-2xl border border-[#8ce7e2]/40 bg-[#202c3d] p-2.5 text-white shadow-[0_24px_70px_rgba(2,6,23,.72)] [scrollbar-width:thin] [scrollbar-color:#4b777e_#202c3d]";
-const returnCalendarPopupStyle = (position:ReturnCalendarPopupPosition) => ({position:"fixed" as const,zIndex:1100,...position});
-const returnCalendarSmallBtn = "inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg border border-[#718296]/12 bg-[#29384a] px-2.5 text-[11px] text-white/85 transition hover:border-[#7bd7d4]/40 hover:bg-[#35495b] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#9be9e5]";
-function ReturnCalendarChevron({open}:{open:boolean}) { return <ChevronDown size={14} className={`shrink-0 text-[#9be9e5]/80 transition-transform ${open?"rotate-180":""}`}/>; }
+.aif-return-date-dialog::backdrop { background:rgba(22,34,48,.46); backdrop-filter:blur(7px); -webkit-backdrop-filter:blur(7px); }
+.aif-return-date-dialog * {box-sizing:border-box;}
+.aif-return-date-dialog button { font-family:inherit; cursor:pointer; }
+.aif-return-date-dialog button:focus-visible,.aif-return-date-dialog input:focus-visible { outline:3px solid #0a827d; outline-offset:2px; }
+.aif-return-date-dialog .rc-header {display:flex;align-items:center;gap:12px;padding:17px 20px;background:#416276;color:#fff;}
+.aif-return-date-dialog .rc-mark {display:grid;place-items:center;flex:none;width:42px;height:42px;border-radius:12px;background:#108d8b;color:#fff;}
+.aif-return-date-dialog .rc-title {flex:1;min-width:0;}
+.aif-return-date-dialog .rc-title h2 {margin:0;color:#fff;font-size:19px;font-weight:600;line-height:1.3;}
+.aif-return-date-dialog .rc-title p {margin:3px 0 0;color:#edf5f8;font-size:12px;line-height:1.4;}
+.aif-return-date-dialog .rc-close {display:grid;place-items:center;width:34px;height:34px;flex:none;border:0;border-radius:9px;background:#54758a;color:#fff;}
+.aif-return-date-dialog .rc-close:hover {background:#64889e;}
+.aif-return-date-dialog .rc-body {padding:17px 20px 19px;}
+.aif-return-date-dialog .rc-nav {display:grid;grid-template-columns:42px minmax(0,1fr) 42px;gap:8px;align-items:center;margin-bottom:12px;}
+.aif-return-date-dialog .rc-nav button {display:grid;place-items:center;height:40px;border:1px solid #bccbd5;border-radius:10px;background:#fff;color:#2d485b;}
+.aif-return-date-dialog .rc-nav button:hover {background:#d6e8ed;border-color:#76b9b8;}
+.aif-return-date-dialog .rc-month {margin:0;text-align:center;color:#253b4e;font-size:19px;font-weight:600;line-height:1.3;}
+.aif-return-date-dialog .rc-grid {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px;}
+.aif-return-date-dialog .rc-weekday {text-align:center;color:#52677b;font-size:13px;font-weight:600;padding:3px 0 6px;}
+.aif-return-date-dialog .rc-weekday[data-weekend='true'] {color:#b8171d;}
+.aif-return-date-dialog .rc-day {position:relative;display:grid;place-items:center;width:100%;height:43px;min-width:0;padding:0;border:1px solid #d4dfe7;border-radius:9px;background:#fff;color:#233649;font-size:16px;font-weight:500;line-height:1;font-variant-numeric:tabular-nums;}
+.aif-return-date-dialog .rc-day[data-outside='true'] {background:#e2e8ef;color:#627181;border-color:transparent;}
+.aif-return-date-dialog .rc-day[data-weekend='true'] {background:#ffdfdc;border-color:#efb6b0;color:#b8171d;font-weight:650;}
+.aif-return-date-dialog .rc-day[data-outside='true'][data-weekend='true'] {background:#f1dfdf;border-color:transparent;color:#a33b37;}
+.aif-return-date-dialog .rc-day:hover {background:#d3eeeb;border-color:#168f89;color:#12534e;}
+.aif-return-date-dialog .rc-day[aria-current='date'] {border:2px solid #108d8b;}
+.aif-return-date-dialog .rc-day[aria-pressed='true'] {background:#087d79;border-color:#087d79;color:#fff;font-weight:650;}
+.aif-return-date-dialog .rc-dot {position:absolute;bottom:3px;width:4px;height:4px;border-radius:50%;background:#087d79;}
+.aif-return-date-dialog .rc-day[aria-pressed='true'] .rc-dot {background:#fff;}
+.aif-return-date-dialog .rc-manual {margin-top:15px;}
+.aif-return-date-dialog .rc-manual label {display:block;margin:0 0 6px;color:#42596b;font-size:12px;font-weight:500;}
+.aif-return-date-dialog .rc-input-row {display:flex;align-items:center;gap:8px;}
+.aif-return-date-dialog .rc-input-row input {width:100%;min-width:0;height:42px;padding:0 12px;border:1px solid #b0c1ce;border-radius:9px;background:#fff;color:#26384a;font:inherit;font-size:15px;font-variant-numeric:tabular-nums;}
+.aif-return-date-dialog .rc-input-row input::placeholder {color:#697e90;opacity:1;}
+.aif-return-date-dialog .rc-input-row input[aria-invalid='true'] {border-color:#bf2424;}
+.aif-return-date-dialog .rc-error {margin:6px 0 0;color:#b8171d;font-size:12px;}
+.aif-return-date-dialog .rc-button {display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;padding:0 13px;border:1px solid #bdcbd5;border-radius:9px;background:#f8fafc;color:#344a5d;font-size:13px;white-space:nowrap;}
+.aif-return-date-dialog .rc-button:hover {background:#dfe9f0;}
+.aif-return-date-dialog .rc-primary {background:#087d79;border-color:#087d79;color:white;}
+.aif-return-date-dialog .rc-primary:hover {background:#096b67;}
+.aif-return-date-dialog .rc-clear {color:#b8171d;border-color:#e4bbb7;}
+.aif-return-date-dialog .rc-clear:hover {background:#ffe5e2;}
+.aif-return-date-dialog .rc-footer {display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:15px;padding-top:13px;border-top:1px solid #cbd6df;}
+@media (max-width:380px) { .aif-return-date-dialog .rc-header{padding:13px 12px;} .aif-return-date-dialog .rc-body{padding:12px;} .aif-return-date-dialog .rc-grid{gap:3px;} .aif-return-date-dialog .rc-day{height:39px;font-size:15px;} .aif-return-date-dialog .rc-button{padding:0 9px;} }
+@media (max-height:680px) { .aif-return-date-dialog .rc-header{padding:10px 14px;} .aif-return-date-dialog .rc-mark{width:36px;height:36px;} .aif-return-date-dialog .rc-title h2{font-size:17px;} .aif-return-date-dialog .rc-body{padding:10px 14px 12px;} .aif-return-date-dialog .rc-nav{margin-bottom:7px;} .aif-return-date-dialog .rc-nav button{height:36px;} .aif-return-date-dialog .rc-grid{gap:3px;} .aif-return-date-dialog .rc-weekday{padding:1px 0 3px;font-size:12px;} .aif-return-date-dialog .rc-day{height:36px;font-size:15px;} .aif-return-date-dialog .rc-manual{margin-top:9px;} .aif-return-date-dialog .rc-input-row input{height:38px;} .aif-return-date-dialog .rc-button{min-height:38px;} .aif-return-date-dialog .rc-footer{margin-top:9px;padding-top:9px;} }
+`;
 function ReturnCalendarDatePicker({value,onChange,label}:{value:string;onChange:(value:string)=>void;label:string}) {
-  const pop=useReturnCalendarPopup(316,451);
+  const [open,setOpen]=useState(false);
+  const triggerRef=useRef<HTMLButtonElement>(null);
+  const dialogRef=useRef<HTMLDialogElement>(null);
+  const backdropDown=useRef(false);
+  const id=useId();
   const today=returnCalendarToday();
   const start=returnCalendarDateParts(value)||returnCalendarDateParts(today)!;
   const [view,setView]=useState({year:start.year,month:start.month});
-  const [manualDate, setManualDate] = useState(value);
-  const [manualError, setManualError] = useState(false);
-  const manualIso = () => {
-    const match = /^(\d{4})[.\-\s]+(\d{1,2})[.\-\s]+(\d{1,2})\.?$/.exec(manualDate.trim());
-    if (!match) return "";
-    const iso = `${match[1]}-${returnCalendarPad(Number(match[2]))}-${returnCalendarPad(Number(match[3]))}`;
-    return returnCalendarDateParts(iso) ? iso : "";
-  };
+  const [manualDate,setManualDate]=useState(value);
+  const [manualError,setManualError]=useState(false);
   const display=returnCalendarDateParts(value)?`${value.slice(0,4)}. ${value.slice(5,7)}. ${value.slice(8,10)}.`:"Dátum választása";
-  const choose=(iso:string)=>{onChange(iso);pop.close(true);};
+  const choose=(iso:string)=>{onChange(iso);setOpen(false);};
   const shift=(delta:number)=>setView(old=>{const d=new Date(Date.UTC(old.year,old.month+delta,1,12));return {year:d.getUTCFullYear(),month:d.getUTCMonth()};});
-  useEffect(()=>{if(pop.open){const menu=pop.menuRef.current; (menu?.querySelector<HTMLElement>("[data-selected='true']")||menu?.querySelector<HTMLElement>("[aria-current='date']")||menu?.querySelector<HTMLElement>("button"))?.focus({preventScroll:true});}},[pop.open]);
-  return <div className="min-w-0"><button type="button" ref={pop.triggerRef} aria-label={`${label}: ${display}`} aria-haspopup="dialog" aria-expanded={pop.open} aria-controls={pop.open?pop.id:undefined} className={returnCalendarTrigger(pop.open)} onClick={()=>{if(pop.open)pop.close();else{setView({year:start.year,month:start.month});setManualDate(value);setManualError(false);pop.show();}}}><span className="flex min-w-0 items-center gap-2"><CalendarDays size={15} className="shrink-0 text-[#9be9e5]"/><span className={`truncate tabular-nums ${value?"":"text-white/55"}`}>{display}</span></span><ReturnCalendarChevron open={pop.open}/></button>
-    {pop.open&&pop.position?createPortal(<div id={pop.id} ref={pop.menuRef} role="dialog" aria-label={`${label} naptár`} style={returnCalendarPopupStyle(pop.position)} className={`${returnCalendarPopup} p-3`}>
-      <div className="flex items-center justify-between gap-1 rounded-xl border border-[#718296]/12 bg-[#29374b] p-2"><button type="button" aria-label="Előző hónap" className={returnCalendarSmallBtn} onClick={()=>shift(-1)}><ChevronLeft size={17}/></button><div className="min-w-0 text-center"><p className="text-[9px] uppercase tracking-wider text-[#cffffd]/52">{label}</p><p aria-live="polite" className="mt-0.5 text-sm text-white">{view.year}. {RETURN_CALENDAR_MONTHS[view.month]}</p></div><button type="button" aria-label="Következő hónap" className={returnCalendarSmallBtn} onClick={()=>shift(1)}><ChevronRight size={17}/></button></div>
-      <div className="mt-2 grid grid-cols-7 gap-1">{RETURN_CALENDAR_WEEKDAYS.map((day,i)=><span key={day} className={`py-1 text-center text-[10px] ${i>=5?"text-rose-300/85":"text-[#cffffd]/60"}`}>{day}</span>)}{returnCalendarMonthDays(view.year,view.month).map(d=><button key={d.iso} type="button" aria-label={d.iso} aria-pressed={d.iso===value} aria-current={d.iso===today?"date":undefined} data-selected={d.iso===value} onClick={()=>choose(d.iso)} className={`relative flex h-10 min-w-0 items-center justify-center rounded-lg border text-xs tabular-nums outline-none transition focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#9be9e5] ${d.iso===value?"border-[#bff8f5]/65 bg-[#108D8B] text-white":d.inMonth?`border-transparent bg-white/[0.035] hover:border-[#7bd7d4]/30 hover:bg-[#35495b] ${d.weekend?"text-rose-300":"text-white/90"}`:"border-transparent text-white/35 hover:bg-[#35495b]"}`}>{d.day}{d.iso===today&&d.iso!==value?<span className="absolute bottom-1 h-1 w-1 rounded-full bg-[#9be9e5]"/>:null}</button>)}</div>
-      <form className="mt-2 flex items-center gap-1.5" onSubmit={event => {
-        event.preventDefault();
-        const iso = manualIso();
-        if (iso) choose(iso); else setManualError(true);
-      }}>
-        <input aria-label="Dátum kézi megadása" aria-invalid={manualError} placeholder="ÉÉÉÉ.HH.NN." value={manualDate}
-          onChange={event => { setManualDate(event.target.value); setManualError(false); }} maxLength={14}
-          className="h-9 min-w-0 flex-1 rounded-lg border border-[#718296]/25 bg-[#293548] px-2.5 text-xs text-white outline-none placeholder:text-white/40 focus:border-[#7bd7d4]/55" />
-        <button type="submit" className={returnCalendarSmallBtn} aria-label="Beírt dátum alkalmazása"><CheckCircle2 size={15}/> OK</button>
-      </form>
-      {manualError ? <p role="alert" className="mt-1 text-[11px] text-rose-300">Adj meg érvényes dátumot (ÉÉÉÉ.HH.NN.).</p> : null}
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#718296]/12 pt-2.5"><button type="button" className={returnCalendarSmallBtn} onClick={()=>choose("")}><X size={13}/> Törlés</button><button type="button" className={`${returnCalendarSmallBtn} border-[#7bd7d4]/30 bg-[#108D8B]/20 text-[#d7fffd]`} onClick={()=>choose(today)}><CalendarDays size={14}/> Ma</button></div>
-    </div>,document.body):null}</div>;
+  // Natív modális top layer: a visszáru mögöttes elemei nem kattinthatók és nem fókuszálhatók.
+  // Az ESC-et capture fázisban kezeljük, hogy a szülő Visszáru ablak ne záródjon be.
+  useLayoutEffect(()=>{
+    if(!open)return;
+    const dialog=dialogRef.current;
+    if(!dialog)return;
+    const escape=(event:KeyboardEvent)=>{
+      if(event.key!=="Escape")return;
+      event.preventDefault();event.stopPropagation();setOpen(false);
+    };
+    window.addEventListener("keydown",escape,true);
+    dialog.showModal();
+    (dialog.querySelector<HTMLElement>("[aria-pressed='true']")||dialog.querySelector<HTMLElement>("[aria-current='date']")||dialog.querySelector<HTMLElement>(".rc-nav button"))?.focus({preventScroll:true});
+    return ()=>{
+      window.removeEventListener("keydown",escape,true);
+      if(dialog.open)dialog.close();
+      if(triggerRef.current?.isConnected)triggerRef.current.focus({preventScroll:true});
+    };
+  },[open]);
+  return <div className="min-w-0">
+    <button type="button" ref={triggerRef} aria-label={`${label}: ${display}`} aria-haspopup="dialog" aria-expanded={open} aria-controls={open?id:undefined}
+      className="flex h-11 w-full min-w-0 items-center justify-between gap-2 rounded-xl border px-3 text-left text-[13px] font-medium normal-case tracking-normal outline-none transition focus-visible:ring-2 focus-visible:ring-[#7bd7d4]"
+      style={{backgroundColor:"#52677a",color:"#ffffff",borderColor:"#7f98aa"}}
+      onClick={()=>{setView({year:start.year,month:start.month});setManualDate(value);setManualError(false);backdropDown.current=false;setOpen(true);}}>
+      <span className="flex min-w-0 items-center gap-2"><CalendarDays size={17} className="shrink-0"/><span className="truncate tabular-nums">{display}</span></span><ChevronDown size={16} className="shrink-0"/>
+    </button>
+    {open&&createPortal(<dialog id={id} ref={dialogRef} className="aif-return-date-dialog" aria-labelledby={`${id}-title`} aria-modal="true"
+      onCancel={event=>{event.preventDefault();setOpen(false);}}
+      onPointerDown={event=>{backdropDown.current=event.target===event.currentTarget;}}
+      onClick={event=>{event.stopPropagation();if(event.target===event.currentTarget&&backdropDown.current)setOpen(false);backdropDown.current=false;}}>
+      <style>{RETURN_CALENDAR_MODAL_CSS}</style>
+      <div className="rc-header"><span className="rc-mark"><CalendarDays size={23}/></span><div className="rc-title"><h2 id={`${id}-title`}>{label}</h2><p>Válaszd ki a bizonylat dátumát.</p></div><button type="button" className="rc-close" aria-label="Naptár bezárása" onClick={()=>setOpen(false)}><X size={20}/></button></div>
+      <div className="rc-body">
+        <div className="rc-nav"><button type="button" aria-label="Előző hónap" onClick={()=>shift(-1)}><ChevronLeft size={22}/></button><p className="rc-month" aria-live="polite">{view.year}. {RETURN_CALENDAR_MONTHS[view.month]}</p><button type="button" aria-label="Következő hónap" onClick={()=>shift(1)}><ChevronRight size={22}/></button></div>
+        <div className="rc-grid">{RETURN_CALENDAR_WEEKDAYS.map((day,i)=><span key={day} className="rc-weekday" data-weekend={i>=5}>{day}</span>)}{returnCalendarMonthDays(view.year,view.month).map(d=><button key={d.iso} type="button" aria-label={d.iso} aria-pressed={d.iso===value} aria-current={d.iso===today?"date":undefined} data-outside={!d.inMonth} data-weekend={d.weekend} className="rc-day" onClick={()=>choose(d.iso)}>{d.day}{d.iso===today?<span className="rc-dot"/>:null}</button>)}</div>
+        <form className="rc-manual" onSubmit={event=>{event.preventDefault();const iso=returnCalendarManualIso(manualDate);if(iso)choose(iso);else setManualError(true);}}>
+          <label htmlFor={`${id}-manual`}>Dátum kézi megadása</label><div className="rc-input-row"><input id={`${id}-manual`} aria-invalid={manualError} placeholder="ÉÉÉÉ.HH.NN." value={manualDate} onChange={event=>{setManualDate(event.target.value);setManualError(false);}} maxLength={14}/><button type="submit" className="rc-button rc-primary" aria-label="Beírt dátum alkalmazása"><CheckCircle2 size={17}/> OK</button></div>
+          {manualError?<p role="alert" className="rc-error">Adj meg érvényes dátumot (ÉÉÉÉ.HH.NN.).</p>:null}
+        </form>
+        <div className="rc-footer"><button type="button" className="rc-button rc-clear" onClick={()=>choose("")}><X size={15}/> Törlés</button><button type="button" className="rc-button" onClick={()=>setOpen(false)}>Mégse</button><button type="button" className="rc-button rc-primary" onClick={()=>choose(today)}><CalendarDays size={17}/> Ma</button></div>
+      </div>
+    </dialog>,document.body)}
+  </div>;
 }
 
 type Props = {
@@ -980,22 +1001,23 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
                     {searchLoading ? <Loader2 className="animate-spin" size={21} /> : <Search size={21} />} Keresés
                   </button>
                 </div>
-                <div className="mt-3 flex flex-wrap items-end gap-2.5 rounded-2xl border border-white/10 bg-[#293548]/60 p-2.5 sm:px-3">
+                <div className="mt-3 flex flex-wrap items-end gap-2.5 rounded-2xl p-2.5 sm:px-3" style={{backgroundColor:"#46576a",border:"1px solid #607487"}}>
                   <div className="min-w-[176px] flex-1 sm:max-w-[245px]">
-                    <span className="mb-1.5 flex items-center gap-1.5 text-[11px] text-white/62"><CalendarDays size={14} className="text-[#9be9e5]"/> Nyugta dátuma / kb. dátum</span>
+                    <span className="mb-1.5 flex items-center gap-1.5 text-[12px] text-white"><CalendarDays size={14} className="text-[#9be9e5]"/> Nyugta dátuma / kb. dátum</span>
                     <ReturnCalendarDatePicker label="Nyugta dátuma" value={searchDate} onChange={value => {
                       setSearchDate(value);
                       if (!value) setDateWindowDays(0);
                     }}/>
                   </div>
                   <div className="min-w-0 flex-1">
-                    <span className="mb-1.5 block text-[11px] text-white/55">Mennyire pontos?</span>
+                    <span className="mb-1.5 block text-[12px] text-white">Mennyire pontos?</span>
                     <div className="flex flex-wrap gap-1.5">
                       {([0, 3, 7, 30] as const).map((days) => (
                         <button key={days} type="button" disabled={!searchDate}
                           aria-pressed={dateWindowDays === days}
                           onClick={() => setDateWindowDays(days)}
-                          className={`inline-flex h-11 min-w-[71px] items-center justify-center rounded-xl border px-3 text-[12px] transition disabled:cursor-not-allowed disabled:opacity-30 ${dateWindowDays === days && searchDate ? "border-[#a6f5ef]/60 bg-[#2a8d8b] text-white" : "border-white/14 bg-[#374357] text-white/68 hover:border-white/35 hover:text-white"}`}>
+                          className="inline-flex h-11 min-w-[71px] items-center justify-center rounded-xl border px-3 text-[13px] transition disabled:cursor-not-allowed"
+                          style={{backgroundColor: dateWindowDays === days && searchDate ? "#108d8b" : "#52677a", borderColor: dateWindowDays === days && searchDate ? "#83d9d4" : "#7b90a1", color: searchDate ? "#ffffff" : "#c7d3de"}}>
                           {days ? `±${days} nap` : "Pontos nap"}
                         </button>
                       ))}
