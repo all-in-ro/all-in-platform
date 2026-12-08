@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { useAifAuditSubpage } from "../lib/aif/securityAudit";
 import {
   AlertTriangle,
   BarChart3,
@@ -247,6 +248,10 @@ export default function AllInMagazinTargu({
   });
   const [administrationExpiresAt] = useState(() => role === "admin" ? Number.POSITIVE_INFINITY : shopAdministrationUnlockExpiresAt());
   const administrationUnlocked = role === "admin" || administrationExpiresAt > Date.now();
+  const auditModule = shopifySourceOpen ? "shopify" : returnsOpen ? "returns" : documentsOpen ? "receipts"
+    : incomingOpen ? "transfers" : reservationsOpen ? "reserved" : vacationsOpen ? "vacations"
+    : clientsOpen ? (clientsInitialMode === "new" ? "clientnew" : "clients") : shopOperationMode;
+  useAifAuditSubpage("magazintargu", auditModule ? "magazintargu_" + auditModule : null, administrationUnlocked);
 
   const refreshOpeningInventoryAccess = useCallback(async () => {
     try {

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { reportAifWarehouseResult } from "../lib/aif/securityAudit";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -8065,7 +8066,7 @@ function WarehouseShopifyHealthBanner({ onOpenCenter }: { onOpenCenter: () => vo
   );
 }
 
-export default function AllInWarehouse() {
+export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) {
   const [items, setItems] = useState<InventoryItem[]>([]);
   const [catalogSearchItems, setCatalogSearchItems] = useState<InventoryItem[]>([]);
   // Az inaktív munkalista külön állapotban él. Nem a rövid életű katalogus-keresési
@@ -8366,6 +8367,8 @@ export default function AllInWarehouse() {
   const loadSequenceRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const catalogSearchSequenceRef = useRef(0);
+  const auditSearchInputRef = useRef(false);
+  const auditLocalSearchRef = useRef(false);
   const catalogSearchAbortRef = useRef<AbortController | null>(null);
   // A termékadatlap első kattintásra a raktárlistában már meglévő adatokból nyílik meg.
   // A teljes szerveres részlet háttérben érkezik, és rövid ideig cache-eljük is.
@@ -10918,12 +10921,14 @@ export default function AllInWarehouse() {
 
     try {
       let rows: InventoryItem[] = [];
+      let ownerLookupFound = false;
       const exactNeedle = searchText || snText;
 
       // Vonalkódnál először ugyanazt a tulajdonos-ellenőrzést kérdezzük meg,
       // amely a Receptió ütközését adja. Ez a legbiztosabb és legolcsóbb út.
       if (searchText && looksLikeWarehouseExactIdentifier(searchText)) {
         rows = await lookupWarehouseBarcodeOwner(searchText, controller.signal);
+        ownerLookupFound = rows.length > 0;
       }
 
       // Egyéb pontos azonosítókhoz (S/N/COD, termékkód stb.) megmarad az indexelt lookup.
@@ -10945,6 +10950,7 @@ export default function AllInWarehouse() {
       if (controller.signal.aborted || sequence !== catalogSearchSequenceRef.current) return;
 
       if (rows.length) {
+        if (ownerLookupFound) reportAifWarehouseResult(auditScope, exactNeedle, rows.length);
         mergeWarehouseCatalogSearchItems(rows);
         setMessage(`Teljes terméktörzs: ${rows.length} találat. A 0 készletes és inaktív variánsok is benne vannak.`);
       } else {
@@ -10955,6 +10961,7 @@ export default function AllInWarehouse() {
           (!searchText || itemMatchesSearch(item, searchText)) &&
           (!snText || normalizeSearch(item.sn_cod || item.snCod || "").includes(normalizeSearch(snText)))
         ).length;
+        if (localMatches > 0) reportAifWarehouseResult(auditScope, exactNeedle, localMatches);
         setMessage(localMatches > 0
           ? `A betöltött raktári listában ${localMatches.toLocaleString("hu-HU")} találat van. A szűrők a listán működnek.`
           : inventoryLoading
@@ -10976,6 +10983,7 @@ export default function AllInWarehouse() {
     if (!clean) return [] as InventoryItem[];
     try {
       let rows = await lookupWarehouseBarcodeOwner(clean);
+      if (rows.length) reportAifWarehouseResult(auditScope, clean, rows.length);
       if (!rows.length) {
         const result = await apiWarehouseExactLookup(clean);
         rows = (Array.isArray(result.items) ? result.items : []).filter((item) => !isArchivedInventoryItem(item));
@@ -11022,10 +11030,18 @@ export default function AllInWarehouse() {
 
   useEffect(() => {
     const clean = String(search || "").trim();
+    const typed = auditSearchInputRef.current; auditSearchInputRef.current = false;
     if (!looksLikeWarehouseExactIdentifier(clean)) return;
     // Ha már a gyors listában / korábbi szerveres találatok között ott van,
     // nincs új kérés. Különben rövid debounce után automatikusan megkeressük.
-    if (inventoryDisplayItems.some((item) => itemMatchesScannedBarcode(item, clean))) return;
+    const localExact = inventoryDisplayItems.filter((item) => itemMatchesScannedBarcode(item, clean));
+    if (localExact.length) {
+      if (typed) {
+        const timer = window.setTimeout(() => { reportAifWarehouseResult(auditScope, clean, localExact.length); }, 280);
+        return () => window.clearTimeout(timer);
+      }
+      return;
+    }
     const timer = window.setTimeout(() => { void runWarehouseCatalogSearch(); }, 280);
     return () => window.clearTimeout(timer);
     // A szerveres lookup csak a keresőmező változására indul. A találat beemelése
@@ -11176,6 +11192,18 @@ export default function AllInWarehouse() {
     });
     return out;
   }, [inventoryDisplayItems, incomingFocus?.batchId, incomingFocus?.mode, incomingFocusVariantIdsKey, search, snCodFilter, scannedBarcodeSearch, supplier, brand, category, subCategory, categorySelectOptions, subCategories, seasonFilter, genderFilters, genderTypes, sizeFilters, selectedSizeMatchKeys, color, colorTypes, colorGroups, brandColorCodes, brands, location, invoiceFilter, selectedInvoiceFilterOption, invoiceDisplayTitleByVariantId, stockFilter, imageFilter, shopifyFilter, sortMode, stockMap]);
+
+  useEffect(() => {
+    const typed = auditLocalSearchRef.current; auditLocalSearchRef.current = false;
+    if (!typed || !auditScope) return;
+    const needle = search.trim() || snCodFilter.trim();
+    // Exact codes have their own scanner/lookup path. Do not duplicate it here.
+    if (needle.length < 2 || (search.trim() && looksLikeWarehouseExactIdentifier(search) && !snCodFilter.trim()) || !filtered.length) return;
+    const timer = window.setTimeout(() => reportAifWarehouseResult(auditScope, needle, filtered.length), 700);
+    return () => window.clearTimeout(timer);
+    // A background reload or filter change alone must not create a search event.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [search, snCodFilter, auditScope]);
 
   function resetWarehouseFilters(showMessage = true) {
     catalogSearchAbortRef.current?.abort();
@@ -15668,6 +15696,7 @@ export default function AllInWarehouse() {
     }
 
     const exactMatches = inventoryDisplayItems.filter((item) => itemMatchesScannedBarcode(item, code));
+    if (exactMatches.length > 0) reportAifWarehouseResult(auditScope, code, exactMatches.length);
     if (exactMatches.length === 1) {
       focusProductInList(exactMatches[0], code, `Vonalkód beolvasva: ${code}. A terméksorra ugrottam, adatlapot nem nyitok meg.`);
       return;
@@ -17116,7 +17145,7 @@ export default function AllInWarehouse() {
                 Keresés
                 <div className="relative">
                   <Search className="pointer-events-none absolute left-3 top-2.5 text-white/40" size={18} />
-                  <input className={`${input} w-full pl-10 pr-12`} value={search} onChange={(e) => { setScannedBarcodeSearch(""); setSearch(e.target.value); }} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void runWarehouseCatalogSearch(); } }} placeholder="Név, beszállító, márka, vonalkód, S/N/COD, szín, méret" />
+                  <input className={`${input} w-full pl-10 pr-12`} value={search} onChange={(e) => { auditSearchInputRef.current = true; auditLocalSearchRef.current = true; setScannedBarcodeSearch(""); setSearch(e.target.value); }} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void runWarehouseCatalogSearch(); } }} placeholder="Név, beszállító, márka, vonalkód, S/N/COD, szín, méret" />
                   <button
                     className="absolute right-1.5 top-1.5 inline-flex h-7 w-9 items-center justify-center rounded-lg border border-[#7bd7d4]/35 bg-[#2a8d8b]/70 text-white shadow-[0_0_10px_rgba(42,141,139,0.18)] hover:bg-[#2a8d8b] focus:outline-none focus:ring-2 focus:ring-[#7bd7d4]/45"
                     type="button"
@@ -17129,7 +17158,7 @@ export default function AllInWarehouse() {
                 </div>
               </label>
               <label className={label}>S/N/COD
-                <input className={input} value={snCodFilter} onChange={(e) => setSnCodFilter(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void runWarehouseCatalogSearch(); } }} placeholder="pl. S0626" />
+                <input className={input} value={snCodFilter} onChange={(e) => { auditLocalSearchRef.current = true; setSnCodFilter(e.target.value); }} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void runWarehouseCatalogSearch(); } }} placeholder="pl. S0626" />
               </label>
               <div className="aif-search-actions flex items-end gap-2">
                 <button className={`${btn} aif-search-submit`} onClick={() => void runWarehouseCatalogSearch()} disabled={catalogSearchBusy} type="button">{catalogSearchBusy ? <RefreshCw size={16} className="animate-spin" /> : <Search size={16} />} {catalogSearchBusy ? "Keresés..." : "Keresés"}</button>
