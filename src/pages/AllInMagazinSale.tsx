@@ -714,11 +714,11 @@ export default function AllInMagazinSale({
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         credentials: "include",
         cache: "no-store",
-        body: JSON.stringify({ kind: "shop", shopId, code }),
+        body: JSON.stringify({ kind: "shop", shopId, code, reauthenticate: true }),
       });
       const body = await response.json().catch(() => null);
-      if (!response.ok) {
-        throw new Error(String(body?.error || body?.message || `HTTP ${response.status}`));
+      if (!response.ok || body?.reauthenticated !== true) {
+        throw new Error(String(body?.error || body?.message || `HTTP ${response.status}: A munkamenet feloldása nem igazolt.`));
       }
 
       window.sessionStorage.setItem(shopAdministrationUnlockKey(shopId), JSON.stringify({
