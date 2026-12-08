@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { createPortal } from "react-dom";
 import { ArrowLeft, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Clock3, Eye, Filter, History, Laptop, LockKeyhole, Monitor, RefreshCw, Search, ShieldAlert, ShieldCheck, Smartphone, UsersRound, X } from "lucide-react";
 
+
 type Tab="events"|"sessions"|"devices";
 type AuditEvent={id:string;happened_at:string;event_type:string;session_id:string|null;device_id:string|null;role:string|null;actor:string|null;shop_id:string|null;credential_id:string|null;ip:string|null;ip_source:string|null;endpoint:string|null;method:string|null;status:number|null;page:string|null;search_term:string|null;result_count:number|null;duration_ms:number|null;active_seconds:number|null;visible_seconds:number|null;details?:Record<string,unknown>;device_label:string|null;device_category:string|null;location_label:string|null};
 type AuditSession={id:string;role:string;actor:string;shop_id:string|null;credential_id:string;device_id:string|null;started_at:string;observed_at:string;origin:string;last_seen_at:string;last_activity_at:string|null;ended_at:string|null;end_reason:string|null;ip:string|null;ip_source:string;browser:string;os:string;device_type:string;device_label:string|null;device_category:string|null;location_label:string|null;valid:boolean;expires_at:string|null;estimated_active_seconds:number;estimated_visible_seconds:number};
