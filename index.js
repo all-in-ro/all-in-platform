@@ -1,3 +1,4 @@
+import { createAifSecurityAudit } from "./api/lib/aifSecurityAudit.js";
 import { requireAifImagePermission } from "./api/lib/aifImagePermissions.js";
 import express from "express";
 import path from "path";
@@ -141,6 +142,40 @@ sessionPool.on("error", (error) => {
 });
 protectPgPoolClients(sessionPool, "auth/session pool");
 
+// AIF_SECURITY_AUDIT_V1: explicit activation after employee notice and preflight.
+// A separate bounded pool keeps telemetry out of the POS and session pools.
+const auditRequested = process.env.AIF_SECURITY_AUDIT_ENABLED === "1";
+const auditSecret = String(process.env.AIF_SECURITY_AUDIT_SECRET || "");
+const auditCredentialsConfigured = Boolean(process.env.ADMIN_PASSWORD && process.env.SESSION_SECRET &&
+  ADMIN_PASSWORD !== "allinboss-123" && SESSION_SECRET !== "dev-secret-change-me");
+const auditEnabled = auditRequested && auditCredentialsConfigured && auditSecret.length >= 32 &&
+  auditSecret !== ADMIN_PASSWORD && auditSecret !== SESSION_SECRET;
+if (auditRequested && !auditEnabled) console.error("AIF audit disabled: configure non-default auth credentials and a separate random AIF_SECURITY_AUDIT_SECRET (>=32 characters).");
+const auditPool = auditEnabled ? new Pool({
+  connectionString: DATABASE_URL,
+  ssl: DATABASE_URL.includes("localhost") ? false : { rejectUnauthorized: false },
+  max: 2, connectionTimeoutMillis: 1800, idleTimeoutMillis: 30000,
+  statement_timeout: 4000, query_timeout: 5000,
+}) : null;
+if (auditPool) {
+  auditPool.on("error", () => console.error("AIF audit pool connection failed."));
+  protectPgPoolClients(auditPool, "security audit pool");
+}
+const auditOrigins = new Set(["https://manage.allinfashion.ro",
+  ...String(process.env.AIF_SECURITY_AUDIT_ORIGINS || "").split(",").map(x=>x.trim()).filter(x=>/^https:\/\/[a-z0-9.-]+(?::\d+)?$/i.test(x))]);
+if (!secureCookieEnabled()) { auditOrigins.add("http://localhost:3000"); auditOrigins.add("http://localhost:5173"); }
+function auditOriginAllowed(req) {
+  const origin = req.get("origin");
+  if (origin) return auditOrigins.has(origin);
+  return req.method === "GET" || req.method === "HEAD" || req.get("sec-fetch-site") === "same-origin";
+}
+const securityAudit = createAifSecurityAudit({
+  pool: auditPool, secret: auditSecret, adminPassword: ADMIN_PASSWORD,
+  enabled: auditEnabled, secureCookie: secureCookieEnabled,
+  sessionKey: sessionStorageKey, scopeMatches, getSid, allowedOrigin: auditOriginAllowed,
+  trustProxyHeader: String(process.env.AIF_SECURITY_AUDIT_TRUST_PROXY_HEADER || "").toLowerCase(),
+});
+
 // --- R2 (Cloudflare API / Bearer token) ---
 // Uploads go through Cloudflare's REST API (api.cloudflare.com). This matches the working CUPE flow.
 // Required env:
@@ -212,6 +247,7 @@ async function ensureSessionStore() {
         CREATE INDEX IF NOT EXISTS app_sessions_expires_at_idx
         ON app_sessions (expires_at)
       `);
+      if (securityAudit.enabled) await securityAudit.sweep();
       await sessionPool.query(`DELETE FROM app_sessions WHERE expires_at <= now()`);
     })().catch((error) => {
       sessionStoreReadyPromise = null;
@@ -244,11 +280,11 @@ async function saveSession(sid, session) {
        last_user_activity_at=now(),
        last_seen_at=now(),
        expires_at=now() + ($3::bigint * interval '1 millisecond')
-     RETURNING expires_at`,
+     RETURNING expires_at, created_at`,
     [key, JSON.stringify(session), SESSION_TTL_MS]
   );
   cacheSession(key, session, result.rows[0].expires_at);
-  return session;
+  return result.rows[0].created_at;
 }
 
 async function loadSession(sid, { fresh = false } = {}) {
@@ -287,7 +323,8 @@ async function deleteSession(sid) {
   const key = sessionStorageKey(sid);
   sessionCache.delete(key);
   await ensureSessionStore();
-  await sessionPool.query(`DELETE FROM app_sessions WHERE session_key=$1`, [key]);
+  const deleted = await sessionPool.query(`DELETE FROM app_sessions WHERE session_key=$1 RETURNING expires_at`, [key]);
+  return deleted.rows[0] || null;
 }
 
 const captureShopifyWebhookRawBody = (req, _res, buffer) => {
@@ -308,6 +345,7 @@ const aifJsonParser = express.json({
   verify: captureShopifyWebhookRawBody,
 });
 
+app.use(securityAudit.middleware);
 app.use((req, res, next) => {
   const url = String(req.originalUrl || req.url || "");
   const parser = url.startsWith("/api/aif/") ? aifJsonParser : defaultJsonParser;
@@ -367,14 +405,16 @@ async function requireAdminOrSecret(req, res, next) {
     const secret = String(req.headers["x-admin-secret"] || "").trim();
     if (secret && secret === ADMIN_PASSWORD) {
       req.session = { role: "admin", actor: "ADMIN" };
+      req.auditAuthType = "admin_secret";
       return next();
     }
 
     const sid = getSid(req);
     const s = sid ? await loadSession(sid) : null;
     if (!s) return rejectExpiredSession(res);
-    if (s.role !== "admin") return rejectForbidden(res);
     req.session = s;
+    req.auditSessionKey = sessionStorageKey(sid);
+    if (s.role !== "admin") return rejectForbidden(res);
     return next();
   } catch (error) {
     return next(error);
@@ -386,8 +426,9 @@ async function requireAdmin(req, res, next) {
     const sid = getSid(req);
     const s = sid ? await loadSession(sid) : null;
     if (!s) return rejectExpiredSession(res);
-    if (s.role !== "admin") return rejectForbidden(res);
     req.session = s;
+    req.auditSessionKey = sessionStorageKey(sid);
+    if (s.role !== "admin") return rejectForbidden(res);
     return next();
   } catch (error) {
     return next(error);
@@ -401,6 +442,7 @@ async function requireAuthed(req, res, next) {
     const secret = String(req.headers["x-admin-secret"] || "").trim();
     if (secret && secret === ADMIN_PASSWORD) {
       req.session = { role: "admin", actor: "ADMIN" };
+      req.auditAuthType = "admin_secret";
       return next();
     }
 
@@ -408,11 +450,14 @@ async function requireAuthed(req, res, next) {
     const s = sid ? await loadSession(sid) : null;
     if (!s) return rejectExpiredSession(res);
     req.session = s;
+    req.auditSessionKey = sessionStorageKey(sid);
     return next();
   } catch (error) {
     return next(error);
   }
 }
+
+securityAudit.register(app, asyncRoute);
 
 // --- Cars (ALL IN) ---
 app.use("/api/cars", createCarsRouter({ pool, requireAuthed, requireAdminOrSecret }));
@@ -626,8 +671,9 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
     if (body.password !== ADMIN_PASSWORD) return res.status(401).send("Hibás admin jelszó");
     const sid = newId("s");
     const session = { role: "admin", actor: "ADMIN" };
-    await saveSession(sid, session);
+    req.auditLoginAt = await saveSession(sid, session);
     setCookie(res, sid);
+    await securityAudit.open(req, res, sid, session, "login");
     return res.json({ session: browserSession(session, sid) });
   }
 
@@ -641,6 +687,7 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
     if (shopId) {
       const shop = await shopRow(shopId);
       if (!shop || shop.login_enabled === false) return res.status(401).send("Ismeretlen vagy nem beléphető helység");
+      req.auditAttemptShop = String(shop.id);
       r = await pool.query(
         `SELECT lc.id, lc.shop_id, lc.name,
                 s.name AS shop_name,
@@ -698,8 +745,9 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
       locationName: row.location_name || row.shop_name || row.shop_id,
       actor,
     };
-    await saveSession(sid, session);
+    req.auditLoginAt = await saveSession(sid, session);
     setCookie(res, sid);
+    await securityAudit.open(req, res, sid, session, "login");
     return res.json({ session: browserSession(session, sid) });
   }
 
@@ -711,6 +759,7 @@ app.get("/api/auth/me", asyncRoute(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const sid = getSid(req);
     const s = sid ? await loadSession(sid, { fresh: true }) : null;
+    if (s) await securityAudit.open(req, res, sid, s, "existing");
     return res.json({ session: browserSession(s, sid) });
   } catch (error) {
     console.error("Auth session lookup failed", {
@@ -772,6 +821,7 @@ app.post("/api/auth/idle-logout", asyncRoute(async (req, res) => {
   );
   if (deleted.rowCount) {
     sessionCache.delete(key);
+    await securityAudit.end(key, "idle_logout");
     // Szándékosan nincs Set-Cookie: régi HTTP-válasz nem törölhet újabb sid-et.
     return res.json({ ok: true, status: "expired" });
   }
@@ -793,7 +843,13 @@ app.post("/api/auth/logout", asyncRoute(async (req, res) => {
     const sid = getSid(req);
     const scope = req.get(SESSION_SCOPE_HEADER);
     if (scope && sid && !scopeMatches(req, sid)) return rejectChangedSession(res);
-    if (sid) await deleteSession(sid);
+    if (sid) {
+      const deleted = await deleteSession(sid);
+      if (deleted) {
+        const expired = new Date(deleted.expires_at).getTime() <= Date.now();
+        await securityAudit.end(sessionStorageKey(sid), expired ? "ttl_expired" : "manual_logout", expired ? deleted.expires_at : undefined);
+      }
+    }
     // Az új kliensnél a szerveres visszavonás a döntő, nem egy késői cookie-törlés.
     // A korábbi klienssel kompatibilis marad a kézi kijelentkezés.
     if (!scope) clearCookie(res);
@@ -1256,7 +1312,7 @@ app.use(apiErrorHandler);
 
 initializeSessionStoreWithRetry(ensureSessionStore)
   .then(() => {
-    app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+    app.listen(PORT, () => { console.log(`Server running on port ${PORT}`); securityAudit.start(); });
   })
   .catch((error) => {
     console.error("Session store initialization failed", error);
