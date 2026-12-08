@@ -986,7 +986,7 @@ export default function App() {
         {screen.name === "incoming" && <AllInIncoming {...(commonProps as any)} />}
         {screen.name === "orders" && <AllInOrderHistory {...(commonProps as any)} />}
         {screen.name === "shopifyorders" && <AllInShopifyOrders {...(commonProps as any)} />}
-        {screen.name === "warehouse" && (warehouseMobile ? <AllInWarehouseMobile {...(commonProps as any)} /> : <AllInWarehouse {...(commonProps as any)} />)}
+        {screen.name === "warehouse" && (warehouseMobile ? <AllInWarehouseMobile {...(commonProps as any)} /> : <AllInWarehouse {...(commonProps as any)} auditScope={sessionScope(session)} />)}
 
         {screen.name === "reserved" && <AllInReserved {...(commonProps as any)} />}
         {screen.name === "stockmoves" && <AllInStockMoves {...(commonProps as any)} />}
