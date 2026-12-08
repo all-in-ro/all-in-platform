@@ -44,7 +44,7 @@ export function AifSecurityPageObserver({api,scope,page,enabled}:{api:string;sco
     };
     const flushPartial=(final=false)=>{const visible=Math.floor(visibleSeconds),active=Math.min(visible,Math.floor(seconds));if(visible<1)return;visibleSeconds=0;seconds=0;void post("pulse",active,visible,final);};
     const visibility=()=>{lastTick=Date.now();if(document.visibilityState!=="visible"){flushPartial(true);lastActivity.current=0;}};
-    const pageHide=()=>{flushPartial(true);};
+    const pageHide=()=>{tick();flushPartial(true);};
     document.addEventListener("visibilitychange",visibility);
     window.addEventListener("pagehide",pageHide);
     let opened=false;
@@ -55,7 +55,7 @@ export function AifSecurityPageObserver({api,scope,page,enabled}:{api:string;sco
     const flush=window.setInterval(()=>{tick();if(busy||!stillCurrent()||visibleSeconds<1)return;const visible=Math.floor(visibleSeconds),active=Math.min(visible,Math.floor(seconds));visibleSeconds=0;seconds=0;busy=true;void post("pulse",active,visible).finally(()=>{busy=false;});},30000);
     // A final partial keepalive retains the original scope. A changed cookie
     // is rejected by the server, not attributed to the next user. Delivery is best effort.
-    return ()=>{window.cancelAnimationFrame(frame);if(opened)flushPartial(true);disposed=true;controller.abort();window.clearInterval(sample);window.clearInterval(flush);names.forEach(name=>window.removeEventListener(name,mark,true));document.removeEventListener("visibilitychange",visibility);window.removeEventListener("pagehide",pageHide);};
+    return ()=>{window.cancelAnimationFrame(frame);if(opened){tick();flushPartial(true);}disposed=true;controller.abort();window.clearInterval(sample);window.clearInterval(flush);names.forEach(name=>window.removeEventListener(name,mark,true));document.removeEventListener("visibilitychange",visibility);window.removeEventListener("pagehide",pageHide);};
   },[api,enabled,scope,page,visitId]);
   return null;
 }

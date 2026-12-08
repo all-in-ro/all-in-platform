@@ -1252,7 +1252,7 @@ export function apiAifInventory(search = "", limit = 5000, options?: { snCod?: s
   if (search.trim()) q.set("search", search.trim());
   if (options?.snCod?.trim()) q.set("snCod", options.snCod.trim());
   q.set("limit", String(limit));
-  return fetchAifJSON<{ items: AifInventoryItem[] }>(`/inventory?${q.toString()}`);
+  return fetchAifJSON<{ items: AifInventoryItem[] }>(`/inventory?${q.toString()}`, search.trim() || options?.snCod?.trim() ? { cache: "no-store" } : undefined);
 }
 
 export function apiAifSelectedWorklist() {
@@ -1301,7 +1301,7 @@ export function apiAifStock(locationCodeOrId?: string, options?: { search?: stri
   if (options?.search?.trim()) q.set("search", options.search.trim());
   if (options?.snCod?.trim()) q.set("snCod", options.snCod.trim());
   const suffix = q.toString() ? `?${q.toString()}` : "";
-  return fetchAifJSON<{ items: AifStockItem[] }>(`/stock${suffix}`);
+  return fetchAifJSON<{ items: AifStockItem[] }>(`/stock${suffix}`, options?.search?.trim() || options?.snCod?.trim() ? { cache: "no-store" } : undefined);
 }
 
 export function apiAifListInventoryCounts(options?: {
@@ -3709,7 +3709,7 @@ export function apiAifShopSaleCatalog(options: {
   q.set("location", options.location);
   if (options.search?.trim()) q.set("q", options.search.trim());
   q.set("limit", String(options.limit || 60));
-  return fetchAifJSON<AifShopSaleCatalogResponse>(`/shop-sales/catalog?${q.toString()}`);
+  return fetchAifJSON<AifShopSaleCatalogResponse>(`/shop-sales/catalog?${q.toString()}`, options.search?.trim() ? { cache: "no-store" } : undefined);
 }
 
 
@@ -3746,7 +3746,7 @@ export function apiAifShopStockOverview(options: {
   if (options.search?.trim()) q.set("q", options.search.trim());
   if (options.full) q.set("full", "1");
   else q.set("limit", String(options.limit || 600));
-  return fetchAifJSON<AifShopStockOverviewResponse>(`/shop-operations/stock?${q.toString()}`);
+  return fetchAifJSON<AifShopStockOverviewResponse>(`/shop-operations/stock?${q.toString()}`, options.search?.trim() ? { cache: "no-store" } : undefined);
 }
 
 export type AifShopDailyPaymentItem = {
