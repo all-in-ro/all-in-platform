@@ -643,6 +643,13 @@ export default function App() {
 
   useEffect(() => {
     if (!authReady || !session) return;
+    if (screen.name === "login") {
+      // A child navigating to the login screen must not leave a valid server session behind.
+      const requestedLogout = !window.location.hash.replace(/^#\/?/, "").trim();
+      setScreen(restoreRoute(session, true));
+      if(requestedLogout){setLogoutError("");setLogoutOpen(true);}
+      return;
+    }
     if (session.role === "shop" && !isShopScreenAllowed(session.shopId, screen.name)) {
       setScreen(restoreRoute(session, false));
       return;
@@ -685,7 +692,7 @@ export default function App() {
         headers: scopedHeaders(expected),
       });
       const body = await response.json().catch(() => null);
-      if (response.status === 409) {
+      if (response.status === 409 || response.status === 401) {
         await recheckSession(expected);
         throw new Error("A munkamenet közben megváltozott.");
       }
@@ -866,7 +873,8 @@ export default function App() {
     );
   }
 
-  if (!session || screen.name === "login") {
+  if (session && screen.name === "login") return <ScreenLoader />;
+  if (!session) {
     return (
       <>
       {auditEnabled ? <aside className="border-b border-[#9be9e5]/35 bg-[#303b4d] px-4 py-2 text-center text-xs leading-5 text-white/85" role="note">A céges alkalmazás belépési, hozzáférési és üzleti műveleteit biztonsági célból naplózzuk. Nem rögzítünk jelszavakat vagy az alkalmazáson kívüli tevékenységet. Részletes adatkezelési tájékoztatás a munkáltatónál.</aside> : null}
