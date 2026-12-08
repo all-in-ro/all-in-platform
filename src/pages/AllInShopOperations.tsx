@@ -3398,7 +3398,7 @@ export default function AllInShopOperations({
     setProductFilters(emptyProductFilters());
     setStockSummaryOpen(false);
     setOutstandingOnly(false);
-    setGrossTurnoverPrimary(false);
+    setGrossTurnoverPrimary(true);
     setSalesPanelOpen(false);
     setCustomerQuickId(null);
     setCustomerQuickName("");
