@@ -3,7 +3,7 @@ import { isIP } from 'node:net';
 
 // Only business-system events. Never persist passwords, cookies, tokens, bodies,
 // arbitrary URLs, response content, keystrokes or personal device activity.
-export const AUDIT_PAGES = Object.freeze(['home','vouchers','magazinciuc','magazintargu','magazinciucsale','magazintargusale','shopsale','shopadmin','adminmagazinciuc','adminmagazintargu','salescenter','adminclients','incoming','orders','shopifyorders','warehouse','reserved','stockmoves','inventory','openinginventoryadmin','openinginventoryshop','suppliers','receptions','barcodes','productmoves','vacations','users','cars','carexpenses','securityaudit']);
+export const AUDIT_PAGES = Object.freeze(['home','vouchers','magazinciuc','magazintargu','magazinciucsale','magazintargusale','shopsale','shopadmin','adminmagazinciuc','adminmagazintargu','salescenter','adminclients','incoming','orders','shopifyorders','warehouse','reserved','stockmoves','inventory','openinginventoryadmin','openinginventoryshop','suppliers','receptions','barcodes','productmoves','vacations','users','cars','carexpenses','securityaudit','magazinciuc_search','magazinciuc_stock','magazinciuc_reserved','magazinciuc_transfers','magazinciuc_returns','magazinciuc_receipts','magazinciuc_summary','magazinciuc_vacations','magazinciuc_clients','magazinciuc_clientnew','magazinciuc_shopify','magazintargu_search','magazintargu_stock','magazintargu_reserved','magazintargu_transfers','magazintargu_returns','magazintargu_receipts','magazintargu_summary','magazintargu_vacations','magazintargu_clients','magazintargu_clientnew','magazintargu_shopify']);
 const PAGES = new Set(AUDIT_PAGES);
 // V3: user-facing audit only; generic HTTP telemetry is deliberately not stored.
 export const AUDIT_EVENT_TYPES = Object.freeze(['login_success','admin_unlock','login_failed','parallel_login','same_browser_login','session_end','session_end_confirmed','page_open','product_search','product_search_empty','product_search_error','device_classified']);
@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS aif_security_sessions (
  ip inet NULL, ip_source text NOT NULL, browser text NOT NULL, os text NOT NULL, device_type text NOT NULL
 );
 ALTER TABLE aif_security_sessions ADD COLUMN IF NOT EXISTS last_pulse_bucket bigint NULL;
+ALTER TABLE aif_security_sessions ADD COLUMN IF NOT EXISTS last_pulse_visible_seconds integer NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS aif_security_page_totals (
  session_id uuid NOT NULL REFERENCES aif_security_sessions(id) ON DELETE CASCADE,
  page text NOT NULL, activity_day date NOT NULL,
@@ -264,7 +265,7 @@ export function createAifSecurityAudit({pool,secret,adminPassword='',enabled=fal
     // Never log polling, application bootstrap, audit reads, generic API errors,
     // customer queries, or arbitrary request/response data as user actions.
     let count=null,applicationError=false;
-    if(!login){if(safeProductSearch(req,path,adminPassword))res.setHeader("Cache-Control","no-store");const originalJson=res.json;res.json=function(payload){try{count=resultCount(payload);applicationError=payload?.ok===false;}catch{}return originalJson.call(this,payload);};}
+    if(!login){if(safeProductSearch(req,path,adminPassword))res.setHeader("Cache-Control","no-store");const originalJson=res.json;res.json=function(payload){try{count=resultCount(payload);if(path==='/api/aif/opening-inventory/scan'&&payload?.ok===true&&payload?.line)count=1;applicationError=payload?.ok===false;}catch{}return originalJson.call(this,payload);};}
     res.once('finish',()=>{try{
       const status=res.statusCode,m=metadata(req);
       if(login){
@@ -276,6 +277,7 @@ export function createAifSecurityAudit({pool,secret,adminPassword='',enabled=fal
       const search=safeProductSearch(req,path,adminPassword);
       if(!search||search==='[keresés, részletek nélkül]')return;
       const failed=status>=400||applicationError;
+      if(!failed&&count===null)return;
       // A repeated refresh of exactly the same lookup/result is not a new
       // meaningful event. Different search terms/results are retained.
       const signature=hmac(secret,'aif-audit-search:v3',JSON.stringify([req.auditSessionKey||'',path,search,search==='[kitakarva]'?hmac(secret,'aif-audit-masked-search:v4',JSON.stringify([req.query?.search,req.query?.q,req.query?.snCod,req.query?.sn_cod,req.query?.code,req.query?.barcode,req.query?.value,req.body?.code])):null,failed,count]));
@@ -290,24 +292,33 @@ export function createAifSecurityAudit({pool,secret,adminPassword='',enabled=fal
   async function view(req,res){if(!enabled)return res.status(200).json({ok:true,enabled:false});const sid=getSid(req);if(!sid||!scopeMatches(req,sid))return res.status(401).json({error:'Érvénytelen munkamenet.'});if(!allowedOrigin(req))return res.status(403).json({error:'Tiltott eredet.'});
     const rateKey=sessionKey(sid),minute=Math.floor(Date.now()/60000);const prior=viewLimits.get(rateKey);if(prior?.minute===minute&&prior.count>=90)return res.status(429).json({error:'Túl sok aktivitásjelzés.'});viewLimits.set(rateKey,{minute,count:prior?.minute===minute?prior.count+1:1});if(viewLimits.size>3000)for(const [k,v] of viewLimits)if(v.minute<minute||viewLimits.size>3000)viewLimits.delete(k);
     const page=typeof req.body?.page==='string'&&PAGES.has(req.body.page)?req.body.page:null;const kind=req.body?.kind;
-    if(!page||!['open','pulse'].includes(kind))return res.status(400).json({error:'Érvénytelen aktivitás.'});
+    if(!page||!['open','pulse','search'].includes(kind))return res.status(400).json({error:'Érvénytelen aktivitás.'});
     try{await ensure();const key=sessionKey(sid);const r=await pool.query(`SELECT session_data FROM app_sessions WHERE session_key=$1 AND ${validSessionSql()}`,[key]);if(!r.rowCount)return res.status(401).json({error:'Lejárt munkamenet.'});const s=r.rows[0].session_data;
       if(s.role!=='admin'&&s.role!=='shop')return res.status(403).json({error:'Tiltott munkamenet.'});
-      if(s.role==='shop'){const allowed=['vouchers','openinginventoryshop',...(s.shopId==='csikszereda'?['magazinciuc','magazinciucsale']:s.shopId==='kezdivasarhely'?['magazintargu','magazintargusale']:['shopsale','shopadmin'])];if(!allowed.includes(page))return res.status(403).json({error:'Tiltott modul.'});}
+      if(s.role==='shop'){const allowed=['vouchers','openinginventoryshop',...(s.shopId==='csikszereda'?['magazinciuc','magazinciucsale']:s.shopId==='kezdivasarhely'?['magazintargu','magazintargusale']:['shopsale','shopadmin'])];const ownPrefix=s.shopId==='csikszereda'?'magazinciuc_':s.shopId==='kezdivasarhely'?'magazintargu_':null;if(!allowed.includes(page)&&!(ownPrefix&&page.startsWith(ownPrefix)))return res.status(403).json({error:'Tiltott modul.'});}
+      if(kind==='search'&&(s.role!=='admin'||page!=='warehouse'))return res.status(403).json({error:'Tiltott keresésjelzés.'});
       if(!await open(req,res,sid,s,'existing',true))return res.status(503).json({error:'A munkamenet naplózása nem sikerült.'});const m=metadata(req);const number=v=>typeof v==='number'&&Number.isFinite(v)?Math.floor(v):0;const visible=kind==='pulse'?Math.max(0,Math.min(30,number(req.body?.visibleSeconds))):null;const seconds=kind==='pulse'?Math.max(0,Math.min(visible,number(req.body?.seconds))):null;
       const interval=Math.floor(Date.now()/30000);
       // Only a page opening is a user-facing event. Pulse increments compact
       // daily totals; it is not an event and never refreshes authentication.
-      if(kind==='open'){
+      if(kind==='search'){
+        const raw=req.body?.search, count=req.body?.resultCount;
+        if(typeof raw!=='string'||raw.length>160||!raw.trim()||!Number.isSafeInteger(count)||count<=0||count>100000)return res.status(400).json({error:'Érvénytelen keresésjelzés.'});
+        const search=safeProductSearch({query:{search:raw}},'/api/aif/inventory',adminPassword);
+        const signature=hmac(secret,'aif-audit-warehouse-visible:v4.1',JSON.stringify([key,raw.trim(),count]));
+        const now=Date.now();if((recentSearches.get(signature)||0)>now-120000)return res.json({ok:true,enabled:true});
+        recentSearches.set(signature,now);if(recentSearches.size>2000)for(const [k,v] of recentSearches)if(v<=now-120000||recentSearches.size>2000)recentSearches.delete(k);
+        enqueue({event_type:'product_search',auth_key:key,device_key:observedDeviceKey(req),...identity(s),ip:m.ip,ip_source:m.ip_source,page,search_term:search,result_count:count,details:{source:'warehouse_browser_result'}});
+      }else if(kind==='open'){
         const visit=clean(req.body?.visitId,64);
         const dedup=UUID.test(visit)?hmac(secret,'aif-audit-visit:v3',key+':'+visit):null;
         await pool.query(`WITH touched AS (UPDATE aif_security_sessions SET last_seen_at=now() WHERE auth_key=$1 AND ended_at IS NULL AND EXISTS(SELECT 1 FROM app_sessions a WHERE a.session_key=$1 AND ${validSessionSql('a')}) RETURNING *), device_touch AS (UPDATE aif_security_devices d SET last_seen_at=now(),last_ip=$2::inet,last_ip_source=$3 FROM touched t WHERE d.id=t.device_id AND d.device_key=$6 RETURNING d.id)
           INSERT INTO aif_security_events(event_type,session_id,device_id,role,actor,shop_id,credential_id,ip,ip_source,page,details,dedup_key)
           SELECT 'page_open',id,device_id,role,actor,shop_id,credential_id,$2::inet,$3,$4,jsonb_build_object('source','visible_page'),$5 FROM touched WHERE true ON CONFLICT(dedup_key) DO NOTHING`,[key,m.ip,m.ip_source,page,dedup,observedDeviceKey(req)]);
       }else if(visible>0){
-        await pool.query(`WITH touched AS (UPDATE aif_security_sessions SET last_seen_at=now(),last_activity_at=CASE WHEN $3::int>0 THEN now() ELSE last_activity_at END,last_pulse_bucket=$6 WHERE auth_key=$1 AND ended_at IS NULL AND (last_pulse_bucket IS NULL OR last_pulse_bucket<$6) AND EXISTS(SELECT 1 FROM app_sessions a WHERE a.session_key=$1 AND ${validSessionSql('a')}) RETURNING *), device_touch AS (UPDATE aif_security_devices d SET last_seen_at=now(),last_ip=$4::inet,last_ip_source=$5 FROM touched t WHERE d.id=t.device_id AND d.device_key=$8 RETURNING d.id)
+        await pool.query(`WITH locked AS (SELECT id,CASE WHEN last_pulse_bucket=$6 THEN last_pulse_visible_seconds ELSE 0 END AS used FROM aif_security_sessions WHERE auth_key=$1 AND ended_at IS NULL AND (last_pulse_bucket IS NULL OR last_pulse_bucket<=$6) AND EXISTS(SELECT 1 FROM app_sessions a WHERE a.session_key=$1 AND ${validSessionSql('a')}) FOR UPDATE), budget AS (SELECT id,used,LEAST($7::int,GREATEST(0,30-used)) AS accepted FROM locked), touched AS (UPDATE aif_security_sessions s SET last_seen_at=now(),last_activity_at=CASE WHEN LEAST($3::int,b.accepted)>0 THEN now() ELSE s.last_activity_at END,last_pulse_bucket=$6,last_pulse_visible_seconds=b.used+b.accepted FROM budget b WHERE s.id=b.id AND b.accepted>0 AND s.ended_at IS NULL RETURNING s.*,b.accepted), device_touch AS (UPDATE aif_security_devices d SET last_seen_at=now(),last_ip=$4::inet,last_ip_source=$5 FROM touched t WHERE d.id=t.device_id AND d.device_key=$8 RETURNING d.id)
           INSERT INTO aif_security_page_totals(session_id,page,activity_day,active_seconds,visible_seconds)
-          SELECT id,$2,(now() AT TIME ZONE 'Europe/Bucharest')::date,$3,$7 FROM touched WHERE true
+          SELECT id,$2,(now() AT TIME ZONE 'Europe/Bucharest')::date,LEAST($3::int,accepted),accepted FROM touched WHERE true
           ON CONFLICT(session_id,page,activity_day) DO UPDATE SET active_seconds=aif_security_page_totals.active_seconds+EXCLUDED.active_seconds,visible_seconds=aif_security_page_totals.visible_seconds+EXCLUDED.visible_seconds`,[key,page,seconds,m.ip,m.ip_source,interval,visible,observedDeviceKey(req)]);
       }
       return res.json({ok:true,enabled:true});
@@ -320,6 +331,7 @@ export function createAifSecurityAudit({pool,secret,adminPassword='',enabled=fal
     app.get('/api/admin/security-audit/overview',adminGuard,asyncRoute(async(req,res)=>{res.setHeader('Cache-Control','no-store');
       const r=await pool.query(`SELECT
         (SELECT count(*)::int FROM aif_security_sessions s JOIN app_sessions a ON a.session_key=s.auth_key WHERE s.ended_at IS NULL AND ${validSessionSql('a')}) AS valid_sessions,
+        (SELECT count(*)::int FROM app_sessions a WHERE ${validSessionSql('a')} AND NOT EXISTS(SELECT 1 FROM aif_security_sessions s WHERE s.auth_key=a.session_key AND s.ended_at IS NULL)) AS unobserved_auth_sessions,
         (SELECT count(*)::int FROM aif_security_sessions s JOIN app_sessions a ON a.session_key=s.auth_key WHERE s.ended_at IS NULL AND ${validSessionSql('a')} AND GREATEST(s.last_activity_at,a.last_user_activity_at)>now()-interval '2 minutes') AS recently_active,
         (SELECT count(*)::int FROM aif_security_devices WHERE (${categorySql('aif_security_devices')})<>'unknown') AS known_devices,
         (SELECT count(*)::int FROM aif_security_devices WHERE (${categorySql('aif_security_devices')})='unknown') AS unknown_devices,
@@ -333,7 +345,30 @@ export function createAifSecurityAudit({pool,secret,adminPassword='',enabled=fal
  SELECT page,count(*) FILTER(WHERE event_type='page_open')::int AS opens,COALESCE(sum(active_seconds),0)::bigint AS active_seconds,COALESCE(sum(visible_seconds),0)::bigint AS visible_seconds FROM aif_security_events WHERE session_id=$1::uuid AND page IS NOT NULL AND happened_at>=now()-interval '30 days' AND event_type IN ('page_open','page_activity') GROUP BY page
  UNION ALL SELECT page,0,active_seconds,visible_seconds FROM aif_security_page_totals WHERE session_id=$1::uuid AND activity_day>=((now()-interval '30 days') AT TIME ZONE 'Europe/Bucharest')::date)
  SELECT page,sum(opens)::int AS opens,sum(active_seconds)::int AS active_seconds,sum(visible_seconds)::int AS visible_seconds FROM totals GROUP BY page HAVING sum(opens)>0 ORDER BY sum(active_seconds) DESC,page`,[req.query.sessionId]);pageTotals=totals.rows;}res.json({ok:true,items:r.rows.slice(0,f.limit),hasMore:r.rows.length>f.limit,pageTotals});}));
-    app.get('/api/admin/security-audit/sessions',adminGuard,asyncRoute(async(req,res)=>{res.setHeader('Cache-Control','no-store');const q=req.query||{},params=[],where=["(s.ended_at IS NULL OR s.ended_at>=now()-interval '30 days')"];const add=(sql,v)=>{params.push(v);where.push(sql.replace('?',`$${params.length}`));};if(['admin','shop'].includes(q.role))add('s.role=?',q.role);if(UUID.test(String(q.deviceId||'')))add('s.device_id=?::uuid',q.deviceId);if(q.active==='1')where.push(`s.ended_at IS NULL AND ${validSessionSql('a')}`);if(clean(q.q))add("concat_ws(' ',s.actor,s.shop_id,d.label) ILIKE ?",'%'+clean(q.q)+'%');const offset=Math.min(100000,Math.max(0,Math.trunc(Number(q.offset)||0)));params.push(51,offset);
+    app.get('/api/admin/security-audit/session-groups',adminGuard,asyncRoute(async(req,res)=>{
+      res.setHeader('Cache-Control','no-store');const q=req.query||{},params=[],where=["(s.ended_at IS NULL OR s.ended_at>=now()-interval '30 days')"];
+      const add=(sql,v)=>{params.push(v);where.push(sql.replace('?',`$${params.length}`));};
+      if(['admin','shop'].includes(q.role))add('s.role=?',q.role);
+      if(UUID.test(String(q.deviceId||'')))add('s.device_id=?::uuid',q.deviceId);
+      if(clean(q.q))add("concat_ws(' ',s.actor,s.shop_id,d.label) ILIKE ?",'%'+clean(q.q)+'%');
+      const offset=Math.min(100000,Math.max(0,Math.trunc(Number(q.offset)||0)));params.push(51,offset);
+      const r=await pool.query(`WITH selected AS (
+        SELECT s.id,s.credential_id,s.role,s.actor,s.shop_id,s.device_id,d.label AS device_label,s.started_at,s.ended_at,s.end_reason,
+          GREATEST(s.last_activity_at,a.last_user_activity_at) AS last_activity_at,
+          (s.ended_at IS NULL AND ${validSessionSql('a')}) IS TRUE AS valid
+        FROM aif_security_sessions s LEFT JOIN app_sessions a ON a.session_key=s.auth_key LEFT JOIN aif_security_devices d ON d.id=s.device_id WHERE ${where.join(' AND ')}
+      ), grouped AS (
+        SELECT credential_id,count(*)::int AS session_count,count(*) FILTER(WHERE valid)::int AS active_count,
+          count(DISTINCT device_id) FILTER(WHERE valid)::int AS active_device_count,
+          max(last_activity_at) AS last_activity_at FROM selected GROUP BY credential_id
+        ${q.active==='1'?'HAVING count(*) FILTER(WHERE valid)>0':''}
+      ), latest AS (SELECT DISTINCT ON(credential_id) credential_id,role,actor,shop_id,device_label,started_at,ended_at,end_reason
+          FROM selected ORDER BY credential_id,valid DESC,started_at DESC,id DESC)
+      SELECT g.*,l.role,l.actor,l.shop_id,l.device_label,l.started_at,l.ended_at,l.end_reason FROM grouped g JOIN latest l USING(credential_id)
+      ORDER BY (g.active_count>0) DESC,l.started_at DESC,g.credential_id LIMIT $${params.length-1} OFFSET $${params.length}`,params);
+      res.json({ok:true,items:r.rows.slice(0,50),hasMore:r.rows.length>50});
+    }));
+    app.get('/api/admin/security-audit/sessions',adminGuard,asyncRoute(async(req,res)=>{res.setHeader('Cache-Control','no-store');const q=req.query||{},params=[],where=["(s.ended_at IS NULL OR s.ended_at>=now()-interval '30 days')"];const add=(sql,v)=>{params.push(v);where.push(sql.replace('?',`$${params.length}`));};if(['admin','shop'].includes(q.role))add('s.role=?',q.role);if(UUID.test(String(q.deviceId||'')))add('s.device_id=?::uuid',q.deviceId);if(q.active==='1')where.push(`s.ended_at IS NULL AND ${validSessionSql('a')}`);if(typeof q.credentialId==='string'&&q.credentialId.length>0&&q.credentialId.length<=300)add('s.credential_id=?',q.credentialId);if(clean(q.q))add("concat_ws(' ',s.actor,s.shop_id,d.label) ILIKE ?",'%'+clean(q.q)+'%');const offset=Math.min(100000,Math.max(0,Math.trunc(Number(q.offset)||0)));params.push(51,offset);
       const r=await pool.query(`SELECT s.id,s.role,s.actor,s.shop_id,s.credential_id,s.device_id,s.started_at,s.observed_at,s.origin,GREATEST(s.last_seen_at,a.last_seen_at) AS last_seen_at,GREATEST(s.last_activity_at,a.last_user_activity_at) AS last_activity_at,s.ended_at,s.end_reason,host(s.ip) AS ip,s.ip_source,s.browser,s.os,s.device_type,d.label AS device_label,(${categorySql()}) AS device_category,d.location_label,
         (s.ended_at IS NULL AND ${validSessionSql('a')}) IS TRUE AS valid, a.expires_at,
         (COALESCE((SELECT sum(e.active_seconds)::int FROM aif_security_events e WHERE e.session_id=s.id AND e.event_type='page_activity' AND e.happened_at>=now()-interval '30 days'),0)+COALESCE((SELECT sum(p.active_seconds)::int FROM aif_security_page_totals p WHERE p.session_id=s.id AND p.activity_day>=((now()-interval '30 days') AT TIME ZONE 'Europe/Bucharest')::date),0)) AS estimated_active_seconds,(COALESCE((SELECT sum(e.visible_seconds)::int FROM aif_security_events e WHERE e.session_id=s.id AND e.event_type='page_activity' AND e.happened_at>=now()-interval '30 days'),0)+COALESCE((SELECT sum(p.visible_seconds)::int FROM aif_security_page_totals p WHERE p.session_id=s.id AND p.activity_day>=((now()-interval '30 days') AT TIME ZONE 'Europe/Bucharest')::date),0)) AS estimated_visible_seconds
