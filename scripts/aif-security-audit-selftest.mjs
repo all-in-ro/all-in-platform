@@ -41,7 +41,7 @@ async function query(sql,args=[]){rows.queries.push({sql,args});
  if(sql.includes('WHERE s.device_id=$1 AND s.auth_key<>$2'))return result([...rows.sessions.values()].filter(s=>s.device_id===args[0]&&s.auth_key!==args[1]&&rows.auth.has(s.auth_key)));
  if(sql.includes('WITH target AS (SELECT id,end_reason')){rows.ends.push(args);return result();}
  if(sql.startsWith('SELECT session_data FROM app_sessions'))return result(rows.auth.has(args[0])?[{session_data:rows.auth.get(args[0]).session_data}]:[]);
- if(sql.includes('WITH touched AS (UPDATE aif_security_sessions')){rows.pulse=args;return result();}
+ if(sql.includes('WITH touched AS (UPDATE aif_security_sessions')||sql.includes('WITH locked AS (SELECT id,CASE WHEN last_pulse_bucket=')){rows.pulse=args;return result();}
  if(sql.includes('AS valid_sessions,'))return result([{valid_sessions:3,recently_active:2}]);
  if(sql.includes('WITH changed AS (UPDATE aif_security_devices'))return result([{id:args[0],label:args[1],category:args[2]}]);
  return result();
@@ -135,7 +135,7 @@ const calls=[],revokedEnds=[],fakeCache=new Map([['hash:old',{}]]);
 const fakeClient={query:async(sql,args)=>{calls.push({sql,args});if(sql.startsWith('DELETE FROM app_sessions'))return result([{session_key:'hash:old',role:'admin',expires_at:new Date(Date.now()+60000),idle_at:new Date()}]);if(sql.startsWith('INSERT INTO app_sessions'))return result([{created_at:new Date(),expires_at:new Date(Date.now()+60000),last_user_activity_at:new Date()}]);return result();},release(){calls.push({sql:'RELEASE'});}};
 const save=runInNewContext(saveSource+'\n;saveSession',{crypto,Date,SESSION_SECRET:'synthetic-auth-secret',auditSecret:secret,auditEnabled:true,securityAudit:{stats:{ready:true},end:async(...a)=>revokedEnds.push(a)},ensureSessionStore:async()=>{},sessionPool:{connect:async()=>fakeClient},sessionStorageKey:x=>'hash:'+x,getSid:()=> 'old',deviceCookieToken:()=>token,secureCookieEnabled:()=>true,SESSION_TTL_MS:86400000,sessionCache:fakeCache,cacheSession:(k,v)=>fakeCache.set(k,v)});
 await save('new',admin,req1,fakeRes());
-eq(calls[0].sql,'BEGIN');ok(calls[1].sql.includes('pg_advisory_xact_lock'));ok(calls[2].sql.includes("a.session_data->>'role'=$3"));eq(calls[2].args[0],'hash:old');eq(calls[2].args[2],'admin');ok(calls[2].sql.includes('d.device_key=$6'));ok(calls[3].sql.includes('browser_key'));eq(calls[4].sql,'COMMIT');eq(calls[5].sql,'RELEASE');eq(revokedEnds[0][1],'replaced_login');ok(!fakeCache.has('hash:old'));eq(fakeCache.get('hash:new'),admin);
+eq(calls[0].sql,'BEGIN');ok(calls[1].sql.includes('pg_advisory_xact_lock'));ok(!calls[2].sql.includes("a.session_data->>'role'=$3"));eq(calls[2].args[0],'hash:old');ok(typeof calls[2].args[2]==='string'&&calls[2].args[2].length===64);ok(calls[2].sql.includes('d.device_key=$3'));ok(calls[3].sql.includes('browser_key'));eq(calls[4].sql,'COMMIT');eq(calls[5].sql,'RELEASE');eq(revokedEnds[0][1],'replaced_login');ok(!fakeCache.has('hash:old'));eq(fakeCache.get('hash:new'),admin);
 const unlockBefore=rows.events.length;await audit.reauthenticated(req1,'three',seller);await audit.flush();eq(rows.events.length,unlockBefore+1);eq(rows.events.at(-1).event_type,'admin_unlock');ok(!JSON.stringify(rows.events.at(-1)).includes(token));
 const observer=readFileSync(new URL('../src/lib/aif/securityAudit.ts',import.meta.url),'utf8');ok(observer.includes('visitId,seconds:active'));ok(observer.includes('requestAnimationFrame(reportOpen)'));ok(appSource.includes('<AifSecurityPageObserver'));ok(appSource.indexOf('<AifSecurityPageObserver')<appSource.indexOf('</Suspense>'));ok(appSource.includes('setAutomaticLanding(nextSession.role === "admin" && nextScreen.name === "home")'));
 eq(resultCount({items:[],total:42}),42);eq(resultCount({items:[],ok:false}),null);
@@ -143,6 +143,27 @@ await audit.sweep();ok(rows.queries.some(q=>q.sql===EXPIRE_IDLE_SQL));ok(rows.qu
 eq(safeProductSearch(baseReq({query:{search:'96385074'}}),'/api/aif/shop-sales/catalog',password),'96385074');
 const positive=fakeRes();audit.middleware(searchReq,positive,()=>positive.json({ok:true,items:[{id:1}]}));await audit.flush();eq(rows.events.at(-1).event_type,'product_search');eq(rows.events.at(-1).result_count,1);eq(positive.headers['Cache-Control'],'no-store');
 ok(index.includes('pg_advisory_xact_lock(hashtext($1))'));ok(index.includes('"replaced_login"'));ok(index.includes('body.reauthenticate === true'));ok(index.includes('reauthenticated:true'));ok(index.includes('a.browser_key=$2'));ok(index.includes('loadSession(sid, { fresh: true })'));ok(observer.includes('if(opened){tick();flushPartial(true);}'));
+// V4.1: grouped API access and parameterized history; no merging of auth rows.
+const grouped=await call('GET','/api/admin/security-audit/session-groups',{...adminReq,query:{q:"test' OR 1=1",role:'shop',active:'1',offset:'50'}});
+eq(grouped.statusCode,200);eq(grouped.data.ok,true);
+const groupSql=rows.queries.at(-1);ok(groupSql.sql.includes('GROUP BY credential_id'));ok(groupSql.sql.includes('HAVING count(*) FILTER(WHERE valid)>0'));ok(groupSql.sql.includes('LIMIT $'));ok(groupSql.args.includes("%test' OR 1=1%"));ok(!groupSql.sql.includes("test' OR 1=1"));
+eq((await call('GET','/api/admin/security-audit/session-groups',shopReq)).statusCode,403);
+const history=await call('GET','/api/admin/security-audit/sessions',{...adminReq,query:{credentialId:'admin:shared'}});eq(history.data.ok,true);ok(rows.queries.at(-1).sql.includes('s.credential_id=$1'));eq(rows.queries.at(-1).args[0],'admin:shared');
+for(const module of ['search','stock','reserved','transfers','returns','receipts','summary','vacations','clients','clientnew','shopify']) {
+ eq((await call('POST','/api/auth/audit-view',{...shopReq,body:{kind:'open',page:'magazinciuc_'+module,visitId:randomUUID()}})).statusCode,200);
+ eq((await call('POST','/api/auth/audit-view',{...shopReq,body:{kind:'open',page:'magazintargu_'+module,visitId:randomUUID()}})).statusCode,403);
+}
+eq((await call('POST','/api/auth/audit-view',{...shopReq,body:{kind:'open',page:'magazinciuc_unknown',visitId:randomUUID()}})).statusCode,400);
+const clientSearch={...adminReq,body:{kind:'search',page:'warehouse',search:'SYNTHETIC-JACKET',resultCount:2}};
+eq((await call('POST','/api/auth/audit-view',clientSearch)).statusCode,200);await audit.flush();eq(rows.events.at(-1).event_type,'product_search');eq(rows.events.at(-1).result_count,2);eq(rows.events.at(-1).details.source,'warehouse_browser_result');
+const searchBefore=rows.events.length;await call('POST','/api/auth/audit-view',clientSearch);await audit.flush();eq(rows.events.length,searchBefore);
+eq((await call('POST','/api/auth/audit-view',{...clientSearch,body:{...clientSearch.body,resultCount:0}})).statusCode,400);
+eq((await call('POST','/api/auth/audit-view',{...clientSearch,body:{...clientSearch.body,search:password}})).statusCode,200);await audit.flush();eq(rows.events.at(-1).search_term,'[kitakarva]');ok(!JSON.stringify(rows.events).includes(password));
+eq((await call('POST','/api/auth/audit-view',{...shopReq,body:{...clientSearch.body,page:'magazinciuc_search'}})).statusCode,403);
+eq((await call('POST','/api/auth/audit-view',{...clientSearch,headers:{scope:'invalid'}})).statusCode,401);
+await call('POST','/api/auth/audit-view',{...adminReq,body:{kind:'pulse',page:'users',seconds:10,visibleSeconds:15}});ok(rows.queries.at(-1).sql.includes('FOR UPDATE'));ok(rows.queries.at(-1).sql.includes('30-used'));ok(rows.queries.at(-1).sql.includes('last_pulse_visible_seconds'));
+ok(ui.includes('session-groups'));ok(ui.includes('toggleGroup(g.credential_id)'));ok(ui.includes('unobserved_auth_sessions'));ok(observer.includes('d?.scope!==scope'));
+for(const name of ['AllInMagazinCiuc','AllInMagazinTargu','AllInWarehouse']){const source=readFileSync(new URL('../src/pages/'+name+'.tsx',import.meta.url),'utf8');ok(name==='AllInWarehouse'?source.includes('reportAifWarehouseResult(auditScope,'):source.includes('useAifAuditSubpage('));}
 audit.stop();
 const disabled=createAifSecurityAudit({pool:null,secret:'',enabled:false,sessionKey:()=>{throw Error('must not run');}});eq(await disabled.open(req1,fakeRes(),'test',admin),false);eq(await disabled.ensure(),false);let nextCalled=false;disabled.middleware(req1,fakeRes(),()=>{nextCalled=true;});ok(nextCalled);disabled.stop();
-console.log(`AIF SECURITY AUDIT V4: ${checks} assertions passed. Actual audit module + mocked DB and HTTP; NO real DB writes.`);
+console.log(`AIF SECURITY AUDIT V4.1: ${checks} assertions passed. Actual audit module + mocked DB and HTTP; NO real DB writes.`);
