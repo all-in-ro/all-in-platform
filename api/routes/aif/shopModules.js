@@ -61,6 +61,47 @@ async function defaultModules(pool,shopId) {
   const result=await pool.query('SELECT enabled_modules FROM aif_shop_module_defaults WHERE shop_id=$1',[shopId]);
   return result.rowCount ? cleanModules(result.rows[0].enabled_modules) : locationDefault(shopId);
 }
+// Read-only effective permissions for active login codes. A personal override
+// (including an empty array) takes precedence over the location configuration,
+// then the same built-in fallback as /me. The location must match the code.
+// The two configuration tables are provisioned by the existing module router.
+export async function loadAifActiveCodeModules(pool, { shopId, actor, codeId } = {}) {
+  const args = [];
+  const where = [
+    "lc.revoked_at IS NULL",
+    "(lc.expires_at IS NULL OR lc.expires_at > now())",
+    "lc.name IS NOT NULL AND btrim(lc.name) <> ''",
+  ];
+  if (shopId !== undefined) {
+    args.push(txt(shopId));
+    where.push(`lc.shop_id=$${args.length}`);
+  }
+  if (actor !== undefined) {
+    args.push(txt(actor));
+    where.push(`lower(regexp_replace(btrim(lc.name), '[[:space:]]+', ' ', 'g')) = lower(regexp_replace(btrim($${args.length}::text), '[[:space:]]+', ' ', 'g'))`);
+  }
+  if (codeId !== undefined) {
+    args.push(txt(codeId));
+    where.push(`lc.id::text=$${args.length}`);
+  }
+  const result = await pool.query(`
+    SELECT lc.id::text AS "codeId", lc.shop_id AS "shopId", btrim(lc.name) AS name,
+           um.enabled_modules AS "userModules", dm.enabled_modules AS "defaultModules"
+    FROM login_codes lc
+    LEFT JOIN aif_shop_user_modules um ON um.code_id=lc.id::text AND um.shop_id=lc.shop_id
+    LEFT JOIN aif_shop_module_defaults dm ON dm.shop_id=lc.shop_id
+    WHERE ${where.join(" AND ")}
+    ORDER BY btrim(lc.name), lc.id`, args);
+  return result.rows.map(row => ({
+    codeId: row.codeId,
+    shopId: row.shopId,
+    name: row.name,
+    modules: row.userModules != null ? cleanModules(row.userModules)
+      : row.defaultModules != null ? cleanModules(row.defaultModules)
+      : locationDefault(row.shopId),
+  }));
+}
+
 const sendError = (res,e) => res.status(e?.statusCode || 500).json({error:e?.message || 'A modulbeállítás nem érhető el.'});
 function requireShopId(value) {
   const id=txt(value);
