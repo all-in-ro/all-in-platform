@@ -3,7 +3,7 @@ import { LogOut, UserRound, X } from "lucide-react";
 import Login from "./pages/Login";
 import AllInHome from "./pages/AllInHome";
 import AllInVoucherLaunchButtons from "./components/AllInVoucherLaunchButtons";
-import { useAifSecurityAudit } from "./lib/aif/securityAudit";
+import { useAifSecurityAuditConfig, AifSecurityPageObserver } from "./lib/aif/securityAudit";
 
 const AllInVouchers = lazy(() => import("./pages/AllInVouchers"));
 const AllInIncoming = lazy(() => import("./pages/AllInIncoming"));
@@ -504,13 +504,10 @@ export default function App() {
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [logoutError, setLogoutError] = useState("");
   const api = useMemo(() => "/api", []);
-  const auditEnabled = useAifSecurityAudit({
-    api,
-    scope: authReady && session && screen.name !== "login" &&
-      (session.role === "admin" || isShopScreenAllowed(session.shopId, screen.name))
-      ? sessionScope(session) : "",
-    page: screen.name,
-  });
+  const auditEnabled = useAifSecurityAuditConfig(api);
+  // The automatic admin landing page after login is not a separately opened page.
+  const [automaticLanding, setAutomaticLanding] = useState(false);
+  useEffect(() => { if (screen.name !== "home") setAutomaticLanding(false); }, [screen.name]);
   const warehouseMobile = useIsWarehouseMobile();
   const inventoryMobile = warehouseMobile;
   const adminShopMobile = warehouseMobile;
@@ -886,7 +883,9 @@ export default function App() {
             writeSharedLastActivityAt(nextSession);
             window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${shopHomeScreen(nextSession.shopId)}`);
           }
-          setScreen(restoreRoute(nextSession, false));
+          const nextScreen = restoreRoute(nextSession, false);
+          setAutomaticLanding(nextSession.role === "admin" && nextScreen.name === "home");
+          setScreen(nextScreen);
           commitSession(nextSession);
           publishSessionScope(nextSession);
           // Login may be an older component that returns only the known session fields.
@@ -1012,6 +1011,7 @@ export default function App() {
         {screen.name === "securityaudit" && session.role === "admin" && <AllInSecurityAudit apiBase={api} scope={sessionScope(session)} />}
         {screen.name === "carexpenses" && <AllInCarExpenses {...(commonProps as any)} />}
         {screen.name === "cars" && <AllInCars {...(commonProps as any)} />}
+        <AifSecurityPageObserver key={`${sessionScope(session)}:${screen.name}`} api={api} scope={automaticLanding && screen.name === "home" ? "" : sessionScope(session)} page={screen.name} enabled={auditEnabled} />
       </Suspense>
       <AllInVoucherLaunchButtons visible={session.role === "admin" && screen.name === "home"} mode="admin-home" onOpen={() => {
         try { window.sessionStorage.setItem("allin:vouchers:return", window.location.hash || "#allin"); } catch {}
