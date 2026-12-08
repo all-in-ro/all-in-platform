@@ -6,7 +6,7 @@ import { isIP } from 'node:net';
 export const AUDIT_PAGES = Object.freeze(['home','vouchers','magazinciuc','magazintargu','magazinciucsale','magazintargusale','shopsale','shopadmin','adminmagazinciuc','adminmagazintargu','salescenter','adminclients','incoming','orders','shopifyorders','warehouse','reserved','stockmoves','inventory','openinginventoryadmin','openinginventoryshop','suppliers','receptions','barcodes','productmoves','vacations','users','cars','carexpenses','securityaudit']);
 const PAGES = new Set(AUDIT_PAGES);
 // V3: user-facing audit only; generic HTTP telemetry is deliberately not stored.
-export const AUDIT_EVENT_TYPES = Object.freeze(['login_success','login_failed','parallel_login','same_browser_login','session_end','session_end_confirmed','page_open','product_search','product_search_empty','product_search_error','device_classified']);
+export const AUDIT_EVENT_TYPES = Object.freeze(['login_success','admin_unlock','login_failed','parallel_login','same_browser_login','session_end','session_end_confirmed','page_open','product_search','product_search_empty','product_search_error','device_classified']);
 const EVENT_TYPE_SQL = AUDIT_EVENT_TYPES.map(t=>"'"+t+"'").join(',');
 export const SHOP_IDLE_MS = 10*60*1000;
 export const validSessionSql = (alias='') => {
@@ -61,7 +61,8 @@ export function safeProductSearch(req,path,adminPassword='') {
   // product-like numeric scans on these mixed-purpose routes.
   if(path.includes('/shop-returns/') && !/^\d{12,14}$/.test(value)) return '[keresés, részletek nélkül]';
   if (adminPassword && value.includes(adminPassword)) return '[kitakarva]';
-  if (/\b[a-f0-9]{8}\b/i.test(value) || /(?:pass(?:word)?|jelsz[oó]|token|secret|pin|otp)\s*[:=]/i.test(value) || /[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(value) || /(?:^|\s)\+?\d[\d ()-]{8,14}(?:$|\s)/.test(value) && !/^\d{12,14}$/.test(value)) return '[kitakarva]';
+  const gtin8=/^\d{8}$/.test(value)&&([...value].reverse().reduce((sum,d,i)=>sum+Number(d)*(i%2?3:1),0)%10===0);
+  if ((!gtin8 && /\b[a-f0-9]{8}\b/i.test(value)) || /(?:pass(?:word)?|jelsz[oó]|token|secret|pin|otp)\s*[:=]/i.test(value) || /[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(value) || /(?:^|\s)\+?\d[\d ()-]{8,14}(?:$|\s)/.test(value) && !/^\d{12,14}$/.test(value)) return '[kitakarva]';
   if (/^s_[a-f0-9]+$/i.test(value) || /[a-f0-9]{32,}/i.test(value) || /https?:\/\//i.test(value)) return '[kitakarva]';
   return value;
 }
@@ -251,6 +252,10 @@ export function createAifSecurityAudit({pool,secret,adminPassword='',enabled=fal
   }catch{error();}finally{sweeping=false;}}
   function start(){if(!enabled)return;void sweep();sweepTimer=setInterval(()=>void sweep(),60000);sweepTimer.unref?.();}
   function stop(){if(timer)clearTimeout(timer);if(sweepTimer)clearInterval(sweepTimer);timer=null;sweepTimer=null;}
+  async function reauthenticated(req,sid,session){
+    if(!enabled)return;const m=metadata(req);
+    enqueue({event_type:"admin_unlock",auth_key:sessionKey(sid),...identity(session),device_key:observedDeviceKey(req),ip:m.ip,ip_source:m.ip_source,details:{source:"verified_employee_card"}});
+  }
   function middleware(req,res,next){
     if(!enabled)return next();
     const path=String(req.originalUrl||req.url||'').split('?')[0];
@@ -259,7 +264,7 @@ export function createAifSecurityAudit({pool,secret,adminPassword='',enabled=fal
     // Never log polling, application bootstrap, audit reads, generic API errors,
     // customer queries, or arbitrary request/response data as user actions.
     let count=null,applicationError=false;
-    if(!login){const originalJson=res.json;res.json=function(payload){try{count=resultCount(payload);applicationError=payload?.ok===false;}catch{}return originalJson.call(this,payload);};}
+    if(!login){if(safeProductSearch(req,path,adminPassword))res.setHeader("Cache-Control","no-store");const originalJson=res.json;res.json=function(payload){try{count=resultCount(payload);applicationError=payload?.ok===false;}catch{}return originalJson.call(this,payload);};}
     res.once('finish',()=>{try{
       const status=res.statusCode,m=metadata(req);
       if(login){
@@ -273,7 +278,7 @@ export function createAifSecurityAudit({pool,secret,adminPassword='',enabled=fal
       const failed=status>=400||applicationError;
       // A repeated refresh of exactly the same lookup/result is not a new
       // meaningful event. Different search terms/results are retained.
-      const signature=hmac(secret,'aif-audit-search:v3',JSON.stringify([req.auditSessionKey||'',path,search,failed,count]));
+      const signature=hmac(secret,'aif-audit-search:v3',JSON.stringify([req.auditSessionKey||'',path,search,search==='[kitakarva]'?hmac(secret,'aif-audit-masked-search:v4',JSON.stringify([req.query?.search,req.query?.q,req.query?.snCod,req.query?.sn_cod,req.query?.code,req.query?.barcode,req.query?.value,req.body?.code])):null,failed,count]));
       const now=Date.now();
       if((recentSearches.get(signature)||0)>now-120000)return;
       recentSearches.set(signature,now);
@@ -341,5 +346,5 @@ export function createAifSecurityAudit({pool,secret,adminPassword='',enabled=fal
         SELECT 'device_classified',s.id,c.id,'admin','ADMIN','admin:shared',jsonb_build_object('label',c.label,'category',c.category,'locationLabel',c.location_label) FROM changed c LEFT JOIN aif_security_sessions s ON s.auth_key=$5 RETURNING id)
         SELECT * FROM changed`,[req.params.id,label,effectiveDeviceCategory(label,req.body.category),location,req.auditSessionKey]);if(!r.rowCount)return res.status(404).json({error:'Az eszköz nem található.'});res.json({ok:true,item:r.rows[0]});}));
   }
-  return {enabled,stats,ensure,start,stop,open,end,middleware,register,flush,sweep};
+  return {enabled,stats,ensure,start,stop,open,end,reauthenticated,middleware,register,flush,sweep};
 }
