@@ -1,8 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { Button } from "@/components/ui/button";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
-import { Card, CardContent } from "@/components/ui/card";
 import {
   CalendarDays,
   PlusCircle,
@@ -13,12 +10,9 @@ import {
   Search,
   LayoutList,
   LayoutGrid,
-  ArrowLeft,
   X,
   ChevronDown,
   ChevronUp,
-  ChevronLeft,
-  ChevronRight,
   Edit,
   Trash2,
   CarFront,
@@ -28,6 +22,7 @@ import {
 } from "lucide-react";
 
 import AllInCarsMobile from "./AllInCarsMobile";
+import AllInDatePicker from "../components/AllInDatePicker";
 
 /* ---------- Types ---------- */
 type Car = {
@@ -62,14 +57,6 @@ const API = (import.meta as any).env?.VITE_API_BASE || "/api";
 // R2 upload endpoint tipikusan admin-vedelemmel fut (401 ha nincs megfelelo fejlec).
 // Frontenden env-bol vesszuk, ugyanugy mint a tobbi admin oldal.
 const ADMIN_SECRET = (import.meta as any).env?.VITE_ADMIN_SECRET || "";
-
-const CUPE = {
-  blue: "#303a4c",
-  bgBlue: "#4b5362",
-  green: "#2a8d8b",
-  warning: "#f6ca3c",
-  danger: "#b60e21",
-} as const;
 
 /* ---------- Helpers ---------- */
 function normalizeItpYearsLike(obj: any): number {
@@ -157,240 +144,11 @@ function cleanForSave(car: any): any {
   return payload;
 }
 
-function toneFor(lvl: Level) {
-  if (lvl === "expired") return "bg-[#b60e21] text-white border border-[#b60e21] shadow-[0_7px_18px_rgba(182,14,33,.24)]";
-  if (lvl === "soon") return "bg-[#f6ca3c] text-[#2b2300] border border-[#f6ca3c] shadow-[0_7px_18px_rgba(246,202,60,.18)]";
-  if (lvl === "ok") return "bg-[#2a8d8b] text-white border border-[#7bd7d4]/35";
-  return "bg-[#354153] text-white/65 border border-white/14";
-}
-
-
-const HU_MONTHS = [
-  "január", "február", "március", "április", "május", "június",
-  "július", "augusztus", "szeptember", "október", "november", "december",
-];
-const HU_WEEKDAYS = ["H", "K", "SZE", "CS", "P", "SZO", "V"];
-
-function datePickerIso(date: Date) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
 function datePickerLabel(value?: string | null) {
   const iso = justDate(value);
-  if (!iso) return "Válassz dátumot";
+  if (!iso) return "—";
   const [y, m, d] = iso.split("-");
   return `${y}. ${m}. ${d}.`;
-}
-
-function AllInDatePicker({
-  value,
-  onChange,
-  ariaLabel,
-}: {
-  value?: string | null;
-  onChange: (value: string) => void;
-  ariaLabel: string;
-}) {
-  const buttonRef = useRef<HTMLButtonElement | null>(null);
-  const popupRef = useRef<HTMLDivElement | null>(null);
-  const selectedIso = justDate(value) || "";
-  const selectedDate = selectedIso ? new Date(`${selectedIso}T12:00:00`) : null;
-  const [open, setOpen] = useState(false);
-  const [viewDate, setViewDate] = useState<Date>(() => selectedDate || new Date());
-  const [popupStyle, setPopupStyle] = useState<React.CSSProperties>({});
-
-  const updatePosition = useCallback(() => {
-    if (typeof window === "undefined" || !buttonRef.current) return;
-    const rect = buttonRef.current.getBoundingClientRect();
-    const width = Math.min(320, window.innerWidth - 24);
-    const padding = 12;
-    const gap = 7;
-    const estimatedHeight = 360;
-    let left = Math.min(
-      Math.max(padding, rect.left),
-      Math.max(padding, window.innerWidth - width - padding),
-    );
-    let top = rect.bottom + gap;
-    let transform = "none";
-    if (top + estimatedHeight > window.innerHeight - padding && rect.top > estimatedHeight + padding) {
-      top = rect.top - gap;
-      transform = "translateY(-100%)";
-    }
-    setPopupStyle({
-      position: "fixed",
-      left,
-      top,
-      width,
-      transform,
-      zIndex: 2147483200,
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    setViewDate(selectedDate || new Date());
-    updatePosition();
-
-    const onPointerDown = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (!target || buttonRef.current?.contains(target) || popupRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    const onMove = () => updatePosition();
-
-    document.addEventListener("mousedown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("resize", onMove);
-    window.addEventListener("scroll", onMove, true);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("resize", onMove);
-      window.removeEventListener("scroll", onMove, true);
-    };
-  }, [open, selectedIso, updatePosition]);
-
-  const year = viewDate.getFullYear();
-  const month = viewDate.getMonth();
-  const first = new Date(year, month, 1, 12, 0, 0);
-  const mondayOffset = (first.getDay() + 6) % 7;
-  const gridStart = new Date(year, month, 1 - mondayOffset, 12, 0, 0);
-  const days = Array.from({ length: 42 }, (_, index) => {
-    const day = new Date(gridStart);
-    day.setDate(gridStart.getDate() + index);
-    return day;
-  });
-  const todayIso = datePickerIso(new Date());
-
-  const popup = open && typeof document !== "undefined"
-    ? createPortal(
-        <div
-          ref={popupRef}
-          style={popupStyle}
-          className="overflow-hidden rounded-[18px] border border-white/35 bg-[#303a4c] text-white shadow-[0_26px_70px_rgba(0,0,0,.55)]"
-          role="dialog"
-          aria-label={`${ariaLabel} naptár`}
-        >
-          <div className="border-b border-white/14 px-3 pt-2.5 pb-2">
-            <div className="text-[9px] uppercase tracking-[0.14em] text-white/45">Naptár</div>
-            <div className="mt-1 flex items-center justify-between gap-2">
-              <button
-                type="button"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/14 bg-[#354153] text-white/80 hover:bg-[#3e4d63]"
-                onClick={() => setViewDate(new Date(year, month - 1, 1, 12, 0, 0))}
-                aria-label="Előző hónap"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <div className="text-[13px]">{year}. {HU_MONTHS[month]}</div>
-              <button
-                type="button"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/14 bg-[#354153] text-white/80 hover:bg-[#3e4d63]"
-                onClick={() => setViewDate(new Date(year, month + 1, 1, 12, 0, 0))}
-                aria-label="Következő hónap"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-
-          <div className="p-3">
-            <div className="grid grid-cols-7 text-center text-[9px] uppercase tracking-[0.06em] text-white/42">
-              {HU_WEEKDAYS.map((day) => <div key={day} className="py-1">{day}</div>)}
-            </div>
-            <div className="mt-1 grid grid-cols-7 gap-1">
-              {days.map((day) => {
-                const iso = datePickerIso(day);
-                const inMonth = day.getMonth() === month;
-                const selected = iso === selectedIso;
-                const today = iso === todayIso;
-                return (
-                  <button
-                    type="button"
-                    key={iso}
-                    onClick={() => {
-                      onChange(iso);
-                      setOpen(false);
-                    }}
-                    className={`relative h-9 rounded-lg text-[11px] transition ${
-                      selected
-                        ? "bg-[#2a8d8b] text-white shadow-[0_0_0_1px_rgba(123,215,212,.35)]"
-                        : inMonth
-                          ? "bg-[#354153] text-white/88 hover:bg-[#415064]"
-                          : "bg-[#2a3342] text-white/28 hover:text-white/48"
-                    } ${today && !selected ? "ring-1 ring-inset ring-[#7bd7d4]/55" : ""}`}
-                  >
-                    {day.getDate()}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between gap-3 border-t border-white/14 px-3 py-2.5">
-            <span className="text-[9px] text-white/35">A hét hétfővel kezdődik.</span>
-            <div className="flex gap-1.5">
-              {selectedIso ? (
-                <button
-                  type="button"
-                  className="h-8 rounded-lg border border-white/14 bg-[#354153] px-2.5 text-[10px] text-white/70 hover:bg-[#3e4d63]"
-                  onClick={() => {
-                    onChange("");
-                    setOpen(false);
-                  }}
-                >
-                  Törlés
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#7bd7d4]/35 bg-[#2a8d8b] px-2.5 text-[10px] text-white"
-                onClick={() => {
-                  onChange(todayIso);
-                  setOpen(false);
-                }}
-              >
-                <CalendarDays className="h-3.5 w-3.5" /> Ma
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body,
-      )
-    : null;
-
-  return (
-    <>
-      <button
-        ref={buttonRef}
-        type="button"
-        aria-label={ariaLabel}
-        aria-expanded={open}
-        onClick={() => {
-          if (!open) updatePosition();
-          setOpen((current) => !current);
-        }}
-        className={`flex h-9 w-full items-center justify-between gap-2 rounded-xl border px-3 text-left text-[12px] outline-none transition ${
-          open
-            ? "border-[#7bd7d4]/70 bg-[#3f4959] ring-2 ring-[#7bd7d4]/16"
-            : "border-white/18 bg-[#3f4959] hover:border-white/30"
-        } ${selectedIso ? "text-white" : "text-white/42"}`}
-      >
-        <span className="inline-flex min-w-0 items-center gap-2">
-          <CalendarDays className="h-4 w-4 shrink-0 text-[#9ee5e2]" />
-          <span className="truncate">{datePickerLabel(selectedIso)}</span>
-        </span>
-        <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-white/45 transition ${open ? "rotate-180" : ""}`} />
-      </button>
-      {popup}
-    </>
-  );
 }
 
 async function fetchJSON(url: string, init?: RequestInit) {
@@ -429,17 +187,10 @@ async function uploadToR2(file: File): Promise<string> {
 }
 
 async function listCars(): Promise<Car[]> {
-  try {
-    const data = await fetchJSON(`${API}/cars`);
-    const rows = (Array.isArray(data) ? data : data?.rows || []) as any[];
-    // Bármilyen backend-féle mezőből értelmezzük az éveket
-    return rows.map((r) => {
-      r.itp_years = normalizeItpYearsLike(r);
-      return r;
-    });
-  } catch {
-    return [];
-  }
+  const data = await fetchJSON(`${API}/cars`);
+  const rows = Array.isArray(data) ? data : data?.rows;
+  if (!Array.isArray(rows)) throw new Error("Érvénytelen járműlista érkezett a szervertől.");
+  return rows.map((r: Car) => ({ ...r, itp_years: normalizeItpYearsLike(r) }));
 }
 
 async function createCar(car: Car): Promise<Car | null> {
@@ -467,48 +218,20 @@ async function updateCar(id: number, car: Car): Promise<Car | null> {
 /* ---------- UI atoms ---------- */
 function Chip({ label, days }: { label: string; days: number | null }) {
   const lvl = levelFor(days);
-  const style = lvl === "ok" ? { backgroundColor: CUPE.green } : undefined;
-  return (
-    <div
-      className={"rounded-full px-2.5 py-1 text-[10px] font-normal " + toneFor(lvl)}
-      style={style}
-      title={`${label} ${days == null ? "-" : days + " nap"}`}
-    >
-      {label}: {days == null ? "-" : `${days} nap`}
-    </div>
-  );
+  const description = days == null ? "Nincs adat" : days < 0 ? `${Math.abs(days)} napja lejárt` : days === 0 ? "Ma jár le" : `${days} nap`;
+  return <div className={`aif-car-chip aif-car-chip-${lvl}`} title={`${label}: ${description}`}><span className="aif-car-chip-dot" /> <span>{description}</span></div>;
 }
 
-function Kpi({
-  title,
-  value,
-  hint,
-  tone = "",
-}: {
-  title: string;
-  value: string;
-  hint?: string;
-  tone?: string;
+function Kpi({ title, value, hint, tone = "", icon: Icon }: {
+  title: string; value: string; hint?: string; tone?: string; icon: React.ComponentType<{ className?: string }>;
 }) {
-  return (
-    // NOTE: shadcn <Card> kap alap "bg-card" osztalyt, amit dark theme-ben felulirhat.
-    // Itt direkt div-et hasznalunk, hogy a KPI mindig CUPE-feher maradjon.
-    <div
-      className={"rounded-2xl border border-white/14 bg-white/[0.06] text-white shadow-sm " + tone}
-    >
-      <div className="p-3.5 md:p-4">
-        <div className="text-[10px] uppercase tracking-[0.12em] text-white/45">{title}</div>
-        <div className="mt-2 text-2xl font-normal text-white">{value}</div>
-        {hint && <div className="mt-1 text-[11px] text-white/45">{hint}</div>}
-      </div>
-    </div>
-  );
+  return <div className={`aif-car-kpi ${tone}`}><div className="flex items-center justify-between gap-3"><span className="text-[12px] text-white/85">{title}</span><Icon className="h-5 w-5 shrink-0" /></div><div className="mt-2 text-[26px] leading-none tabular-nums text-white">{value}</div>{hint && <div className="mt-2 text-[11px] text-white/80">{hint}</div>}</div>;
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <label className="grid gap-1">
-      <span className="text-xs text-white/65">
+    <label className="grid min-w-0 content-start gap-1">
+      <span className="text-xs text-white/85">
         {label}
       </span>
       {children}
@@ -517,236 +240,126 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 }
 
 /* ---------- Views ---------- */
-function BoardView({ rows }: { rows: any[] }) {
-  const colCls = "overflow-hidden rounded-2xl border border-white/14 bg-white/[0.055] text-white shadow-sm";
-  const expiredRows = rows.filter((r) => r.hasExpired);
-  const soonRows = rows.filter((r) => r.hasSoon);
-  const okRows = rows.filter((r) => !r.hasExpired && !r.hasSoon);
-  const renderCard = (c: any) => (
-    <div
-      key={String(c.id ?? c.plate)}
-      className="rounded-2xl border border-white/12 bg-[#404a5b] p-3 text-white transition hover:border-[#7bd7d4]/30 hover:bg-[#465264]"
-    >
-      <div className="flex items-center justify-between gap-3">
-        <div className="truncate">
-          <div className="text-white text-[15px] font-medium leading-tight">
-            {c.plate || "Ismeretlen"}
-          </div>
-          <div className="text-white/58 text-[12px] truncate">
-            {c.make_model || "—"}
-          </div>
-        </div>
-        <div className="flex h-16 w-24 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-white/20 bg-white shadow-sm">
-          {c.photo_url ? (
-            <img src={c.photo_url} alt={`${c.plate || "Jármű"} kép`} className="h-full w-full object-contain p-1.5" />
-          ) : (
-            <div className="grid h-full w-full place-items-center text-white/35">
-              <PlusCircle className="w-5 h-5" />
-            </div>
-          )}
-        </div>
-      </div>
-      <div className="my-2 border-t border-white/10" />
-      <div className="mt-2 flex flex-wrap gap-2">
-        {c.itp_date && c.itp != null && <Chip label="ITP" days={c.itp} />}
-        {c.rca_date && c.rca != null && <Chip label="RCA" days={c.rca} />}
-        {c.casco_start && c.cas != null && <Chip label="Casco" days={c.cas} />}
-        {c.rovinieta_start && c.rov != null && <Chip label="Rovigneta" days={c.rov} />}
-        {c.parking_start && c.park != null && <Chip label="Parkolás" days={c.park} />}
-      </div>
-    </div>
-  );
-  return (
-    <div className="grid md:grid-cols-3 gap-4">
-      <div className={colCls}>
-        <div className="flex items-center gap-2 border-b border-[#b60e21]/70 bg-[#b60e21] px-4 py-3 text-sm text-white">
-          <Bell className="w-4 h-4" />
-          <span>Lejárt</span>
-        </div>
-        <div className="p-3 grid gap-3">{expiredRows.map(renderCard)}</div>
-      </div>
-      <div className={colCls}>
-        <div className="flex items-center gap-2 border-b border-[#f6ca3c]/80 bg-[#f6ca3c] px-4 py-3 text-sm text-[#2b2300]">
-          <AlertTriangle className="w-4 h-4" />
-          <span>Közelgő</span>
-        </div>
-        <div className="p-3 grid gap-3">{soonRows.map(renderCard)}</div>
-      </div>
-      <div className={colCls}>
-        <div className="flex items-center gap-2 border-b border-white/12 bg-[#404a5b] px-4 py-3 text-sm text-white">
-          <CalendarDays className="w-4 h-4" />
-          <span>Rendben</span>
-        </div>
-        <div className="p-3 grid gap-3">{okRows.map(renderCard)}</div>
-      </div>
-    </div>
-  );
+const DOCS = [
+  { key: "itp", label: "ITP", date: "itp_date" },
+  { key: "rca", label: "RCA", date: "rca_date" },
+  { key: "cas", label: "Casco", date: "casco_start" },
+  { key: "rov", label: "Rovigneta", date: "rovinieta_start" },
+  { key: "park", label: "Parkolás", date: "parking_start" },
+] as const;
+
+function vehicleExpiry(car: any, key: typeof DOCS[number]["key"]) {
+  const doc = DOCS.find(d => d.key === key)!;
+  const iso = justDate(car[doc.date]);
+  if (!iso) return "—";
+  const date = new Date(`${iso}T00:00:00`);
+  if (Number.isNaN(date.getTime())) return "—";
+  // Match the existing daysLeft calculation, do not introduce a second validity rule.
+  if (key === "itp") date.setFullYear(date.getFullYear() + normalizeItpYearsLike(car));
+  else if (key === "rca") date.setFullYear(date.getFullYear() + 1);
+  else date.setMonth(date.getMonth() + Number(car[key === "cas" ? "casco_months" : key === "rov" ? "rovinieta_months" : "parking_months"] || 0));
+  return `${date.getFullYear()}. ${String(date.getMonth() + 1).padStart(2,"0")}. ${String(date.getDate()).padStart(2,"0")}.`;
 }
 
-function ListView({
-  rows,
-  expandedDefault = false,
-  onEdit,
-  deletingId,
-  onDelete,
-}: {
-  rows: any[];
-  expandedDefault?: boolean;
-  onEdit?: (car: any) => void;
-  deletingId?: number | null;
-  onDelete?: (id?: number) => void;
-}) {
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  useEffect(() => {
-    if (expandedDefault) {
-      const m: Record<string, boolean> = {};
-      rows.forEach((r) => {
-        m[String(r.id ?? r.plate)] = true;
-      });
-      setExpanded(m);
-    }
-  }, [expandedDefault, rows]);
-
-  return (
-    <div className="overflow-hidden rounded-2xl border border-white/14 bg-white/[0.055] text-white shadow-sm">
-      <div className="grid grid-cols-[1.2fr,1fr,1fr,2fr,180px] gap-0 border-b border-white/12 bg-[#303a4c] px-4 py-2.5 text-[10px] uppercase tracking-[0.09em] text-white/55">
-        <div>Autó</div>
-        <div className="text-center">ITP</div>
-        <div className="text-center">RCA</div>
-        <div className="text-center">Casco / Rovi / Parkolás</div>
-        <div className="text-right pr-4 flex items-center justify-end gap-2 whitespace-nowrap">
-          Műveletek
-        </div>
-      </div>
-      <div className="divide-y divide-white/10">
-        {rows.map((c) => {
-          const key = String(c.id ?? c.plate ?? Math.random());
-          const open = !!expanded[key];
-          return (
-            <div key={key} className="px-4 py-2.5 transition hover:bg-white/[0.035]">
-              <div className="grid grid-cols-[1.2fr,1fr,1fr,2fr,180px] items-center gap-2">
-                <div className="flex items-center gap-3 min-w-0">
-	                  <div className="flex h-14 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-white/20 bg-white shadow-sm">
-	                    {c.photo_url ? (
-	                      <img src={c.photo_url} alt={`${c.plate || "Jármű"} kép`} className="h-full w-full object-contain p-1.5" />
-                    ) : (
-                      <div className="grid h-full w-full place-items-center text-white/35">
-                        <PlusCircle className="w-5 h-5" />
-                      </div>
-                    )}
-                  </div>
-                  <div className="truncate">
-                    <div className="text-white text-[15px] font-medium leading-tight">
-                      {c.plate || "Ismeretlen"}
-                    </div>
-                    <div className="text-white/58 text-[12px] truncate">
-                      {c.make_model || "—"}
-                    </div>
-                  </div>
-                </div>
-                <div className="flex justify-center flex-wrap gap-2">
-                  {c.itp_date && c.itp != null && <Chip label="ITP" days={c.itp} />}
-                </div>
-                <div className="flex justify-center flex-wrap gap-2">
-                  {c.rca_date && c.rca != null && <Chip label="RCA" days={c.rca} />}
-                </div>
-                <div className="flex justify-center flex-wrap gap-2 mt-1 mb-1 min-w-[180px]">
-                  {c.casco_start && c.cas != null && <Chip label="Casco" days={c.cas} />}
-                  {c.rovinieta_start && c.rov != null && <Chip label="Rovigneta" days={c.rov} />}
-                  {c.parking_start && c.park != null && <Chip label="Parkolás" days={c.park} />}
-                </div>
-                <div className="text-right pr-4 flex items-center justify-end gap-2 whitespace-nowrap">
-                  {onEdit && (
-                    <button
-                      className="inline-flex h-8 items-center gap-1 rounded-xl border border-white/14 bg-white/[0.06] px-2.5 text-[11px] text-white/78 transition hover:bg-white/[0.11] hover:text-white"
-                      onClick={() => onEdit(c)}
-                      type="button"
-                      disabled={!!deletingId && deletingId === Number(c.id)}
-                      aria-busy={deletingId === Number(c.id)}
-                    >
-                      <Edit className="w-4 h-4" /> Szerkesztés
-                    </button>
-                  )}
-                  <button
-                    className="inline-flex h-8 items-center gap-1 rounded-xl border border-white/14 bg-white/[0.06] px-2.5 text-[11px] text-white/78 transition hover:bg-white/[0.11] hover:text-white"
-                    onClick={() => setExpanded((m) => ({ ...m, [key]: !open }))}
-                    type="button"
-                  >
-                    {open ? (
-                      <>
-                        Bezár <ChevronUp className="w-4 h-4" />
-                      </>
-                    ) : (
-                      <>
-                        Részletek <ChevronDown className="w-4 h-4" />
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-              {open && (
-                <>
-                  <div className="my-2 border-t border-white/10" />
-                  <div className="mt-3 grid grid-cols-2 gap-x-6 gap-y-2 rounded-xl border border-white/10 bg-[#303a4c]/55 p-3 text-[12px] text-white/65 md:grid-cols-4">
-                    <div>
-                      <span className="text-white/42">VIN:</span> {c.vin || "—"}
-                    </div>
-                    <div>
-                      <span className="text-white/42">CIV:</span> {c.civ || "—"}
-                    </div>
-                    <div>
-                      <span className="text-white/42">Szín:</span> {c.color || "—"}
-                    </div>
-                    <div>
-                      <span className="text-white/42">cm³:</span> {c.engine_cc ?? "—"}
-                    </div>
-                    <div>
-                      <span className="text-white/42">kW/CP:</span>{" "}
-                      {c.power_kw ?? "—"}
-                      {c.power_kw ? ` / ${kwToCp(c.power_kw)}` : ""}
-                    </div>
-                    <div>
-                      <span className="text-white/42">Össztömeg:</span> {c.total_mass ?? "—"}
-                    </div>
-                    <div>
-                      <span className="text-white/42">Üzemanyag:</span> {c.fuel || "—"}
-                    </div>
-                    <div>
-                      <span className="text-white/42">Gyártási év:</span> {c.year ?? "—"}
-                    </div>
-                    <div>
-                      <span className="text-white/42">Parkolási bérlet:</span> {c.parking_start ? `${datePickerLabel(c.parking_start)} • ${c.parking_months || 12} hó` : "—"}
-                    </div>
-                  </div>
-                  <div className="mt-3 flex justify-end">
-                    <button
-                      className="h-8 px-3 inline-flex items-center gap-1 rounded-md bg-[#b90f1e] hover:bg-[#a10d19] text-white text-[12px]"
-                      onClick={() => onDelete && onDelete(Number(c.id))}
-                      type="button"
-                      disabled={!!deletingId && deletingId === Number(c.id)}
-                      aria-busy={deletingId === Number(c.id)}
-                    >
-                      {deletingId === Number(c.id) ? (
-                        "Törlés…"
-                      ) : (
-                        <>
-                          <Trash2 className="w-4 h-4" /> Törlés
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-          );
-        })}
-        {!rows.length && (
-          <div className="px-4 py-10 text-center text-white/45">Nincs találat.</div>
-        )}
-      </div>
-    </div>
-  );
+function VehicleIdentity({ car }: { car: any }) {
+  return <div className="flex min-w-0 items-center gap-3"><div className="aif-car-photo">{car.photo_url ? <img src={car.photo_url} alt={`${car.plate || "Jármű"} képe`} className="h-full w-full object-contain p-1.5" /> : <CarFront className="h-7 w-7 text-[#52677a]" />}</div><div className="min-w-0"><div className="truncate text-[17px] font-medium tracking-wide text-white">{car.plate || "Ismeretlen"}</div><div className="mt-1 truncate text-[12px] text-white/85">{car.make_model || "—"}</div></div></div>;
 }
+function VehicleStatus({ car }: { car: any }) {
+  const level: Level = car.worst;
+  const labels = { expired:"Lejárt okmány", soon:"Közelgő lejárat", ok:"Nincs lejárati riasztás", unknown:"Nincs dátum" };
+  return <span className={`aif-car-status aif-car-status-${level}`}><span className="aif-car-chip-dot" />{labels[level]}</span>;
+}
+function VehicleDocuments({ car }: { car: any }) {
+  return <div className="aif-car-doc-grid">{DOCS.map(doc => <div key={doc.key} className="aif-car-document"><span className="text-[11px] font-medium text-white/85">{doc.label}</span><Chip label={doc.label} days={car[doc.key] ?? null} />{car[doc.key] != null && <span className="text-[11px] tabular-nums text-white/75" title="Számított lejárat">{vehicleExpiry(car, doc.key)}</span>}</div>)}</div>;
+}
+function VehicleDetails({ car }: { car: any }) {
+  const facts = [ ["VIN", car.vin], ["CIV", car.civ], ["Szín", car.color], ["Hengerűrtartalom", car.engine_cc == null ? "—" : `${car.engine_cc} cm³`], ["Teljesítmény", car.power_kw ? `${car.power_kw} kW / ${kwToCp(car.power_kw)} CP` : "—"], ["Össztömeg", car.total_mass == null ? "—" : `${car.total_mass} kg`], ["Üzemanyag", car.fuel], ["Gyártási év", car.year], ["Parkolási bérlet", car.parking_start ? `${datePickerLabel(car.parking_start)} · ${car.parking_months || 12} hó` : "—"] ];
+  return <div className="aif-car-details-grid">{facts.map(([label,value]) => <div key={String(label)} className="min-w-0"><div className="text-[11px] text-white/75">{label}</div><div className="mt-1 break-words text-[13px] text-white">{value || "—"}</div></div>)}</div>;
+}
+function EmptyCars({ filtered, onReset, onNew }: { filtered: boolean; onReset: () => void; onNew: () => void }) {
+  return <div className="aif-car-empty"><CarFront className="h-8 w-8 text-[#9ee5e2]"/><div className="text-base text-white">{filtered ? "Nincs a szűrésnek megfelelő jármű" : "Még nincs jármű a nyilvántartásban"}</div><button type="button" className="aif-car-btn aif-car-btn-primary" onClick={filtered ? onReset : onNew}>{filtered ? "Szűrők törlése" : "Új jármű"}</button></div>;
+}
+function BoardView({ rows, onEdit }: { rows: any[]; onEdit: (car:any)=>void }) {
+  // One vehicle belongs to exactly one column. Expired takes priority over soon.
+  const groups = [
+    { key:"expired", title:"Lejárt", Icon:Bell, items:rows.filter(r=>r.hasExpired) },
+    { key:"soon", title:"Közelgő, lejárt nélkül", Icon:AlertTriangle, items:rows.filter(r=>!r.hasExpired&&r.hasSoon) },
+    { key:"ok", title:"Nincs lejárati riasztás", Icon:CheckCircle2, items:rows.filter(r=>!r.hasExpired&&!r.hasSoon) },
+  ];
+  return <div className="aif-car-board">{groups.map(({key,title,Icon,items})=><section key={key} className="aif-car-panel overflow-hidden"><div className={`aif-car-board-head aif-car-board-${key}`}><Icon className="h-4 w-4"/><span className="flex-1">{title}</span><span className="tabular-nums">{items.length}</span></div>{items.length ? <div className="grid gap-3 p-3">{items.map(c=><article className="aif-car-board-item" key={String(c.id??c.plate)}><VehicleIdentity car={c}/><VehicleStatus car={c}/><VehicleDocuments car={c}/><button type="button" className="aif-car-btn w-full" onClick={()=>onEdit(c)}><Edit className="h-4 w-4"/> Szerkesztés</button></article>)}</div> : <div className="p-4 text-[12px] text-white/85">Nincs jármű ebben a csoportban.</div>}</section>)}</div>;
+}
+function ListView({ rows, onEdit, deletingId, onDelete }: {rows:any[];onEdit:(car:any)=>void;deletingId:number|null;onDelete:(id?:number)=>void;}) {
+  const [expanded,setExpanded]=useState<Record<string,boolean>>({});
+  return <div className="aif-car-panel overflow-hidden"><div className="aif-car-panel-heading"><div className="flex items-center gap-2"><CarFront className="h-4 w-4 text-[#b3efeb]"/><span>Járműállomány</span></div><span className="text-[12px] text-white/80">{rows.length} jármű</span></div><div className="grid gap-2.5 p-3">{rows.map(c=>{
+    const key=String(c.id??c.plate), open=Boolean(expanded[key]);
+    return <article key={key} className="aif-car-row"><div className="aif-car-row-main"><div className="grid gap-2"><VehicleIdentity car={c}/><VehicleStatus car={c}/></div><VehicleDocuments car={c}/><div className="aif-car-row-actions"><button type="button" className="aif-car-btn" onClick={()=>onEdit(c)} disabled={deletingId===Number(c.id)}><Edit className="h-4 w-4"/> Szerkesztés</button><button type="button" className="aif-car-btn" aria-expanded={open} onClick={()=>setExpanded(old=>({...old,[key]:!open}))}>{open?"Bezárás":"Részletek"}{open?<ChevronUp className="h-4 w-4"/>:<ChevronDown className="h-4 w-4"/>}</button></div></div>{open&&<div className="aif-car-details"><VehicleDetails car={c}/><div className="mt-3 flex justify-end"><button type="button" className="aif-car-btn aif-car-btn-danger" disabled={deletingId===Number(c.id)} onClick={()=>onDelete(Number(c.id))}><Trash2 className="h-4 w-4"/>{deletingId===Number(c.id)?"Törlés…":"Törlés"}</button></div></div>}</article>;
+  })}</div></div>;
+}
+
+const CARS_UI_CSS = `
+.aif-cars-page { background:#4b5362; color:#fff; }
+.aif-cars-page .aif-car-header h1 {color:#ffffff!important;}
+.aif-cars-page *, .aif-car-form * { box-sizing:border-box; }
+.aif-cars-page .aif-car-header {background:#596473;border:1px solid rgba(224,235,246,.23);box-shadow:0 8px 22px rgba(15,23,42,.16);}
+.aif-car-kpi { min-width:0; border:1px solid #718092; border-radius:17px; background:#465262; padding:15px 17px; color:#bfe4e6; }
+.aif-car-kpi-teal { background:#386363; border-color:#70a3a3; color:#d5fffa; }
+.aif-car-kpi-soon { background:#66552e; border-color:#f6ca3c; color:#ffe9a7; }
+.aif-car-kpi-expired { background:#E21C2A; border-color:#f1777e; color:#fff; }
+.aif-car-panel {border:1px solid #768494;border-radius:17px;background:#515e6e;box-shadow:0 5px 15px rgba(22,31,43,.12);min-width:0;}
+.aif-car-panel-heading {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;background:#404a5b;border-bottom:1px solid #697789;font-size:14px;color:#fff;}
+.aif-car-btn { display:inline-flex; align-items:center; justify-content:center; gap:7px; height:36px; min-height:36px; max-height:36px; border:1px solid #79899a; border-radius:10px; padding:0 12px; background:#354153; color:#fff; font:inherit; font-size:12px; font-weight:400; line-height:1; white-space:nowrap; cursor:pointer; transition:background-color .15s,border-color .15s; }
+.aif-car-btn:hover:not(:disabled) {background:#43536a;border-color:#9bb8c9;}
+.aif-car-btn:disabled {background:#535e6c;color:#d0d6df;border-color:#7b8795;cursor:not-allowed;opacity:.72;}
+.aif-car-btn-primary {background:#2a8d8b;border-color:#6fbbb8;}
+.aif-car-btn-primary:hover:not(:disabled) {background:#319c99;}
+.aif-car-btn-danger {background:#E21C2A;border-color:#ff8c90;}
+.aif-car-btn-danger:hover:not(:disabled) {background:#C91522;}
+.aif-car-toolbar {display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px;}
+.aif-car-toolbar .aif-car-btn {height:40px;min-height:40px;max-height:40px;}
+.aif-car-search {position:relative;flex:1;min-width:200px;max-width:440px;}
+.aif-car-search input {width:100%;height:40px;background:#3f4959;border:1px solid #788899;border-radius:10px;color:#fff;padding:0 12px 0 36px;font-size:13px;outline:none;}
+.aif-car-search input::placeholder {color:#c6d0dc;}
+.aif-car-filter {height:40px;display:inline-flex;align-items:center;gap:8px;white-space:nowrap;padding:0 12px;border:1px solid #788899;border-radius:10px;background:#465262;color:white;font-size:12px;cursor:pointer;}
+.aif-car-toggle {display:flex;align-items:center;height:40px;gap:3px;padding:3px;border:1px solid #788899;border-radius:10px;background:#354153;}
+.aif-car-toggle button {height:32px;min-width:72px;display:flex;align-items:center;justify-content:center;gap:6px;border-radius:7px;border:0;padding:0 10px;color:#dce7ef;background:transparent;font-size:12px;cursor:pointer;}
+.aif-car-toggle button[aria-pressed=true] {background:#2a8d8b;color:white;}
+.aif-car-row {border:1px solid #77889a;border-radius:13px;overflow:hidden;background:#485667;}
+.aif-car-row-main {display:grid;grid-template-columns:minmax(178px,1.15fr) minmax(0,3.8fr) auto;align-items:center;gap:16px;padding:15px;}
+.aif-car-photo {width:72px;height:53px;display:flex;align-items:center;justify-content:center;flex:none;border-radius:10px;overflow:hidden;background:#fff;border:1px solid #d5e0e8;}
+.aif-car-doc-grid {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:7px;min-width:0;}
+.aif-car-document {display:flex;flex-direction:column;align-items:flex-start;gap:6px;min-width:0;}
+.aif-car-chip {display:inline-flex;align-items:center;gap:5px;border:1px solid transparent;min-height:24px;padding:3px 7px;border-radius:7px;font-size:11px;line-height:1.3;font-variant-numeric:tabular-nums;}
+.aif-car-chip-dot {display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;flex:none;}
+.aif-car-chip-ok,.aif-car-status-ok {background:#305e60;color:#d0fff2;border-color:#689b99;}
+.aif-car-chip-soon,.aif-car-status-soon {background:#f6ca3c;color:#352b13;border-color:#f6ca3c;}
+.aif-car-chip-expired,.aif-car-status-expired {background:#E21C2A;color:white;border-color:#f67e87;}
+.aif-car-chip-unknown,.aif-car-status-unknown {background:#394757;color:#d4dde7;border-color:#718092;}
+.aif-car-status {width:fit-content;display:inline-flex;align-items:center;gap:6px;font-size:11px;padding:4px 8px;border:1px solid;border-radius:7px;}
+.aif-car-row-actions {display:flex;flex-direction:column;gap:6px;align-items:stretch;}
+.aif-car-details {background:#404a5b;border-top:1px solid #718092;padding:15px;}
+.aif-car-details-grid {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px 18px;}
+.aif-car-board {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:start;}
+.aif-car-board-head {display:flex;align-items:center;gap:9px;padding:12px 14px;font-size:13px;border-bottom:1px solid #788899;}
+.aif-car-board-expired {background:#E21C2A;color:#fff;}
+.aif-car-board-soon {background:#f6ca3c;color:#352b13;}
+.aif-car-board-ok {background:#386363;color:#e5fff9;}
+.aif-car-board-item {display:grid;gap:12px;padding:13px;background:#485667;border:1px solid #788899;border-radius:13px;}
+.aif-car-board-item .aif-car-doc-grid {grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;}
+.aif-car-empty {display:grid;justify-items:center;gap:12px;padding:36px 16px;background:#515e6e;border-radius:17px;border:1px solid #768494;text-align:center;}
+.aif-car-btn:focus-visible,.aif-car-toggle button:focus-visible,.aif-car-search input:focus-visible,.aif-car-form input:focus-visible,.aif-car-form select:focus-visible {outline:2px solid #8ce7e2;outline-offset:2px;}
+.aif-car-form {position:fixed;inset:0;margin:auto;padding:0;width:min(940px,calc(100vw - 28px));max-width:calc(100vw - 28px);max-height:calc(100vh - 28px);max-height:calc(100dvh - 28px);height:fit-content;overflow:auto;overscroll-behavior:contain;color:white;background:#515e6e;border:1px solid #899bad;border-radius:20px;box-shadow:0 24px 80px #14213088;}
+.aif-car-form::backdrop {background:rgba(22,34,48,.46);backdrop-filter:blur(7px);}
+.aif-car-form .aif-car-form-heading {position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:12px;background:#285c60;border-bottom:1px solid #76a3a4;padding:14px 18px;color:white;}
+.aif-car-form .aif-car-form-section {margin-top:5px;border-bottom:1px solid #82909f;padding:6px 0;font-size:12px;color:#d8f6f5;letter-spacing:.035em;text-transform:uppercase;}
+.aif-car-form input:not([type=file]),.aif-car-form select {height:40px;min-height:40px;width:100%;min-width:0;background:#3f4959!important;color:#fff!important;border:1px solid #788899!important;border-radius:10px;}
+.aif-car-form input::placeholder {color:#c6d0dc!important;}
+.aif-car-form .allin-select {color-scheme:dark;font-size:13px;}
+.aif-car-form input:not([type=file]) {padding:0 12px;font-size:13px;}
+.aif-car-itp-grid {display:grid;grid-template-columns:minmax(0,1fr) 100px;align-items:start;gap:8px;}
+.aif-car-form-footer {position:sticky;bottom:0;z-index:1;display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:9px;background:#404a5b;border-top:1px solid #778899;padding:13px 18px;}
+@media(max-width:1180px){.aif-car-row-main{grid-template-columns:minmax(0,1fr) auto;gap:12px;}.aif-car-row-main>.aif-car-doc-grid{grid-row:2;grid-column:1/-1;}.aif-car-details-grid{grid-template-columns:repeat(3,minmax(0,1fr));}}
+@media(max-width:850px){.aif-car-board{grid-template-columns:1fr;}.aif-car-row-main>.aif-car-doc-grid{grid-template-columns:repeat(3,minmax(0,1fr));}.aif-car-form .aif-car-form-heading{padding:10px 12px;}.aif-car-form-footer{padding:10px 12px;}}
+`;
 
 /* ---------- Main ---------- */
 function AllInCarsDesktop() {
@@ -762,7 +375,11 @@ function AllInCarsDesktop() {
 
   const [q, setQ] = useState("");
   const [alertsOnly, setAlertsOnly] = useState(false);
-  const [view, setView] = useState<"list" | "board">("board");
+  const [view, setView] = useState<"list" | "board">("list");
+  const [loadError, setLoadError] = useState("");
+  const formDialogRef = useRef<HTMLDialogElement>(null);
+  const photoInputRef = useRef<HTMLInputElement>(null);
+  const saveLock = useRef(false);
 
   const [showForm, setShowForm] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
@@ -806,6 +423,36 @@ function AllInCarsDesktop() {
     year: undefined,
   };
   const [form, setForm] = useState<Car>({ ...defaultForm });
+  const canSave = Boolean(form.plate?.trim()) && !saving && !photoUploading;
+  const closeCarForm = () => {
+    if (saveLock.current || photoUploading) return;
+    setShowForm(false); setForm({ ...defaultForm }); setError("");
+    setPhotoEdit(false); setPhotoUploadErr("");
+  };
+  const openNewCar = () => {
+    if (saveLock.current || photoUploading) return;
+    setForm({ ...defaultForm }); setError(""); setPhotoEdit(false); setPhotoUploadErr(""); setShowForm(true);
+  };
+  const openEditCar = (car: Car) => {
+    if (saveLock.current || photoUploading) return;
+    setForm({ ...car, itp_date: justDate(car.itp_date), itp_years: normalizeItpYearsLike(car), rca_date: justDate(car.rca_date), casco_start: justDate(car.casco_start), rovinieta_start: justDate(car.rovinieta_start), parking_start: justDate(car.parking_start), parking_months: Number(car.parking_months || 12) });
+    setError(""); setPhotoEdit(false); setPhotoUploadErr(""); setShowForm(true);
+  };
+  useEffect(() => {
+    if (!showForm) return;
+    const dialog = formDialogRef.current;
+    if (!dialog) return;
+    if (!dialog.open) dialog.showModal();
+    const old = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { if (dialog.open) dialog.close(); document.body.style.overflow = old; };
+  }, [showForm]);
+  const refreshCars = async () => {
+    setLoading(true); setLoadError("");
+    try { setCars(await listCars()); }
+    catch (e: any) { setLoadError(String(e?.message || "A járművek nem tölthetők be.")); }
+    finally { setLoading(false); }
+  };
 
   const itpDays = useMemo(
     () => daysLeft(form.itp_date || undefined, form.itp_years || 1, 0),
@@ -837,7 +484,8 @@ function AllInCarsDesktop() {
         if (!alive) return;
         setCars(rows || []);
       })
-      .finally(() => setLoading(false));
+      .catch((e) => { if (alive) setLoadError(String(e?.message || "A járművek nem tölthetők be.")); })
+      .finally(() => { if (alive) setLoading(false); });
     return () => {
       alive = false;
     };
@@ -863,22 +511,16 @@ function AllInCarsDesktop() {
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setSaving(true);
-    setError("");
-    const payload = cleanForSave(form);
-    const saved = form.id
-      ? await updateCar(form.id, payload)
-      : await createCar(payload);
-    if (!saved) setError("Mentés sikertelen.");
-    const rows = await listCars();
-    setCars(rows);
-    setSaving(false);
-    setForm({ ...defaultForm });
-    setPhotoEdit(false);
-    setPhotoUploading(false);
-    setPhotoUploadErr("");
-    setShowForm(false);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    if (saveLock.current || !canSave) return;
+    saveLock.current = true; setSaving(true); setError("");
+    try {
+      const payload = cleanForSave(form);
+      const saved = form.id ? await updateCar(form.id, payload) : await createCar(payload);
+      if (!saved) { setError("A mentés nem sikerült. A beírt adatok megmaradtak."); return; }
+      setForm({ ...defaultForm }); setPhotoEdit(false); setPhotoUploadErr(""); setShowForm(false);
+      setMsg("A jármű sikeresen elmentve.");
+      await refreshCars();
+    } finally { saveLock.current = false; setSaving(false); }
   }
 
   async function deleteCar(id?: number) {
@@ -911,9 +553,9 @@ function AllInCarsDesktop() {
       const url = `${API}/cars/${a.id}`;
       let r = await fetch(url, { method: "DELETE", credentials: "include" });
       if (r.status === 204 || r.ok) {
-        const rows = await listCars();
-        setCars(rows);
+        setCars(current => current.filter(c => c.id !== a.id));
         setMsg("Törölve.");
+        await refreshCars();
         return;
       }
       if (r.status === 405 || r.status === 404) {
@@ -924,9 +566,9 @@ function AllInCarsDesktop() {
           body: JSON.stringify({ _action: "delete" }),
         });
         if (r.ok) {
-          const rows = await listCars();
-          setCars(rows);
+          setCars(current => current.filter(c => c.id !== a.id));
           setMsg("Törölve.");
+          await refreshCars();
           return;
         }
       }
@@ -992,230 +634,57 @@ function AllInCarsDesktop() {
     return arr;
   }, [enriched, q, alertsOnly]);
 
-  const cssVars = { "--cupe-green": CUPE.green } as React.CSSProperties;
-
   return (
-    <div className="min-h-screen bg-[#4b5362] px-3 py-4 text-white font-normal sm:px-4 sm:py-5" style={cssVars}>
-      <style>{`
-        .allin-select { color-scheme: dark; }
-        .allin-select option { background: #354153; color: #fff; }
-      `}</style>
-      <div className="mx-auto max-w-[1500px] space-y-4">
-      {/* Header */}
-      <header className="sticky top-2 z-40 rounded-2xl border border-white/20 bg-[#303a4c]/96 px-4 py-3 shadow-[0_14px_34px_rgba(15,23,42,0.28)] backdrop-blur">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex min-w-[250px] items-center gap-3 border-l-4 border-[#7bd7d4]/70 pl-3">
-            <span className="inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-[#7bd7d4]/30 bg-[#2a8d8b]/18 text-[#d7fffd]">
-              <CarFront className="h-5 w-5" />
-            </span>
-            <div>
-              <div className="text-[10px] uppercase tracking-[0.18em] text-[#cffffd]/65">AllInFashion</div>
-              <h1 className="mt-0.5 text-xl leading-tight">Járművek</h1>
-              <div className="mt-0.5 text-[11px] text-white/48">Járműtörzs, okmányok és lejáratok kezelése</div>
+    <div className="aif-cars-page min-h-screen px-3 py-4 text-white font-normal sm:px-4 sm:py-5">
+      <style>{CARS_UI_CSS}</style>
+      <div className="mx-auto w-full max-w-[1500px] space-y-3 sm:space-y-4">
+        <header className="aif-car-header sticky top-2 z-40 rounded-2xl px-4 py-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex min-w-[250px] items-center gap-3 border-l-4 border-[#7bd7d4]/70 pl-3">
+              <span className="inline-flex h-10 w-10 items-center justify-center rounded-2xl border border-[#7bd7d4]/30 bg-[#2a8d8b]/18 text-[#d7fffd]"><CarFront className="h-5 w-5"/></span>
+              <div><div className="text-[10px] uppercase tracking-[0.18em] text-[#cffffd]/65">AllInFashion</div><h1 className="mt-0.5 text-xl leading-tight !text-white" style={{color:"#ffffff"}}>Járművek</h1><div className="mt-0.5 text-[11px] text-white/85">Járműtörzs, okmányok és lejáratok kezelése</div></div>
+            </div>
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+              <button type="button" className="aif-car-btn" onClick={()=>{window.location.hash="#admincarexpenses";}}><WalletCards className="h-4 w-4"/> Kiadások</button>
+              <button type="button" className="aif-car-btn aif-car-btn-primary" onClick={openNewCar}><PlusCircle className="h-4 w-4"/> Új jármű</button>
+              <button type="button" className="aif-car-btn" onClick={()=>{window.location.hash="#allin";}}><Home className="h-4 w-4"/> Kezdőlap</button>
             </div>
           </div>
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
-            <Button
-              type="button"
-              className="inline-flex h-9 items-center justify-center gap-2 rounded-xl border border-white/14 bg-white/[0.07] px-3 text-xs text-white transition hover:bg-white/[0.11]"
-              onClick={() => {
-                window.location.hash = "#admincarexpenses";
-              }}
-            >
-              <WalletCards className="h-4 w-4" /> Kiadások
-            </Button>
-
-            <Button
-              type="button"
-              className="inline-flex h-9 items-center justify-center gap-2 rounded-xl border border-[#7bd7d4]/40 !bg-[#2a8d8b] px-3 text-xs !text-white transition hover:!bg-[#319c99]"
-              onClick={() => {
-                setShowForm((s) => !s);
-                if (!showForm) {
-                  setForm({ ...defaultForm });
-                  setPhotoEdit(false);
-                  setPhotoUploading(false);
-                  setPhotoUploadErr("");
-                  setTimeout(
-                    () =>
-                      document
-                        .getElementById("carForm")
-                        ?.scrollIntoView({ behavior: "smooth" }),
-                    50
-                  );
-                }
-              }}
-            >
-              {showForm ? (
-                <>
-                  <X className="h-4 w-4" /> Űrlap bezárása
-                </>
-              ) : (
-                <>
-                  <PlusCircle className="h-4 w-4" /> Új jármű
-                </>
-              )}
-            </Button>
-
-            <Button
-              type="button"
-              className="inline-flex h-9 items-center justify-center gap-2 rounded-xl border border-white/18 bg-[#354153] px-3 text-xs text-white transition hover:bg-[#3e4d63]"
-              onClick={() => { window.location.hash = "#allin"; }}
-            >
-              <Home className="h-4 w-4" /> Kezdőlap
-            </Button>
+        </header>
+        {msg&&<div role="status" className="flex items-center justify-between gap-3 rounded-xl border border-[#70a3a3] bg-[#386363] px-4 py-3 text-sm text-white"><span className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4"/>{msg}</span><button type="button" aria-label="Értesítés bezárása" onClick={()=>setMsg("")}><X className="h-4 w-4"/></button></div>}
+        {loadError&&<div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#ff8c90] bg-[#783e48] px-4 py-3 text-sm">A járműlista frissítése nem sikerült: {loadError}<button type="button" className="aif-car-btn" onClick={()=>void refreshCars()} disabled={loading}>Újrapróbálás</button></div>}
+        <main className="space-y-3 sm:space-y-4">
+          <div className="grid grid-cols-3 gap-2.5">
+            <Kpi title="Összes jármű" value={loading&&!cars.length?"…":loadError&&!cars.length?"—":String(metrics.total)} hint="Nyilvántartott jármű" icon={CarFront} tone="aif-car-kpi-teal"/>
+            <Kpi title="Közelgő lejárat" value={loading&&!cars.length?"…":loadError&&!cars.length?"—":String(metrics.soon)} hint="Legalább egy 0–5 napos lejárat" icon={AlertTriangle} tone={metrics.soon>0?"aif-car-kpi-soon":""}/>
+            <Kpi title="Lejárt" value={loading&&!cars.length?"…":loadError&&!cars.length?"—":String(metrics.expired)} hint="Intézkedést igényel" icon={Bell} tone={metrics.expired>0?"aif-car-kpi-expired":""}/>
           </div>
-        </div>
-      </header>
-
-      {msg && (
-        <div>
-          <div className="flex items-center rounded-2xl border border-[#7bd7d4]/28 bg-[#174c55]/72 px-4 py-3 text-sm text-[#e5fffd]">
-            <CheckCircle2 className="mr-2 h-4 w-4" />
-            {msg}
-          </div>
-        </div>
-      )}
-
-      <main className="space-y-4">
-        {/* KPI row */}
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-          <Kpi title="Összes autó" value={String(metrics.total)} hint="Nyilvántartott tétel" />
-          <Kpi title="Közelgő lejárat" value={String(metrics.soon)} hint="≤ 5 nap" tone={metrics.soon > 0 ? "border-[#f6ca3c]/75 bg-[#f6ca3c]/14" : ""} />
-          <Kpi title="Lejárt" value={String(metrics.expired)} hint="Azonnali intézkedés" tone={metrics.expired > 0 ? "border-[#b60e21]/75 bg-[#b60e21]/18" : ""} />
-        </div>
-
-        {/* Tools bar */}
-        <Card className="overflow-visible rounded-2xl border border-white/14 bg-white/[0.06] text-white shadow-sm">
-          <CardContent className="p-3 md:p-4">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-white/36" />
-                <Input
-                  className="h-10 min-w-[280px] rounded-xl border border-white/18 !bg-[#3f4959] pl-9 !text-white placeholder:text-white/36 focus:border-[#7bd7d4]/55 focus:ring-2 focus:ring-[#7bd7d4]/18"
-                  placeholder="Keresés (rendszám, típus, VIN)"
-                  value={q}
-                  onChange={(e) => setQ(e.target.value)}
-                />
-              </div>
-
-              <label className="ml-auto inline-flex h-10 items-center gap-2 rounded-xl border border-white/14 bg-white/[0.06] px-3 text-xs text-white/78 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  className="h-4 w-4 accent-[#2a8d8b]"
-                  checked={alertsOnly}
-                  onChange={(e) => setAlertsOnly(e.target.checked)}
-                />
-                Csak problémás
-              </label>
-
-              <Button
-                type="button"
-                className="inline-flex h-9 items-center justify-center gap-2 rounded-xl border border-white/18 bg-[#354153] px-3 text-xs text-white transition hover:bg-[#3e4d63]"
-                onClick={async () => {
-                  setLoading(true);
-                  const rows = await listCars();
-                  setCars(rows);
-                  setLoading(false);
-                }}
-              >
-                <RefreshCcw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /> Frissítés
-              </Button>
-
-              <div className="flex items-center gap-1 rounded-xl border border-white/14 bg-[#303a4c] p-1">
-                <button
-                  className={"h-8 px-3 rounded " + (view === "board" ? "bg-[#2a8d8b] text-white" : "text-white/55 hover:bg-white/[0.08]")}
-                  onClick={() => setView("board")}
-                  type="button"
-                >
-                  <LayoutGrid className="inline w-4 h-4 mr-1" /> Board
-                </button>
-                <button
-                  className={"h-8 px-3 rounded " + (view === "list" ? "bg-[#2a8d8b] text-white" : "text-white/55 hover:bg-white/[0.08]")}
-                  onClick={() => setView("list")}
-                  type="button"
-                >
-                  <LayoutList className="inline w-4 h-4 mr-1" /> Lista
-                </button>
-              </div>
+          <div className="aif-car-panel aif-car-toolbar">
+            <div className="aif-car-search"><Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-white/75"/><input aria-label="Jármű keresése" placeholder="Keresés rendszám, típus, VIN alapján" value={q} onChange={e=>setQ(e.target.value)}/></div>
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <label className="aif-car-filter"><input type="checkbox" className="h-4 w-4 accent-[#2a8d8b]" checked={alertsOnly} onChange={e=>setAlertsOnly(e.target.checked)}/> Csak problémás</label>
+              <button type="button" className="aif-car-btn" onClick={()=>void refreshCars()} disabled={loading}><RefreshCcw className={`h-4 w-4 ${loading?"animate-spin":""}`}/> Frissítés</button>
+              <div className="aif-car-toggle" role="group" aria-label="Nézet"><button type="button" aria-pressed={view==="list"} onClick={()=>setView("list")}><LayoutList className="h-4 w-4"/> Lista</button><button type="button" aria-pressed={view==="board"} onClick={()=>setView("board")}><LayoutGrid className="h-4 w-4"/> Tábla</button></div>
             </div>
-          </CardContent>
-        </Card>
+          </div>
+          {loading&&!cars.length?<div className="aif-car-empty" role="status"><RefreshCcw className="h-6 w-6 animate-spin"/>Járművek betöltése…</div>:loadError&&!cars.length?null:!filtered.length?<EmptyCars filtered={Boolean(q.trim()||alertsOnly)} onReset={()=>{setQ("");setAlertsOnly(false);}} onNew={openNewCar}/>:view==="board"?<BoardView rows={filtered} onEdit={openEditCar}/>:<ListView rows={filtered} onEdit={openEditCar} deletingId={deletingId} onDelete={deleteCar}/>}
 
-        {/* Content views */}
-        {view === "board" ? (
-          <BoardView rows={filtered} />
-        ) : (
-          <ListView
-            rows={filtered}
-            expandedDefault={filtered.length <= 10}
-            onEdit={(car: any) => {
-              setShowForm(true);
-              setForm({
-                ...car,
-                itp_date: justDate(car.itp_date),
-                itp_years: normalizeItpYearsLike(car),
-                rca_date: justDate(car.rca_date),
-                casco_start: justDate(car.casco_start),
-                rovinieta_start: justDate(car.rovinieta_start),
-                parking_start: justDate(car.parking_start),
-                parking_months: Number(car.parking_months || 12),
-              });
-              setPhotoEdit(false);
-              setPhotoUploading(false);
-              setPhotoUploadErr("");
-              setTimeout(
-                () =>
-                  document
-                    .getElementById("carForm")
-                    ?.scrollIntoView({ behavior: "smooth" }),
-                50
-              );
-            }}
-            deletingId={deletingId}
-            onDelete={deleteCar}
-          />
-        )}
-
-        {/* Form drawer */}
-        <div id="carForm" className="mt-6">
-          {showForm && (
-            <Card className="overflow-hidden rounded-2xl border border-white/14 bg-white/[0.06] text-white shadow-sm">
-              <div
-                className="flex items-center justify-between border-b border-white/12 bg-[#404a5b] px-4 py-3 text-sm text-white md:text-base"
-              >
-                <div>
-                  {form.id
-                    ? `Autó szerkesztése: ${form.plate || "—"}${form.make_model ? " · " + form.make_model : ""}`
-                    : "Új autó"}
-                </div>
-                <button
-                  className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/18 bg-[#354153] text-white transition hover:bg-[#3e4d63]"
-                  onClick={() => {
-                    setShowForm(false);
-                    setForm({ ...defaultForm });
-                    setPhotoEdit(false);
-                    setPhotoUploading(false);
-                    setPhotoUploadErr("");
-                  }}
-                  aria-label="Bezár"
-                  type="button"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <CardContent className="space-y-4 bg-transparent p-4 text-white md:p-5">
-                <form onSubmit={onSubmit} className="grid grid-cols-2 gap-3">
-                  <div className="col-span-2 pt-1 text-[10px] uppercase tracking-[0.15em] text-white/42">
-                    Alap adatok
-                  </div>
-                  <Field label="Fotó">
+        {/* A centered native modal keeps the overview visible but inactive. */}
+        {showForm && (
+          <dialog ref={formDialogRef} className="aif-car-form" aria-label={form.id ? "Jármű szerkesztése" : "Új jármű"}
+            onCancel={event=>{event.preventDefault();closeCarForm();}}>
+            <div className="aif-car-form-heading"><div className="flex items-center gap-3"><CarFront className="h-5 w-5"/><div><div className="text-[10px] uppercase tracking-wide text-white/80">Járműtörzs</div><div className="mt-1 text-[17px]">{form.id ? `Jármű szerkesztése · ${form.plate || "—"}` : "Új jármű"}</div></div></div><button type="button" className="aif-car-btn" aria-label="Bezárás" onClick={closeCarForm} disabled={saving||photoUploading}><X className="h-4 w-4"/></button></div>
+            <form onSubmit={onSubmit}>
+              <fieldset disabled={saving||photoUploading} className="grid min-w-0 grid-cols-2 gap-3 p-4 sm:p-5">
+                  <div className="col-span-2 aif-car-form-section">Alapadatok</div>
+                  <div className="col-span-2 grid gap-1"><span className="text-xs text-white/85">Fotó</span>
                     <div className="flex items-center gap-3">
                       <div className="flex h-20 w-28 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-white/20 bg-white shadow-sm">
                         {form.photo_url ? (
                           <img src={form.photo_url} alt={`${form.plate || "Jármű"} előnézet`} className="h-full w-full object-contain p-1.5" />
                         ) : (
-                          <div className="grid h-full w-full place-items-center text-white/35">
-                            <PlusCircle className="w-5 h-5" />
+                          <div className="grid h-full w-full place-items-center text-[#52677a]">
+                            <CarFront className="w-7 h-7" />
                           </div>
                         )}
                       </div>
@@ -1224,15 +693,18 @@ function AllInCarsDesktop() {
                         {!form.photo_url || photoEdit ? (
                           <div className="flex items-center gap-2">
                             <input
+                              ref={photoInputRef}
                               type="file"
                               accept="image/*"
+                              aria-label="Jármű fotó kiválasztása"
                               onChange={(e) => {
                                 const f = e.target.files?.[0];
                                 if (f) onPhotoPick(f);
                               }}
                               disabled={photoUploading}
-                              className="block w-full text-sm text-white/55 file:mr-3 file:rounded-xl file:border file:border-white/14 file:bg-[#354153] file:px-3 file:py-2 file:text-white hover:file:bg-[#3e4d63]"
+                              className="sr-only"
                             />
+                            <button type="button" className="aif-car-btn" onClick={()=>photoInputRef.current?.click()} disabled={photoUploading}><PlusCircle className="h-4 w-4"/> Kép kiválasztása</button>
                             {form.photo_url && (
                               <button
                                 type="button"
@@ -1258,17 +730,18 @@ function AllInCarsDesktop() {
                         )}
 
                         {photoUploading && (
-                          <div className="text-[11px] text-white/48">Feltöltés…</div>
+                          <div className="text-[11px] text-white/80">Feltöltés…</div>
                         )}
                         {photoUploadErr && (
-                          <div className="text-[11px] text-red-600">{photoUploadErr}</div>
+                          <div className="text-[11px] text-[#ffb7b7]">{photoUploadErr}</div>
                         )}
                       </div>
                     </div>
-                  </Field>
+                  </div>
                   <Field label="Rendszám">
                     <Input
                       className="rounded-xl border-white/18 !bg-[#3f4959] !text-white placeholder:text-white/36 focus:border-[#7bd7d4]/55 focus:ring-2 focus:ring-[#7bd7d4]/18"
+                      required
                       placeholder="ABC-123"
                       value={form.plate || ""}
                       onChange={(e) =>
@@ -1286,12 +759,12 @@ function AllInCarsDesktop() {
                   </Field>
 
                   {/* ITP: dátum + év select jobbra */}
-                  <div className="grid grid-cols-[1fr,auto] gap-2">
+                  <div className="aif-car-itp-grid">
                     <Field label="ITP dátum">
                       <AllInDatePicker
                         value={form.itp_date || ""}
                         onChange={(value) => onChange("itp_date", value)}
-                        ariaLabel="ITP dátum"
+                        label="ITP dátum" disabled={saving || photoUploading}
                       />
                     </Field>
                     <Field label="Érvényesség">
@@ -1316,13 +789,12 @@ function AllInCarsDesktop() {
                     <AllInDatePicker
                       value={form.rca_date || ""}
                       onChange={(value) => onChange("rca_date", value)}
-                      ariaLabel="RCA dátum"
+                      label="RCA dátum" disabled={saving || photoUploading}
                     />
                   </Field>
-                  {/* üres helykitöltő a rácsban */}
-                  <div />
 
-                  <div className="col-span-2 grid grid-cols-2 gap-3 -mt-1 text-[11px] text-white/48">
+
+                  <div className="col-span-2 grid grid-cols-2 gap-3 -mt-1 text-[11px] text-white/80">
                     <div className="flex items-center gap-2">
                       <CalendarDays className="h-4 w-4" />
                       <span>ITP: {itpDays ?? "-"}</span>
@@ -1333,15 +805,14 @@ function AllInCarsDesktop() {
                     </div>
                   </div>
 
-                  <div className="col-span-2 mt-1 mb-1 border-t border-white/10" />
-                  <div className="col-span-2 text-[10px] uppercase tracking-[0.15em] text-white/42">
+                  <div className="col-span-2 aif-car-form-section">
                     Biztosítások, útdíjak és parkolás
                   </div>
                   <Field label="Casco kezdete">
                     <AllInDatePicker
                       value={form.casco_start || ""}
                       onChange={(value) => onChange("casco_start", value)}
-                      ariaLabel="Casco kezdete"
+                      label="Casco kezdete" disabled={saving || photoUploading}
                     />
                   </Field>
                   <Field label="Casco érvényesség">
@@ -1366,7 +837,7 @@ function AllInCarsDesktop() {
                     <AllInDatePicker
                       value={form.rovinieta_start || ""}
                       onChange={(value) => onChange("rovinieta_start", value)}
-                      ariaLabel="Rovinieta kezdete"
+                      label="Rovinieta kezdete" disabled={saving || photoUploading}
                     />
                   </Field>
                   <Field label="Rovinieta érvényesség">
@@ -1390,7 +861,7 @@ function AllInCarsDesktop() {
                     <AllInDatePicker
                       value={form.parking_start || ""}
                       onChange={(value) => onChange("parking_start", value)}
-                      ariaLabel="Parkolási bérlet kezdete"
+                      label="Parkolási bérlet kezdete" disabled={saving || photoUploading}
                     />
                   </Field>
                   <Field label="Parkolási bérlet érvényesség">
@@ -1409,7 +880,7 @@ function AllInCarsDesktop() {
                       ))}
                     </select>
                   </Field>
-                  <div className="col-span-2 -mt-1 grid grid-cols-1 gap-2 text-[11px] text-white/48 sm:grid-cols-3">
+                  <div className="col-span-2 -mt-1 grid grid-cols-1 gap-2 text-[11px] text-white/80 sm:grid-cols-3">
                     <div className="flex items-center gap-2">
                       <CalendarDays className="h-4 w-4" />
                       <span>Casco: {cascoDays ?? "-"}</span>
@@ -1424,8 +895,7 @@ function AllInCarsDesktop() {
                     </div>
                   </div>
 
-                  <div className="col-span-2 mt-1 mb-1 border-t border-white/10" />
-                  <div className="col-span-2 text-[10px] uppercase tracking-[0.15em] text-white/42">
+                  <div className="col-span-2 aif-car-form-section">
                     Azonosítók és műszaki
                   </div>
                   <Field label="VIN">
@@ -1505,41 +975,15 @@ function AllInCarsDesktop() {
                     />
                   </Field>
 
-                  <div className="col-span-2 flex items-center justify-between gap-3 pt-1">
-                    <Button
-                      type="button"
-                      className="inline-flex h-9 items-center justify-center gap-2 rounded-xl border border-white/18 bg-[#354153] px-4 text-xs text-white transition hover:bg-[#3e4d63]"
-                      onClick={() => {
-                        setShowForm(false);
-                        setForm({ ...defaultForm });
-                        setPhotoEdit(false);
-                        setPhotoUploading(false);
-                        setPhotoUploadErr("");
-                      }}
-                    >
-                      Bezár
-                    </Button>
-                    <div className="flex-1" />
-                    {error && <div className="text-red-600 text-xs">{error}</div>}
-                    <Button
-                      type="submit"
-                      className="inline-flex h-9 items-center justify-center gap-2 rounded-xl border border-[#7bd7d4]/40 !bg-[#2a8d8b] px-4 text-xs !text-white transition hover:!bg-[#319c99]"
-                      disabled={saving}
-                    >
-                      {saving ? (
-                        "Mentés…"
-                      ) : (
-                        <>
-                          <Save className="h-4 w-4" /> Mentés
-                        </>
-                      )}
-                    </Button>
-                  </div>
-                </form>
-              </CardContent>
-            </Card>
-          )}
-        </div>
+              </fieldset>
+              <div className="aif-car-form-footer">
+                <div className="mr-auto min-w-0 text-[12px] text-white/85">{error ? <span role="alert" className="text-[#ffb7b7]">{error}</span> : !form.plate?.trim() ? "Add meg a rendszámot a mentéshez." : "Az adatok csak mentéskor kerülnek a nyilvántartásba."}</div>
+                <button type="button" className="aif-car-btn" disabled={saving||photoUploading} onClick={closeCarForm}>Mégse</button>
+                <button type="submit" className="aif-car-btn aif-car-btn-primary" disabled={!canSave}><Save className="h-4 w-4"/>{saving?"Mentés…":"Mentés"}</button>
+              </div>
+            </form>
+          </dialog>
+        )}
       </main>
 
       {/* Confirm / Info modal */}
@@ -1552,7 +996,7 @@ function AllInCarsDesktop() {
               {confirmVariant === "confirm" && (
                 <button
                   type="button"
-                  className="h-10 rounded-xl border border-white/18 bg-[#354153] px-4 text-white transition hover:bg-[#3e4d63]"
+                  className="aif-car-btn"
                   onClick={() => setConfirmOpen(false)}
                 >
                   Mégse
@@ -1562,8 +1006,8 @@ function AllInCarsDesktop() {
                 type="button"
                 className={
                   confirmVariant === "confirm"
-                    ? "h-10 rounded-xl bg-red-600 px-4 text-white transition hover:bg-red-500"
-                    : "h-10 rounded-xl bg-[#2a8d8b] px-4 text-white transition hover:bg-[#319c99]"
+                    ? "aif-car-btn aif-car-btn-danger"
+                    : "aif-car-btn aif-car-btn-primary"
                 }
                 onClick={confirmVariant === "confirm" ? runConfirm : () => setConfirmOpen(false)}
               >
