@@ -4458,8 +4458,8 @@ export default function AllInShopOperations({
                                 </div>
                                 {active ? <span className="rounded-full border border-[#9be9e5]/32 bg-[#2a8d8b] px-2.5 py-1 text-[10px] text-white">Te</span> : null}
                               </div>
-                              <p className="mt-3 text-2xl tracking-tight text-[#d7fffd]">{formatMoney(shiftCollectedTotal(employee))}</p>
-                              <p className="mt-1 text-[9px] uppercase tracking-[0.08em] text-white/32">Napi bevétel</p>
+                              <p className="mt-3 text-2xl tracking-tight text-[#d7fffd]">{formatMoney(employee.salesBeforeDiscount)}</p>
+                              <p className="mt-1 text-[9px] uppercase tracking-[0.08em] text-white/32">Bruttó</p>
                               <div className="mt-2 grid grid-cols-2 gap-1.5" aria-label={`${employee.name} napi bevételének bontása`}>
                                 <div className="rounded-lg border border-[#9be9e5]/20 bg-[#2a8d8b]/12 px-2 py-2">
                                   <p className="text-[10px] leading-4 text-[#cffffd]/74">Új eladásokból befolyt</p>
@@ -4471,7 +4471,7 @@ export default function AllInShopOperations({
                                 </div>
                               </div>
                               <div className="mt-3 grid grid-cols-3 gap-2 text-[10px]">
-                                <div className="rounded-xl border border-white/10 bg-black/10 px-2.5 py-2"><p className="text-white/40">Bruttó</p><p className="mt-1 text-[12px] text-white">{formatMoney(employee.salesBeforeDiscount)}</p></div>
+                                <div className="rounded-xl border border-white/10 bg-black/10 px-2.5 py-2"><p className="text-white/40">Napi bevétel</p><p className="mt-1 text-[12px] text-white">{formatMoney(shiftCollectedTotal(employee))}</p></div>
                                 <div className="rounded-xl border border-white/10 bg-black/10 px-2.5 py-2"><p className="text-white/40">Kedvezmény</p><p className="mt-1 text-[12px] text-amber-100">{formatMoney(employee.discountTotal)}</p></div>
                                 <div className="rounded-xl border border-[#7bd7d4]/18 bg-[#2a8d8b]/10 px-2.5 py-2"><p className="text-[#cffffd]/46">Kezdő kassza</p><p className="mt-1 text-[12px] text-[#d7fffd]">{employee.openingCash == null ? "–" : formatMoney(employee.openingCash)}</p></div>
                               </div>
