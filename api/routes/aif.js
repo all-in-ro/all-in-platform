@@ -28167,10 +28167,14 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     // Ez egy kizarolag SELECT-alapu kimutatas: NEM hoz letre uj eladast,
     // keszletcsokkenest, es NEM irja at a regi hiteles bizonylatot.
     const exchangeDiscountReport = aifExchangeDiscountReport(exchangeRow.exchange_price_rows);
+    // AIF_EXCHANGE_REPORT_PARITY_V2: a főnöki kimutatás szerint a csere
+    // csak a tényleges különbözettel növeli/csökkenti a forgalmat.
+    // A csere termékkedvezménye a bizonylat részlete marad, nem adódik
+    // még egyszer a napi/műszakos bruttóhoz vagy kedvezményhez.
     const salesOnlyBeforeDiscount = aifRoundMoney(
-      aifNumber(row.sales_before_discount) + aifNumber(exchangeRow.sales_before_discount) + exchangeDiscountReport.delta
+      aifNumber(row.sales_before_discount) + aifNumber(exchangeRow.sales_before_discount)
     );
-    const salesOnlyDiscountTotal = aifRoundMoney(aifNumber(row.discount_total) + exchangeDiscountReport.delta);
+    const salesOnlyDiscountTotal = aifRoundMoney(aifNumber(row.discount_total));
     const customerPaymentTotal = aifRoundMoney(Object.values(payments).reduce(
       (sum, payment) => sum + aifNumber(payment.customerPaymentAmount), 0
     ));
@@ -28231,7 +28235,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       settlementDiscountTotal: settledDiscounts.total,
       grossCollectedTotal: aifRoundMoney(grossCollectedTotal+transferGross),
       collectedDiscountTotal: aifRoundMoney(collectedDiscountTotal+transferDiscount),
-      exchangeDiscountAdjustment: exchangeDiscountReport.delta,
+      exchangeDiscountAdjustment: 0,
+      exchangeDiscountDetailDelta: exchangeDiscountReport.delta,
       exchangeDiscountWarningCount: exchangeDiscountReport.warnings.length,
       collectedTotal,
       voucherIssuedTotal,
@@ -37454,9 +37459,12 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
             = lower(regexp_replace(btrim($3), '[[:space:]]+', ' ', 'g'))`;
       const settledDiscounts = await aifReadSettledGrossDiscounts(pool, paymentDiscountWhere, baseArgs);
       const exchangeDiscountReport = aifExchangeDiscountReport(exchangeSummary.exchange_price_rows);
+      // AIF_EXCHANGE_REPORT_PARITY_V2: ugyanaz a szabály, mint a főnöki
+      // nézetben és a műszakösszesítőben. A csere különbözete szerepel,
+      // a csere termékkedvezménye külön diagnosztikai adat, nem napi pótlék.
       const originalSalesGross = aifRoundMoney(
-        aifNumber(saleSummary.sales_before_discount) + aifNumber(exchangeSummary.sales_before_discount)+transferGross + exchangeDiscountReport.delta);
-      const originalSalesDiscount = aifRoundMoney(aifNumber(saleSummary.discount_total)+transferDiscount + exchangeDiscountReport.delta);
+        aifNumber(saleSummary.sales_before_discount) + aifNumber(exchangeSummary.sales_before_discount)+transferGross);
+      const originalSalesDiscount = aifRoundMoney(aifNumber(saleSummary.discount_total)+transferDiscount);
       const grossCollectedTotal = aifRoundMoney(
         originalSalesGross + customerPaymentTotal + settledDiscounts.total);
       const collectedDiscountTotal = aifRoundMoney(originalSalesDiscount + settledDiscounts.total);
@@ -37487,7 +37495,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           // A regi, eladas-kori szamokat kifejezett salesOnly mezokben tartjuk.
           grossCollectedTotal,
           collectedDiscountTotal,
-          exchangeDiscountAdjustment: exchangeDiscountReport.delta,
+          exchangeDiscountAdjustment: 0,
+          exchangeDiscountDetailDelta: exchangeDiscountReport.delta,
           exchangeDiscountWarningCount: exchangeDiscountReport.warnings.length,
           settlementDiscountTotal: settledDiscounts.total,
           salesOnlyBeforeDiscount: originalSalesGross,
