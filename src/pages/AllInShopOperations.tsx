@@ -4346,35 +4346,38 @@ export default function AllInShopOperations({
                     </div>
                   ) : null}
 
-                  <div className="grid gap-3 xl:grid-cols-[1.25fr_1fr]">
-                    <div className="rounded-[22px] border border-[#9be9e5]/24 bg-[#263345] p-4">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div>
-                          <p className="text-[10px] uppercase tracking-[0.13em] text-[#bdf8f5]/55">Teljes üzleti nap</p>
-                          <p className="mt-1 text-sm text-white/55">Minden dolgozó együtt • {formatDate(summaryDate)}</p>
+                  <div className="grid gap-3 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
+                    <div className="min-w-0 rounded-[22px] border border-[#9be9e5]/24 bg-[#263345] p-4">
+                      <div>
+                        <p className="text-[10px] uppercase tracking-[0.13em] text-[#bdf8f5]/70">Teljes üzleti nap</p>
+                        <p className="mt-1 text-sm text-white/75">Minden dolgozó együtt • {formatDate(summaryDate)}</p>
+                      </div>
+                      <div className="mt-4 grid grid-cols-2 items-start gap-3 sm:gap-4" aria-label="Teljes üzleti nap bruttó és napi bevétele">
+                        <div className="min-w-0">
+                          <p className="text-[10px] uppercase tracking-[0.10em] text-[#bdf8f5]/80">Bruttó</p>
+                          <p className="mt-1 break-words text-xl tracking-tight tabular-nums text-[#d7fffd] sm:text-3xl">{formatMoney(datedShiftData?.totals.salesBeforeDiscount || 0)}</p>
                         </div>
-                        <div className="text-right">
-                          <p className="text-[9px] uppercase tracking-[0.12em] text-white/38">Napi bevétel</p>
-                          <p className="mt-1 text-3xl tracking-tight text-[#d7fffd]">{formatMoney(shiftCollectedTotal(datedShiftData?.totals))}</p>
-                          {(numberValue(datedShiftData?.totals.voucherIssuedTotal)>0.005 || numberValue(datedShiftData?.totals.voucherRedeemedTotal)>0.005) ? (
-                            <p className="mt-1 text-[10px] text-[#bdf8f5]/70">Utalvány eladva: {formatMoney(datedShiftData?.totals.voucherIssuedTotal)} · Beváltva: {formatMoney(datedShiftData?.totals.voucherRedeemedTotal)}</p>
-                          ) : null}
-                          <div className="mt-2.5 grid grid-cols-2 gap-2 text-left" aria-label="Napi bevétel részletes bontása">
-                            <div className="rounded-xl border border-[#9be9e5]/30 bg-[#2a8d8b]/15 px-2.5 py-2">
-                              <p className="text-[10px] leading-4 text-[#cffffd]/78">Új eladásokból befolyt</p>
-                              <p className="mt-1 whitespace-nowrap text-[15px] tabular-nums text-white">{formatMoney(fullDayRevenueSplit.newSales)}</p>
-                            </div>
-                            <div className="rounded-xl border border-white/14 bg-white/[0.045] px-2.5 py-2">
-                              <p className="text-[10px] leading-4 text-white/65">Tartozások befizetése</p>
-                              <p className="mt-1 whitespace-nowrap text-[15px] tabular-nums text-white">{formatMoney(fullDayRevenueSplit.debtPayments)}</p>
-                            </div>
-                          </div>
-                          <div className="mt-2.5 flex flex-wrap justify-end gap-x-3 gap-y-1.5 border-t border-white/12 pt-2 text-[12px] leading-5 tabular-nums">
-                            <span className="whitespace-nowrap text-[#d7fffd]">Bruttó: <span className="font-medium">{formatMoney(datedShiftData?.totals.salesBeforeDiscount || 0)}</span></span>
-                            <span className="whitespace-nowrap text-amber-100/90">Kedvezmény: <span className="font-medium text-amber-100">{formatMoney(datedShiftData?.totals.discountTotal || 0)}</span></span>
-                            <span className="whitespace-nowrap text-[#d7fffd]">Nyitó kassza: <span className="font-medium">{datedShiftData?.totals.openingCash == null ? "–" : formatMoney(datedShiftData.totals.openingCash)}</span></span>
-                          </div>
+                        <div className="min-w-0 border-l border-white/15 pl-3 text-right sm:pl-4">
+                          <p className="text-[10px] uppercase tracking-[0.10em] text-[#bdf8f5]/80">Napi bevétel</p>
+                          <p className="mt-1 break-words text-xl tracking-tight tabular-nums text-[#d7fffd] sm:text-3xl">{formatMoney(shiftCollectedTotal(datedShiftData?.totals))}</p>
                         </div>
+                      </div>
+                      {(numberValue(datedShiftData?.totals.voucherIssuedTotal)>0.005 || numberValue(datedShiftData?.totals.voucherRedeemedTotal)>0.005) ? (
+                        <p className="mt-2 text-[10px] text-[#bdf8f5]/70">Utalvány eladva: {formatMoney(datedShiftData?.totals.voucherIssuedTotal)} · Beváltva: {formatMoney(datedShiftData?.totals.voucherRedeemedTotal)}</p>
+                      ) : null}
+                      <div className="mt-3 grid grid-cols-2 gap-2 text-left" aria-label="Napi bevétel részletes bontása">
+                        <div className="min-w-0 rounded-xl border border-[#9be9e5]/30 bg-[#2a8d8b]/15 px-2.5 py-2">
+                          <p className="text-[10px] leading-4 text-[#cffffd]/78">Új eladásokból befolyt</p>
+                          <p className="mt-1 break-words text-[15px] tabular-nums text-white">{formatMoney(fullDayRevenueSplit.newSales)}</p>
+                        </div>
+                        <div className="min-w-0 rounded-xl border border-white/14 bg-white/[0.045] px-2.5 py-2">
+                          <p className="text-[10px] leading-4 text-white/65">Tartozások befizetése</p>
+                          <p className="mt-1 break-words text-[15px] tabular-nums text-white">{formatMoney(fullDayRevenueSplit.debtPayments)}</p>
+                        </div>
+                      </div>
+                      <div className="mt-2.5 flex flex-wrap justify-between gap-x-3 gap-y-1.5 border-t border-white/12 pt-2 text-[12px] leading-5 tabular-nums">
+                        <span className="text-amber-100/90">Kedvezmény: <span className="font-medium text-amber-100">{formatMoney(datedShiftData?.totals.discountTotal || 0)}</span></span>
+                        <span className="text-[#d7fffd]">Nyitó kassza: <span className="font-medium">{datedShiftData?.totals.openingCash == null ? "–" : formatMoney(datedShiftData.totals.openingCash)}</span></span>
                       </div>
 
                       <div className="mt-4 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
@@ -4402,7 +4405,7 @@ export default function AllInShopOperations({
                       </div>
                     </div>
 
-                    <div className="rounded-[22px] border border-white/12 bg-[#344055] p-4">
+                    <div className="min-w-0 rounded-[22px] border border-white/12 bg-[#344055] p-4">
                       <div className="flex items-center justify-between gap-3">
                         <div>
                           <p className="text-[10px] uppercase tracking-[0.13em] text-white/42">Saját napi eredmény</p>
@@ -4410,14 +4413,27 @@ export default function AllInShopOperations({
                         </div>
                         <UserRound size={22} className="text-[#8ee6e2]" />
                       </div>
-                      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-                        <div className="rounded-xl border border-white/10 bg-black/10 p-2.5">
-                          <p className="text-[9px] text-white/38">Napi bevétel</p>
-                          <p className="mt-1 text-sm text-[#d7fffd]">{formatMoney(shiftCollectedTotal(currentEmployeeDay))}</p>
+                      <div className="mt-3 grid grid-cols-4 gap-1.5 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1.3fr)_minmax(0,0.6fr)_minmax(0,0.55fr)_minmax(0,1.4fr)]" aria-label="Saját napi eredmény fő mutatói">
+                        <div className="col-span-2 min-w-0 rounded-xl border border-[#9be9e5]/30 bg-[#2a8d8b]/18 px-2 py-2.5 sm:col-span-1">
+                          <p className="text-[10px] leading-4 text-[#cffffd]/85">Bruttó</p>
+                          <p className="mt-1 break-words text-[13px] leading-5 tabular-nums text-[#d7fffd]">{formatMoney(currentEmployeeDay?.salesBeforeDiscount)}</p>
                         </div>
-                        <div className="rounded-xl border border-white/10 bg-black/10 p-2.5"><p className="text-[9px] text-white/38">Eladás</p><p className="mt-1 text-sm">{currentEmployeeDay?.transactions || 0}</p></div>
-                        <div className="rounded-xl border border-white/10 bg-black/10 p-2.5"><p className="text-[9px] text-white/38">Darab</p><p className="mt-1 text-sm">{currentEmployeeDay?.itemsSold || 0}</p></div>
-                        <div className="rounded-xl border border-[#7bd7d4]/18 bg-[#2a8d8b]/10 p-2.5"><p className="text-[9px] text-[#cffffd]/48">Kezdő kassza</p><p className="mt-1 text-sm text-[#d7fffd]">{currentEmployeeDay?.openingCash == null ? "–" : formatMoney(currentEmployeeDay.openingCash)}</p></div>
+                        <div className="col-span-2 min-w-0 rounded-xl border border-white/10 bg-black/10 px-2 py-2.5 sm:col-span-1">
+                          <p className="text-[10px] leading-4 text-white/70">Napi bevétel</p>
+                          <p className="mt-1 break-words text-[13px] leading-5 tabular-nums text-white">{formatMoney(shiftCollectedTotal(currentEmployeeDay))}</p>
+                        </div>
+                        <div className="min-w-0 rounded-xl border border-white/10 bg-black/10 px-1 py-2.5 text-center">
+                          <p className="text-[10px] leading-4 text-white/70">Eladás</p>
+                          <p className="mt-1 break-words text-base leading-5 tabular-nums text-white">{currentEmployeeDay?.transactions || 0}</p>
+                        </div>
+                        <div className="min-w-0 rounded-xl border border-white/10 bg-black/10 px-1 py-2.5 text-center">
+                          <p className="text-[10px] leading-4 text-white/70">Darab</p>
+                          <p className="mt-1 break-words text-base leading-5 tabular-nums text-white">{currentEmployeeDay?.itemsSold || 0}</p>
+                        </div>
+                        <div className="col-span-2 min-w-0 rounded-xl border border-[#7bd7d4]/18 bg-[#2a8d8b]/10 px-2 py-2.5 sm:col-span-1">
+                          <p className="text-[10px] leading-4 text-[#cffffd]/75">Kezdő kassza</p>
+                          <p className="mt-1 break-words text-[13px] leading-5 tabular-nums text-[#d7fffd]">{currentEmployeeDay?.openingCash == null ? "–" : formatMoney(currentEmployeeDay.openingCash)}</p>
+                        </div>
                       </div>
                       <div className="mt-2 grid grid-cols-2 gap-2" aria-label="Saját napi bevétel bontása">
                         <div className="rounded-xl border border-[#9be9e5]/24 bg-[#2a8d8b]/12 px-3 py-2">
