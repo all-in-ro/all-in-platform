@@ -89,6 +89,7 @@ import {
 } from "../lib/aif/api";
 
 import AllInSettlementAttribution, { SettlementActors } from "../components/AllInSettlementAttribution";
+import AllInDatePicker from "../components/AllInDatePicker";
 
 export type AllInShopOperationMode = "search" | "stock" | "summary";
 
@@ -3865,10 +3866,22 @@ export default function AllInShopOperations({
             <>
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-[22px] border border-white/14 bg-[#374357] p-3">
                 <div className="flex items-center gap-3"><Store size={20} className="text-[#8ee6e2]" /><div><p className="text-[10px] uppercase tracking-[0.12em] text-white/42">Eladó</p><p className="mt-1 text-base">{actor}</p></div></div>
-                <div className="grid grid-cols-[58px_minmax(160px,1fr)_58px_auto] overflow-hidden rounded-2xl border border-white/16 bg-[#273243]">
-                  <button type="button" onClick={() => { const next = shiftIsoDate(summaryDate, -1); setSummaryDate(next); setHandoverNotice(""); void refreshSummaryPage(next); }} className="inline-flex h-14 items-center justify-center border-r border-white/12 hover:bg-white/[0.08]"><ArrowLeft size={22} /></button>
-                  <div className="flex h-14 items-center justify-center px-4 text-base tabular-nums">{formatDate(summaryDate)}</div>
-                  <button type="button" onClick={() => { const next = shiftIsoDate(summaryDate, 1); setSummaryDate(next); setHandoverNotice(""); void refreshSummaryPage(next); }} className="inline-flex h-14 items-center justify-center border-l border-white/12 hover:bg-white/[0.08]"><ArrowRight size={22} /></button>
+                <div className="grid w-full max-w-full grid-cols-[36px_minmax(0,1fr)_36px_auto] overflow-hidden rounded-2xl border border-white/16 bg-[#273243] sm:w-auto sm:grid-cols-[58px_minmax(194px,1fr)_58px_auto]">
+                  <button type="button" aria-label="Előző nap" onClick={() => { const next = shiftIsoDate(summaryDate, -1); setSummaryDate(next); setHandoverNotice(""); void refreshSummaryPage(next); }} className="inline-flex h-14 items-center justify-center border-r border-white/12 hover:bg-white/[0.08]"><ArrowLeft size={22} /></button>
+                  <AllInDatePicker
+                    value={summaryDate}
+                    label="Napi összesítés dátuma"
+                    displayText={formatDate(summaryDate)}
+                    triggerVariant="summary"
+                    allowClear={false}
+                    onChange={(next) => {
+                      if (!next || next === summaryDate) return;
+                      setSummaryDate(next);
+                      setHandoverNotice("");
+                      void refreshSummaryPage(next);
+                    }}
+                  />
+                  <button type="button" aria-label="Következő nap" onClick={() => { const next = shiftIsoDate(summaryDate, 1); setSummaryDate(next); setHandoverNotice(""); void refreshSummaryPage(next); }} className="inline-flex h-14 items-center justify-center border-l border-white/12 hover:bg-white/[0.08]"><ArrowRight size={22} /></button>
                   <button type="button" onClick={() => { const next = todayIso(); setSummaryDate(next); setHandoverNotice(""); void refreshSummaryPage(next); }} className="h-14 border-l border-white/12 px-4 text-sm text-[#d7fffd] hover:bg-[#2a8d8b]/20">Ma</button>
                 </div>
                 <div className="flex flex-wrap items-center justify-end gap-2">
