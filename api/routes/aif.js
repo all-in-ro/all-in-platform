@@ -355,17 +355,13 @@ async function aifReadSettledGrossDiscounts(db, paymentWhere, args) {
 
 // AIF_EXCHANGE_DISCOUNT_REPORT_V1_BEGIN
 // Full detail delta: newly issued discounts minus returned discounts.
-// AIF_EXCHANGE_REPORT_PARITY_V3: the operational turnover policy is distinct:
-// the exchange's booked net difference is already in turnover. Reverse the
-// original discount of a returned ordinary sale/reservation, because it was
-// included in the original sale's reporting. A replacement-line discount is
-// NOT included in this turnover policy, so its later chain return must not
-// reverse it either. Credit-origin returns have their own settlement history.
-// Attribute the reversal to the return event's date and employee, not the
-// original purchase day or employee. Never clamp the total at zero.
-// This is reporting only. Never change the booked exchange difference,
-// settlement amounts, receipt lines, stock or already saved closure snapshots.
-// Separate source rows in multi-return batches are counted exactly once.
+// AIF_EXCHANGE_REPORT_PARITY_V4: preserve the V2 turnover convention for
+// product exchanges, including zero-value exchanges and exchanges with a
+// positive or negative difference. Only a verified pure monetary refund
+// (all returned goods, no replacement goods in the entire return batch,
+// actual outgoing settlement equals returned value) reverses the original
+// ordinary-sale discount. Do not reverse credit or exchange-line discounts.
+// This affects gross and discount only, never payments, stock or snapshots.
 function aifExchangeDiscountReport(rows) {
   const cents = (value) => {
     if (value == null || typeof value === 'boolean' ||
@@ -406,7 +402,8 @@ function aifExchangeDiscountReport(rows) {
     replacement += issuedDiscount;
     const countedSource = !chain && ['sale', 'reservation'].includes(row.source_sale_type)
       && row.source_sale_status === 'completed';
-    const adjustmentCents = countedSource ? -(returnedDiscount ?? 0) : 0;
+    const adjustmentCents = countedSource && row.refund_only === true
+      ? -(returnedDiscount ?? 0) : 0;
     reportAdjustmentCents += adjustmentCents;
     details.push({exchange:row.exchange_number,source:row.source_document || null,
       date:row.report_date || null,actor:row.report_actor || null,
@@ -428,6 +425,7 @@ const AIF_EXCHANGE_DISCOUNT_REPORT_SELECT = `COALESCE(jsonb_agg(jsonb_build_obje
   'report_date',(e.created_at AT TIME ZONE 'Europe/Bucharest')::date::text,
   'report_actor',COALESCE(NULLIF(btrim(e.actor),''),'Ismeretlen'),
   'returned_qty',e.returned_qty,'return_credit',e.return_credit,
+  'refund_only',COALESCE(refund.refund_only,false),
   'original_snapshot',jsonb_build_object('listPrice',e.original_snapshot->'listPrice',
     'sourceKind',e.original_snapshot->'sourceKind'),
   'source_list_price',source_line.list_price,
@@ -448,7 +446,41 @@ const AIF_EXCHANGE_DISCOUNT_REPORT_JOINS = `LEFT JOIN aif_shop_sale_lines source
              'unit_price',el.unit_price,'line_total',el.line_total,'discount',el.raw->'discount')
              ORDER BY el.line_no,el.id),'[]'::jsonb) AS replacement_price_rows
     FROM aif_shop_exchange_lines el WHERE el.exchange_id=e.id
-  ) lines ON true`;
+  ) lines ON true
+  LEFT JOIN LATERAL (
+    SELECT (
+      count(*) > 0
+      AND bool_and(h.status='completed')
+      AND bool_and(COALESCE(h.replacement_total,0)=0 AND NOT EXISTS (
+        SELECT 1 FROM aif_shop_exchange_lines goods WHERE goods.exchange_id=h.id
+      ))
+      AND (
+        NULLIF(e.original_snapshot->>'returnBatchId','') IS NULL
+        OR (
+          count(*) FILTER (WHERE h.original_snapshot->>'returnBatchPrimary'='true')=1
+          AND count(*)::text = max(h.original_snapshot->>'returnBatchCount')
+              FILTER (WHERE h.original_snapshot->>'returnBatchPrimary'='true')
+        )
+      )
+      AND COALESCE(sum(h.return_credit),0)>0
+      AND COALESCE(sum(h.difference),0)=-sum(h.return_credit)
+      AND COALESCE(sum(booked.out_amount),0)=sum(h.return_credit)
+      AND COALESCE(sum(booked.in_amount),0)=0
+    ) AS refund_only
+    FROM aif_shop_exchanges h
+    LEFT JOIN LATERAL (
+      SELECT COALESCE(sum(es.amount) FILTER (WHERE es.direction='out'),0) AS out_amount,
+             COALESCE(sum(es.amount) FILTER (WHERE es.direction='in'),0) AS in_amount
+      FROM aif_shop_exchange_settlements es
+      WHERE es.exchange_id=h.id AND es.location_id=h.location_id
+    ) booked ON true
+    WHERE h.location_id=e.location_id
+      AND h.actor IS NOT DISTINCT FROM e.actor
+      AND (h.id=e.id OR (
+        NULLIF(e.original_snapshot->>'returnBatchId','') IS NOT NULL
+        AND h.original_snapshot->>'returnBatchId'=e.original_snapshot->>'returnBatchId'
+      ))
+  ) refund ON true`;
 // AIF_EXCHANGE_DISCOUNT_REPORT_V1_END
 
 
