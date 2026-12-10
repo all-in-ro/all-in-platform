@@ -88,7 +88,17 @@ const ALLIN_CALENDAR_MODAL_CSS = `
 .aif-shared-date-dialog .rc-footer {display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:15px;padding-top:13px;border-top:1px solid #cbd6df;}
 @media (max-width:380px) { .aif-shared-date-dialog .rc-header{padding:13px 12px;} .aif-shared-date-dialog .rc-body{padding:12px;} .aif-shared-date-dialog .rc-grid{gap:3px;} .aif-shared-date-dialog .rc-day{height:39px;font-size:15px;} .aif-shared-date-dialog .rc-button{padding:0 9px;} }
 `;
-export default function AllInDatePicker({value,onChange,label,disabled=false}:{value:string;onChange:(value:string)=>void;label:string;disabled?:boolean}) {
+type AllInDatePickerProps = {
+  value: string;
+  onChange: (value: string) => void;
+  label: string;
+  disabled?: boolean;
+  // Optional toolbar trigger. Existing vehicle/expense pickers keep their original appearance.
+  triggerVariant?: "field" | "summary";
+  displayText?: string;
+  allowClear?: boolean;
+};
+export default function AllInDatePicker({value,onChange,label,disabled=false,triggerVariant="field",displayText,allowClear=true}:AllInDatePickerProps) {
   const [open,setOpen]=useState(false);
   const triggerRef=useRef<HTMLButtonElement>(null);
   const dialogRef=useRef<HTMLDialogElement>(null);
@@ -99,8 +109,8 @@ export default function AllInDatePicker({value,onChange,label,disabled=false}:{v
   const [view,setView]=useState({year:start.year,month:start.month});
   const [manualDate,setManualDate]=useState(value);
   const [manualError,setManualError]=useState(false);
-  const display=allInCalendarDateParts(value)?`${value.slice(0,4)}. ${value.slice(5,7)}. ${value.slice(8,10)}.`:"Dátum választása";
-  const choose=(iso:string)=>{onChange(iso);setOpen(false);};
+  const display=displayText ?? (allInCalendarDateParts(value)?`${value.slice(0,4)}. ${value.slice(5,7)}. ${value.slice(8,10)}.`:"Dátum választása");
+  const choose=(iso:string)=>{if(!iso&&!allowClear)return;onChange(iso);setOpen(false);};
   const shift=(delta:number)=>setView(old=>{const d=new Date(Date.UTC(old.year,old.month+delta,1,12));return {year:d.getUTCFullYear(),month:d.getUTCMonth()};});
   // Natív modális top layer: a szülő űrlap mögöttes elemei nem kattinthatók és nem fókuszálhatók.
   // Az ESC-et capture fázisban kezeljük, hogy a szülő ablak ne záródjon be.
@@ -123,10 +133,21 @@ export default function AllInDatePicker({value,onChange,label,disabled=false}:{v
   },[open]);
   return <div className="min-w-0">
     <button type="button" ref={triggerRef} disabled={disabled} aria-label={`${label}: ${display}`} aria-haspopup="dialog" aria-expanded={open} aria-controls={open?id:undefined}
-      className="flex h-10 w-full min-w-0 items-center justify-between gap-2 rounded-xl border px-3 text-left text-[13px] font-medium normal-case tracking-normal outline-none transition focus-visible:ring-2 focus-visible:ring-[#7bd7d4]"
-      style={{height:40,backgroundColor:"#3f4959",color:value?"#ffffff":"#d5e0e9",borderColor:"#788899",opacity:disabled ? 0.5 : 1,cursor:disabled?"not-allowed":"pointer"}}
+      title={triggerVariant==="summary"?"Dátum választása – naptár megnyitása":undefined}
+      className={triggerVariant==="summary"
+        ? "flex h-14 w-full min-w-0 items-center justify-center gap-1.5 px-2 text-sm tabular-nums normal-case tracking-normal outline-none transition hover:bg-[#2a8d8b]/20 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#7bd7d4] sm:gap-2 sm:px-3 sm:text-base"
+        : "flex h-10 w-full min-w-0 items-center justify-between gap-2 rounded-xl border px-3 text-left text-[13px] font-medium normal-case tracking-normal outline-none transition focus-visible:ring-2 focus-visible:ring-[#7bd7d4]"}
+      style={triggerVariant==="summary"
+        ? {height:56,color:"#ffffff",opacity:disabled ? 0.5 : 1,cursor:disabled?"not-allowed":"pointer"}
+        : {height:40,backgroundColor:"#3f4959",color:value?"#ffffff":"#d5e0e9",borderColor:"#788899",opacity:disabled ? 0.5 : 1,cursor:disabled?"not-allowed":"pointer"}}
       onClick={()=>{setView({year:start.year,month:start.month});setManualDate(value);setManualError(false);backdropDown.current=false;setOpen(true);}}>
-      <span className="flex min-w-0 items-center gap-2"><CalendarDays size={17} className="shrink-0"/><span className="truncate tabular-nums">{display}</span></span><ChevronDown size={16} className="shrink-0"/>
+      {triggerVariant==="summary" ? <>
+        <CalendarDays size={17} className="shrink-0 text-[#9be9e5]"/>
+        <span className="min-w-0 whitespace-normal leading-tight tabular-nums sm:whitespace-nowrap">{display}</span>
+        <ChevronDown size={14} className="hidden shrink-0 text-[#9be9e5] sm:block"/>
+      </> : <>
+        <span className="flex min-w-0 items-center gap-2"><CalendarDays size={17} className="shrink-0"/><span className="truncate tabular-nums">{display}</span></span><ChevronDown size={16} className="shrink-0"/>
+      </>}
     </button>
     {open&&createPortal(<dialog id={id} ref={dialogRef} className="aif-shared-date-dialog" aria-labelledby={`${id}-title`} aria-modal="true"
       onCancel={event=>{event.preventDefault();setOpen(false);}}
@@ -141,7 +162,7 @@ export default function AllInDatePicker({value,onChange,label,disabled=false}:{v
           <label htmlFor={`${id}-manual`}>Dátum kézi megadása</label><div className="rc-input-row"><input id={`${id}-manual`} aria-invalid={manualError} placeholder="ÉÉÉÉ.HH.NN." value={manualDate} onChange={event=>{setManualDate(event.target.value);setManualError(false);}} maxLength={14}/><button type="submit" className="rc-button rc-primary" aria-label="Beírt dátum alkalmazása"><CheckCircle2 size={17}/> OK</button></div>
           {manualError?<p role="alert" className="rc-error">Adj meg érvényes dátumot (ÉÉÉÉ.HH.NN.).</p>:null}
         </form>
-        <div className="rc-footer"><button type="button" className="rc-button rc-clear" onClick={()=>choose("")}><X size={15}/> Törlés</button><button type="button" className="rc-button" onClick={()=>setOpen(false)}>Mégse</button><button type="button" className="rc-button rc-primary" onClick={()=>choose(today)}><CalendarDays size={17}/> Ma</button></div>
+        <div className="rc-footer">{allowClear?<button type="button" className="rc-button rc-clear" onClick={()=>choose("")}><X size={15}/> Törlés</button>:<span aria-hidden="true" style={{flex:1}}/>}<button type="button" className="rc-button" onClick={()=>setOpen(false)}>Mégse</button><button type="button" className="rc-button rc-primary" onClick={()=>choose(today)}><CalendarDays size={17}/> Ma</button></div>
       </div>
     </dialog>,document.body)}
   </div>;
