@@ -91,6 +91,7 @@ export default function createAifAdminShopOverviewRouter(deps) {
     aifShiftIsoDate, aifMapShopSummary, aifPaymentMethodLabel,
     aifBuildDailyCreditHistory, aifReadSettledGrossDiscounts, readSalesTvaSettings,
     ensureAifSellerTransferSchema,
+    aifExchangeDiscountReport, AIF_EXCHANGE_DISCOUNT_REPORT_SELECT, AIF_EXCHANGE_DISCOUNT_REPORT_JOINS,
   } = deps;
   const router = express.Router();
   let retailBookSchemaPromise = null;
@@ -716,6 +717,12 @@ export default function createAifAdminShopOverviewRouter(deps) {
           WHERE ${where}
             AND source_sale.sale_type <> 'credit'
         ),
+        exchange_report AS (
+          SELECT ${AIF_EXCHANGE_DISCOUNT_REPORT_SELECT}
+          FROM filtered_exchanges e
+          JOIN aif_shop_sales source_sale ON source_sale.id=e.source_sale_id
+          ${AIF_EXCHANGE_DISCOUNT_REPORT_JOINS}
+        ),
         exchange_rows AS (
           SELECT
             e.id,
@@ -795,7 +802,8 @@ export default function createAifAdminShopOverviewRouter(deps) {
           COALESCE(sum(cost_missing_qty),0)::numeric AS cost_missing_qty,
           COALESCE(avg(difference),0)::numeric AS average_basket,
           0::int AS cancelled_sales,
-          0::int AS refunded_sales
+          0::int AS refunded_sales,
+          (SELECT exchange_price_rows FROM exchange_report) AS exchange_price_rows
         FROM exchange_rows
       `;
 
@@ -1956,7 +1964,18 @@ export default function createAifAdminShopOverviewRouter(deps) {
         };
       };
 
-      const currentCombinedRow = combineSummaryRows(summaryResult.rows[0] || {}, exchangeSummaryResult.rows[0] || {});
+      // AIF_EXCHANGE_REPORT_PARITY_V3: use the same return-price projection
+      // as the shop daily/shift endpoints, with the overview's exact filters.
+      // The CTE selects every exchange event once, including multi-return rows.
+      const currentExchangeReport = aifExchangeDiscountReport(exchangeSummaryResult.rows[0]?.exchange_price_rows);
+      const previousExchangeReport = aifExchangeDiscountReport(previousExchangeSummaryResult.rows[0]?.exchange_price_rows);
+      const applyExchangeAdjustment = (row, report) => ({
+        ...row,
+        sales_before_discount: roundSellerMoney(aifNumber(row.sales_before_discount) + report.reportAdjustment),
+        discount_total: roundSellerMoney(aifNumber(row.discount_total) + report.reportAdjustment),
+      });
+      const currentCombinedRow = combineSummaryRows(summaryResult.rows[0] || {},
+        applyExchangeAdjustment(exchangeSummaryResult.rows[0] || {}, currentExchangeReport));
       currentCombinedRow.exchange_revenue = aifNumber(exchangeSummaryResult.rows[0]?.revenue);
       currentCombinedRow.exchange_transactions = aifNumber(exchangeSummaryResult.rows[0]?.transactions);
       // A "Fizetve" érték pénzmozgás, ezért nem az adott napon eladott tételek
@@ -1968,7 +1987,8 @@ export default function createAifAdminShopOverviewRouter(deps) {
         paymentResult.rows.reduce((sum, row) => sum + aifNumber(row.amount), 0)
         + aifNumber(exchangeSummaryResult.rows[0]?.paid_total);
 
-      const previousCombinedRow = combineSummaryRows(previousSummaryResult.rows[0] || {}, previousExchangeSummaryResult.rows[0] || {});
+      const previousCombinedRow = combineSummaryRows(previousSummaryResult.rows[0] || {},
+        applyExchangeAdjustment(previousExchangeSummaryResult.rows[0] || {}, previousExchangeReport));
       previousCombinedRow.exchange_revenue = aifNumber(previousExchangeSummaryResult.rows[0]?.revenue);
       previousCombinedRow.exchange_transactions = aifNumber(previousExchangeSummaryResult.rows[0]?.transactions);
       previousCombinedRow.paid_total =
@@ -1977,6 +1997,11 @@ export default function createAifAdminShopOverviewRouter(deps) {
 
       const summary = mapSummary(currentCombinedRow);
       const previousSummary = mapSummary(previousCombinedRow);
+      for (const [target, report] of [[summary,currentExchangeReport],[previousSummary,previousExchangeReport]]) {
+        target.exchangeDiscountAdjustment = report.reportAdjustment;
+        target.exchangeDiscountDetailDelta = report.delta;
+        target.exchangeDiscountWarningCount = report.warnings.length;
+      }
       // Eladások = új (nem hiteles) tranzakciók a meglévő szabály szerint.
       // Darab = ezek termékei + az időszakban egyszer teljesen rendezett hiteles terméksorok.
       // A mennyiség a teljes, nem a 500 sorra limitált eseménynaplóból származik.
@@ -2165,6 +2190,10 @@ export default function createAifAdminShopOverviewRouter(deps) {
         if (point) point.discountTotal = roundMoney(point.discountTotal + receipt.discount);
       }
 
+      for (const exchange of currentExchangeReport.details) {
+        const point = trendMap.get(exchange.date);
+        if (point) point.discountTotal = roundMoney(point.discountTotal + exchange.reportAdjustment);
+      }
       if(employee){
         const transactionDeltaByDay=new Map();
         for(const t of currentSellerTransfers){
@@ -2272,6 +2301,13 @@ export default function createAifAdminShopOverviewRouter(deps) {
         const key = String(receipt.actor || 'Ismeretlen').toLocaleLowerCase('hu-HU');
         const entry = employeeMap.get(key);
         if (entry) entry.discountTotal = roundMoney(entry.discountTotal + receipt.discount);
+      }
+      for (const exchange of currentExchangeReport.details) {
+        if (!exchange.reportAdjustment) continue;
+        const key = sellerKey(exchange.actor || 'Ismeretlen');
+        const entry = employeeMap.get(key) || {actor:exchange.actor || 'Ismeretlen',revenue:0,transactions:0,itemsSold:0,discountTotal:0,unpaidTotal:0};
+        entry.discountTotal = roundMoney(entry.discountTotal + exchange.reportAdjustment);
+        employeeMap.set(key, entry);
       }
       for (const sale of currentCreditHistory.sales) {
         const actorName = String(sale.actor || 'Ismeretlen');
