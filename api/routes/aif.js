@@ -354,7 +354,15 @@ async function aifReadSettledGrossDiscounts(db, paymentWhere, args) {
 // AIF_SETTLED_GROSS_DISCOUNT_END_20261022
 
 // AIF_EXCHANGE_DISCOUNT_REPORT_V1_BEGIN
-// Signed discount change: newly issued discounts minus returned discounts.
+// Full detail delta: newly issued discounts minus returned discounts.
+// AIF_EXCHANGE_REPORT_PARITY_V3: the operational turnover policy is distinct:
+// the exchange's booked net difference is already in turnover. Reverse the
+// original discount of a returned ordinary sale/reservation, because it was
+// included in the original sale's reporting. A replacement-line discount is
+// NOT included in this turnover policy, so its later chain return must not
+// reverse it either. Credit-origin returns have their own settlement history.
+// Attribute the reversal to the return event's date and employee, not the
+// original purchase day or employee. Never clamp the total at zero.
 // This is reporting only. Never change the booked exchange difference,
 // settlement amounts, receipt lines, stock or already saved closure snapshots.
 // Separate source rows in multi-return batches are counted exactly once.
@@ -376,7 +384,7 @@ function aifExchangeDiscountReport(rows) {
     if (p === null || q === null || n === null || !Number.isSafeInteger(p*q) || p*q < n) return null;
     return p*q - n;
   };
-  let returned = 0, replacement = 0;
+  let returned = 0, replacement = 0, reportAdjustmentCents = 0;
   const warnings = [], details = [];
   for (const row of Array.isArray(rows) ? rows : []) {
     const snapshot = row.original_snapshot || {};
@@ -396,12 +404,19 @@ function aifExchangeDiscountReport(rows) {
     }
     returned += returnedDiscount ?? 0;
     replacement += issuedDiscount;
+    const countedSource = !chain && ['sale', 'reservation'].includes(row.source_sale_type)
+      && row.source_sale_status === 'completed';
+    const adjustmentCents = countedSource ? -(returnedDiscount ?? 0) : 0;
+    reportAdjustmentCents += adjustmentCents;
     details.push({exchange:row.exchange_number,source:row.source_document || null,
+      date:row.report_date || null,actor:row.report_actor || null,
+      reportAdjustment:adjustmentCents / 100,
       returnCredit:row.return_credit,returnedQty:row.returned_qty,
       sourceListPrice:sourcePrice ?? null,returnDiscount:(returnedDiscount ?? 0)/100,
       replacementDiscount:issuedDiscount/100,delta:(issuedDiscount-(returnedDiscount ?? 0))/100});
   }
-  return {delta:(replacement-returned)/100,returned:returned/100,replacement:replacement/100,warnings,details};
+  return {delta:(replacement-returned)/100,returned:returned/100,replacement:replacement/100,
+    reportAdjustment:reportAdjustmentCents/100,warnings,details};
 }
 
 // Same historic projection for daily and shift reporting. Optional chain FK
@@ -409,6 +424,9 @@ function aifExchangeDiscountReport(rows) {
 const AIF_EXCHANGE_DISCOUNT_REPORT_SELECT = `COALESCE(jsonb_agg(jsonb_build_object(
   'exchange_number',e.exchange_number,
   'source_document',COALESCE(source_parent.exchange_number,source_sale.sale_number),
+  'source_sale_type',source_sale.sale_type,'source_sale_status',source_sale.status,
+  'report_date',(e.created_at AT TIME ZONE 'Europe/Bucharest')::date::text,
+  'report_actor',COALESCE(NULLIF(btrim(e.actor),''),'Ismeretlen'),
   'returned_qty',e.returned_qty,'return_credit',e.return_credit,
   'original_snapshot',jsonb_build_object('listPrice',e.original_snapshot->'listPrice',
     'sourceKind',e.original_snapshot->'sourceKind'),
@@ -28167,14 +28185,13 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     // Ez egy kizarolag SELECT-alapu kimutatas: NEM hoz letre uj eladast,
     // keszletcsokkenest, es NEM irja at a regi hiteles bizonylatot.
     const exchangeDiscountReport = aifExchangeDiscountReport(exchangeRow.exchange_price_rows);
-    // AIF_EXCHANGE_REPORT_PARITY_V2: a főnöki kimutatás szerint a csere
-    // csak a tényleges különbözettel növeli/csökkenti a forgalmat.
-    // A csere termékkedvezménye a bizonylat részlete marad, nem adódik
-    // még egyszer a napi/műszakos bruttóhoz vagy kedvezményhez.
+    // AIF_EXCHANGE_REPORT_PARITY_V3: apply the shared signed report adjustment
+    // to gross AND discount, never to payments, cash or stock.
     const salesOnlyBeforeDiscount = aifRoundMoney(
       aifNumber(row.sales_before_discount) + aifNumber(exchangeRow.sales_before_discount)
+      + exchangeDiscountReport.reportAdjustment
     );
-    const salesOnlyDiscountTotal = aifRoundMoney(aifNumber(row.discount_total));
+    const salesOnlyDiscountTotal = aifRoundMoney(aifNumber(row.discount_total) + exchangeDiscountReport.reportAdjustment);
     const customerPaymentTotal = aifRoundMoney(Object.values(payments).reduce(
       (sum, payment) => sum + aifNumber(payment.customerPaymentAmount), 0
     ));
@@ -28235,7 +28252,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       settlementDiscountTotal: settledDiscounts.total,
       grossCollectedTotal: aifRoundMoney(grossCollectedTotal+transferGross),
       collectedDiscountTotal: aifRoundMoney(collectedDiscountTotal+transferDiscount),
-      exchangeDiscountAdjustment: 0,
+      exchangeDiscountAdjustment: exchangeDiscountReport.reportAdjustment,
       exchangeDiscountDetailDelta: exchangeDiscountReport.delta,
       exchangeDiscountWarningCount: exchangeDiscountReport.warnings.length,
       collectedTotal,
@@ -37459,12 +37476,13 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
             = lower(regexp_replace(btrim($3), '[[:space:]]+', ' ', 'g'))`;
       const settledDiscounts = await aifReadSettledGrossDiscounts(pool, paymentDiscountWhere, baseArgs);
       const exchangeDiscountReport = aifExchangeDiscountReport(exchangeSummary.exchange_price_rows);
-      // AIF_EXCHANGE_REPORT_PARITY_V2: ugyanaz a szabály, mint a főnöki
-      // nézetben és a műszakösszesítőben. A csere különbözete szerepel,
-      // a csere termékkedvezménye külön diagnosztikai adat, nem napi pótlék.
+      // AIF_EXCHANGE_REPORT_PARITY_V3: same signed correction as the shift
+      // and admin overview. The detailed replacement discount is not a surcharge.
       const originalSalesGross = aifRoundMoney(
-        aifNumber(saleSummary.sales_before_discount) + aifNumber(exchangeSummary.sales_before_discount)+transferGross);
-      const originalSalesDiscount = aifRoundMoney(aifNumber(saleSummary.discount_total)+transferDiscount);
+        aifNumber(saleSummary.sales_before_discount) + aifNumber(exchangeSummary.sales_before_discount)+transferGross
+        + exchangeDiscountReport.reportAdjustment);
+      const originalSalesDiscount = aifRoundMoney(aifNumber(saleSummary.discount_total)+transferDiscount
+        + exchangeDiscountReport.reportAdjustment);
       const grossCollectedTotal = aifRoundMoney(
         originalSalesGross + customerPaymentTotal + settledDiscounts.total);
       const collectedDiscountTotal = aifRoundMoney(originalSalesDiscount + settledDiscounts.total);
@@ -37495,7 +37513,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           // A regi, eladas-kori szamokat kifejezett salesOnly mezokben tartjuk.
           grossCollectedTotal,
           collectedDiscountTotal,
-          exchangeDiscountAdjustment: 0,
+          exchangeDiscountAdjustment: exchangeDiscountReport.reportAdjustment,
           exchangeDiscountDetailDelta: exchangeDiscountReport.delta,
           exchangeDiscountWarningCount: exchangeDiscountReport.warnings.length,
           settlementDiscountTotal: settledDiscounts.total,
@@ -38564,6 +38582,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     aifPaymentMethodLabel,
     aifBuildDailyCreditHistory, // SAME audited day-end reconstruction as shop's Daily Summary
     aifReadSettledGrossDiscounts, // SAME historic settlement-discount lookup as the shop screen
+    aifExchangeDiscountReport, AIF_EXCHANGE_DISCOUNT_REPORT_SELECT, AIF_EXCHANGE_DISCOUNT_REPORT_JOINS,
+    // One exchange reporting policy for the seller and admin views.
     ensureAifSellerTransferSchema,
     readSalesTvaSettings,
   }));
