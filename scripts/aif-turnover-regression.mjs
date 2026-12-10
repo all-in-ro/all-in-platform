@@ -12,7 +12,7 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const src=fs.readFileSync(path.join(root,'api/routes/aif.js'),'utf8');
 const admin=fs.readFileSync(path.join(root,'api/routes/aif/adminShopOverview.js'),'utf8');
 const sha=s=>crypto.createHash('sha256').update(s).digest('hex');
-const actor='Grunesz Monika';
+let actor='Grunesz Monika';
 const location={id:'demo',code:'main_warehouse',name:'Csikszereda'};
 const part=(a,b)=>{const i=src.indexOf(a), j=src.indexOf(b,i+a.length);if(i<0||j<=i)throw new Error('Missing source anchor: '+a);return src.slice(i,j);};
 const code=[
@@ -58,12 +58,18 @@ function makeHarness(db,loc,{cashCardSql=()=> 'NULL::jsonb',creditJoins=()=> '/*
 }
 const mk=(id,credit,price,qty,lines=[],extra={})=>({exchange_number:id,source_sale_type:'sale',source_sale_status:'completed',report_date:'2026-12-04',report_actor:actor,returned_qty:qty,return_credit:credit,original_snapshot:{listPrice:price},replacement_lines:lines,...extra});
 const line=(price,net,qty=1)=>({quantity:qty,unit_price:net/qty,line_total:net,discount:{listPrice:price}});
-const d4=mk('VC/CIUC/2026/000050',142.5,75,2);
+const d4=mk('VC/CIUC/2026/000050',142.5,75,2,[],{refund_only:true});
 const d9=mk('VC/CIUC/2026/000056',199.5,199.5,1,[line(775,736.25)],{report_date:'2026-12-09'});
+const d5a=mk('VC/CIUC/2026/000051',246.52,259.5,1,[line(259.5,249.5)],{report_date:'2026-12-05',refund_only:false});
+const d5b=mk('VC/CIUC/2026/000052',550.52,579.5,1,[line(649.5,649.5)],{report_date:'2026-12-05',refund_only:false});
 const cases={
  '2026-12-04':{saleGross:6059.5,saleDisc:327.72,salesNet:5731.78,exNet:-142.5,settled:0,settledDisc:0,cash:1976.24,card:3755.54,rows:[mk('049',269.5,269.5,1,[line(269.5,269.5)]),d4],gross:5909.5,discount:320.22,net:5589.28,adjust:-7.5,transactions:21,items:36,credit:109.5},
  '2026-12-09':{saleGross:822.5,saleDisc:110.95,salesNet:711.55,exNet:536.75,settled:350.56,settledDisc:18.44,cash:711.55,card:0,rows:[mk('054',369.5,369.5,1,[],{report_date:'2026-12-09'}),mk('055',139.5,139.5,1,[],{report_date:'2026-12-09'}),d9],gross:1728.25,discount:129.39,net:1598.86,adjust:0,transactions:8,items:6,credit:1638.5}
 };
+// December 5: restore the V2 discount convention. The recorded cash+card
+// total is 3721.20; the handwritten net and gross are both 2.98 lower.
+// This is not a permission to rewrite the recorded payment.
+cases['2026-12-05']={saleGross:3670,saleDisc:50.76,salesNet:3619.24,exNet:101.96,settled:0,settledDisc:0,cash:1439.74,card:2179.50,rows:[d5a,d5b],gross:3771.96,discount:50.76,net:3721.20,adjust:0,transactions:19,items:26,credit:0};
 const blank={saleGross:0,saleDisc:0,salesNet:0,exNet:0,settled:0,settledDisc:0,cash:0,card:0,rows:[],gross:0,discount:0,net:0,adjust:0,transactions:0,items:0,credit:0};
 function fixtureDb(fixtures=cases){return {query:async(sql,args=[])=>{
  const s=sql.replace(/\s+/g,' '), day=localDay(args[1]), f=fixtures[day]||blank;
@@ -114,14 +120,25 @@ const mock=makeHarness(dbMock,location);
 const report=mock.report;
 const checks=[
  [[],0,0],[[d4],-7.5,-7.5],[[d9],0,38.75],[[d4,d9],-7.5,31.25],
- [[mk('both',90,100,1,[line(150,120)])],-10,20],
- [[mk('chain',90,100,1,[],{source_exchange_line_id:'old',chain_discount:{listPrice:100}})],0,-10],
- [[mk('chain legacy',90,100,1,[],{original_snapshot:{sourceKind:'exchange_line'},chain_unit_price:90})],0,0],
- [[mk('credit',90,100,1,[],{source_sale_type:'credit'})],0,-10],
- [[mk('reservation',90,100,1,[],{source_sale_type:'reservation'})],-10,-10],
- [[mk('cancelled',90,100,1,[],{source_sale_status:'cancelled'})],0,-10],
- [[mk('part1',71.25,75,1),mk('part2',71.25,75,1)],-7.5,-7.5],
- [[mk('zero refund',0,10,1)],-10,-10],[[mk('no discount',75,75,1)],0,0]
+ [[d5a,d5b],0,-31.96],
+ [[mk('both',90,100,1,[line(150,120)])],0,20],
+ [[mk('chain',90,100,1,[],{source_exchange_line_id:'old',chain_discount:{listPrice:100},refund_only:true})],0,-10],
+ [[mk('chain legacy',90,100,1,[],{original_snapshot:{sourceKind:'exchange_line'},chain_unit_price:90,refund_only:true})],0,0],
+ [[mk('credit',90,100,1,[],{source_sale_type:'credit',refund_only:true})],0,-10],
+ [[mk('reservation',90,100,1,[],{source_sale_type:'reservation',refund_only:true})],-10,-10],
+ [[mk('cancelled',90,100,1,[],{source_sale_status:'cancelled',refund_only:true})],0,-10],
+ [[mk('part1',71.25,75,1,[],{refund_only:true}),mk('part2',71.25,75,1,[],{refund_only:true})],-7.5,-7.5],
+ [[mk('zero refund',0,10,1)],0,-10],[[mk('no discount',75,75,1,[],{refund_only:true})],0,0],
+ // Actual audited older exchange discounts (not pure cash refunds).
+ [[mk('000028',90.25,95,1)],0,-4.75],
+ [[mk('000027',94.53,99.5,1,[line(169.25,169.25)])],0,-4.97],
+ [[mk('000032',95.53,99.5,1,[line(99.5,95.53)])],0,0],
+ [[mk('000035',96.05,99.5,1,[line(110,110)])],0,-3.45],
+ [[mk('000041',189.53,199.5,1,[line(135,270,2)])],0,-9.97],
+ [[mk('000048',213.75,225,1,[line(259.5,259.5)])],0,-11.25],
+ [[mk('KEZDI-000061',679.25,715,1)],0,-35.75],
+ // No replacement on a secondary row does not establish a pure refund.
+ [[mk('secondary',90,100,1,[],{refund_only:false})],0,-10],
 ];
 for(const [rows,want,detail] of checks){const r=report(rows);moneyEq(r.reportAdjustment,want,'report adjustment');moneyEq(r.delta,detail,'full detail stays intact');eq(r.warnings.length,0,'valid pricing');}
 const invalid=report([mk('bad',100,75,1)]);eq(invalid.reportAdjustment,0,'invalid source no estimate');eq(invalid.warnings.length,1,'invalid source flagged');
@@ -152,23 +169,28 @@ if(process.argv.includes('--live')){
   const loc=(await db.query("SELECT id,code,name FROM aif_locations WHERE code='main_warehouse'")).rows;assert.equal(loc.length,1,'Location');
   const h=makeHarness(db,loc[0],{cashCardSql,creditJoins});h.db=db;h.locId=loc[0].id;
   const failures=[];
-  for(const [date,f] of Object.entries(cases)){
-   try{await verify(h,date,f,{live:true});}catch(error){failures.push(date+': '+error.message);console.error(failures.at(-1));}
+  // One aggregate query per shop: review every historic exchange, without
+  // re-running every daily report. The live SQL classifies whole refund batches.
+  const physical=(await db.query(`SELECT id,code FROM aif_locations
+    WHERE code IN ('main_warehouse','magazin_targu_secuiesc') ORDER BY code`)).rows;
+  for(const shop of physical){
+    const result=await db.query(`SELECT count(*)::int AS events, ${h.select}
+      FROM aif_shop_exchanges e JOIN aif_shop_sales source_sale ON source_sale.id=e.source_sale_id
+      ${h.joins}
+      WHERE e.location_id=$1 AND e.status='completed'`,[shop.id]);
+    const r=h.report(result.rows[0].exchange_price_rows);
+    console.log('EXCHANGE IMPACT:',shop.code,'events:',result.rows[0].events,'warnings:',r.warnings.length);
+    console.table(r.details.filter(d=>d.reportAdjustment!==0).map(d=>({date:d.date,actor:d.actor,exchange:d.exchange,adjustment:d.reportAdjustment})));
+    const expected=shop.code==='main_warehouse'?'VC/CIUC/2026/000050':null;
+    if(expected){const known=r.details.find(d=>d.exchange===expected);
+      if(!known||round(known.reportAdjustment)!==-7.5)failures.push('Known cash refund missing: '+expected);}
+    for(const d of r.details.filter(d=>d.replacementDiscount>0)){
+      if(d.reportAdjustment!==0)failures.push('Unexpected exchange adjustment: '+d.exchange);
+    }
   }
-  console.log('===== 2026-12-04 payment ledger (no customer data) =====');
-  console.table((await db.query(`SELECT s.sale_number, p.method, p.amount, s.actor AS sale_actor, p.actor AS payment_actor,
-    to_char(p.paid_at AT TIME ZONE 'Europe/Bucharest','HH24:MI:SS') AS time
-    FROM aif_shop_sale_payments p JOIN aif_shop_sales s ON s.id=p.sale_id
-    WHERE s.location_id=$1 AND s.status='completed' AND p.method IN ('cash','card')
-    AND (p.paid_at AT TIME ZONE 'Europe/Bucharest')::date='2026-12-04'::date
-    AND (lower(btrim(p.actor))=lower($2) OR lower(btrim(s.actor))=lower($2)) ORDER BY p.paid_at,p.id`,[loc[0].id,actor])).rows);
-  console.log('===== Accepted reporting transfers =====');
-  console.table((await db.query(`SELECT s.sale_number,t.from_actor,t.to_actor,t.payment_actor,t.transfer_kind,t.payment_method,t.net_total
-    FROM aif_shop_seller_transfers t JOIN aif_shop_sales s ON s.id=t.sale_id
-    WHERE t.location_id=$1 AND t.status='accepted' AND (t.sold_at AT TIME ZONE 'Europe/Bucharest')::date='2026-12-04'::date
-      AND (lower(btrim(t.from_actor))=lower($2) OR lower(btrim(t.to_actor))=lower($2) OR lower(btrim(t.payment_actor))=lower($2))`,[loc[0].id,actor])).rows);
-  console.log('===== Deployed export SHA256 (no source or secrets) =====');
-  for(const p of ['api/routes/aif/shopDailyAuditPdf.js','api/routes/aif/shopDailyAuditExcel.js']){const full=path.join(root,p);if(fs.existsSync(full))console.log(p,sha(fs.readFileSync(full)));else console.log(p,'missing');}
+  for(const [date,f] of Object.entries(cases)){
+   try{actor=date==='2026-12-05'?'Kopacz Melinda':'Grunesz Monika';await verify(h,date,f,{live:true});}catch(error){failures.push(date+': '+error.message);console.error(failures.at(-1));}
+  }
   if(failures.length){console.error('LIVE REGRESSION CHECK FAILED:',failures);process.exitCode=1;}
   else console.log('LIVE READ ONLY OK');
  }finally{await client.query('ROLLBACK').catch(()=>{});await client.end();}
