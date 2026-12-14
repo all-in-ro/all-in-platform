@@ -33335,11 +33335,11 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       ];
       if (search) {
         const aliasTargetId = await aifResolveActiveBarcodeAliasVariantId(pool, search);
-        args.push(search, `%${search}%`, aliasTargetId);
-        const pattern = '$3';
+        args.push(`%${search}%`, aliasTargetId);
+        const pattern = '$2';
         where.push(`(
           COALESCE(v.barcode,'') ILIKE ${pattern}
-          OR v.id=$4::uuid
+          OR v.id=$3::uuid
           OR COALESCE(v.internal_sku,'') ILIKE ${pattern}
           OR COALESCE(m.title_ro,'') ILIKE ${pattern}
           OR COALESCE(m.shopify_title,'') ILIKE ${pattern}
