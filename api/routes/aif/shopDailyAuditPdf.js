@@ -1,4 +1,5 @@
 import express from 'express';
+import { issuedPrices, returnedPrices, exchangeAuditTotals } from './exchangeAudit.js';
 import { aifReadCashCardPayment } from './cashCardPayment.js';
 import PDFDocument from 'pdfkit';
 import fs from 'node:fs';
@@ -185,7 +186,9 @@ export function aifAuditExchangeDetails(rows) {
   }
   return [...groups.values()].map(members => {
     const primary = members.find(r => r.original_snapshot?.returnBatchPrimary === true) || members[0];
+    const totals = exchangeAuditTotals(members);
     const returned = members.map(r => {
+      const price = returnedPrices(r);
       const snap = r.original_snapshot || {}, product = snap.product || {}, fallback = r.source_line || {};
       return {
         product_title: product.title || fallback.product_title || 'Ismeretlen termék',
@@ -194,18 +197,18 @@ export function aifAuditExchangeDetails(rows) {
         color_name: product.colorName || fallback.color_name,
         size: product.size || fallback.size,
         quantity: moneyNumber(r.returned_qty), unit_price: moneyNumber(r.return_unit_credit),
-        list_price: moneyNumber(snap.listPrice ?? fallback.list_price ?? r.return_unit_credit),
+        list_price: price.listPrice, discount_percent: price.discountPercent, discount: price.discount,
         line_total: moneyNumber(r.return_credit),
       };
     });
-    const replacement = (primary.replacement_lines || []).map(line => ({
-      ...line, list_price: moneyNumber(line.raw?.discount?.listPrice ?? line.unit_price),
-      quantity: moneyNumber(line.quantity), unit_price: moneyNumber(line.unit_price), line_total: moneyNumber(line.line_total),
-    }));
-    const expected = Number(primary.original_snapshot?.returnBatchCount || 1);
+    const replacement = (primary.replacement_lines || []).map(line => {
+      const price = issuedPrices(line);
+      return { ...line, list_price: price.listPrice, discount_percent: price.discountPercent, discount: price.discount,
+        quantity: moneyNumber(line.quantity), unit_price: moneyNumber(line.unit_price), line_total: moneyNumber(line.line_total) };
+    });
     return {id:String(primary.id), number:primary.exchange_number, at:primary.created_at,
       actor:primary.actor, customer:primary.customer_name || '', returned, replacement,
-      incomplete:expected !== members.length,
+      ...totals, sourceNumber: primary.original_snapshot?.parentExchangeNumber || primary.original_snapshot?.saleNumber || primary.source_number,
       returnCredit:totalOf(returned,'line_total'), replacementTotal:moneyNumber(primary.replacement_total),
       difference:moneyNumber(primary.difference), settlementAmount:moneyNumber(primary.settlement_amount),
       settlementDirection:primary.settlement_direction, settlementMethod:primary.settlement_method,
@@ -312,9 +315,12 @@ export function writeShopDailyAuditPdf(doc, report) {
       }
       if (k%2===0)doc.rect(margin,y,contentWidth,rh).fill(palette.light);
       doc.font(F).fontSize(fontSize).fillColor(palette.ink);
-      row.forEach((value,i)=>paragraph(value,positions[i]+5,y+5,widths[i]-10,{
-        align:numeric.has(i)?'right':'left'
-      }));
+      row.forEach((value,i)=>{
+        const highlight = i === sums?.rateColumn && value !== '0%';
+        if (highlight) doc.font(B).fillColor('#086C67');
+        paragraph(value,positions[i]+5,y+5,widths[i]-10,{align:numeric.has(i)?'right':'left'});
+        if (highlight) doc.font(F).fillColor(palette.ink);
+      });
       doc.moveTo(margin,y+rh).lineTo(W-margin,y+rh).strokeColor(palette.line).lineWidth(0.4).stroke();
       y += rh;
     }
@@ -457,21 +463,25 @@ export function writeShopDailyAuditPdf(doc, report) {
         ...exchange.returned.map(line => ({...line, direction:'Visszahozott'})),
         ...exchange.replacement.map(line => ({...line, direction:'Elvitt'})),
       ];
-      sectionTable(`Csere részletei · ${bucharest(exchange.at,'time')} · ${exchange.number}`,
-        ['Irány','Termék / azonosítók','Db','Rendes egységár','Kedvezmény','Elszámolt egységár','Érték (RON)'],
+      const document = exchange.sourceNumber ? ` · Eredeti bizonylat ${exchange.sourceNumber}` : '';
+      const type = exchange.replacement.length ? 'Csere' : 'Visszáru';
+      sectionTable(`${type} részletei · ${bucharest(exchange.at,'time')} · ${exchange.number}${document}`,
+        ['Irány','Termék / azonosítók','Db','Listaár / db','Kedvezmény %','Kedvezmény (RON)','Elszámolt ár / db','Érték (RON)'],
         rows.map(r=>[r.direction,productText(r),qty(r.quantity),fmt(r.list_price),
-          fmt(moneyNumber((r.list_price-r.unit_price)*r.quantity)),fmt(r.unit_price),fmt(r.line_total)]),
-        [75,300,36,90,90,100,90],
-        {numeric:[2,3,4,5,6],keepAfter:24 + (exchange.customer?16:0) + (exchange.settlementAmount>0.005?16:0) + (exchange.voucherRestored>0.005?16:0) + (exchange.incomplete?16:0),cells:[[1,'Visszahozott érték'],[3,fmt(exchange.returnCredit)],
-          [5,'Elvitt érték'],[6,fmt(exchange.replacementTotal)]]});
+          `${qty(r.discount_percent)}%`,fmt(r.discount),fmt(r.unit_price),fmt(r.line_total)]),
+        [73,249,31,76,73,97,96,86],
+        {numeric:[2,3,4,5,6,7],rateColumn:4,keepAfter:30 + (exchange.customer?16:0) + (exchange.settlementAmount>0.005?16:0) + (exchange.voucherRestored>0.005?16:0) + (exchange.incomplete?16:0) + (exchange.mismatch?16:0),
+          cells:[[1,'Visszahozott érték'],[3,fmt(exchange.returnCredit)],[6,'Elvitt érték'],[7,fmt(exchange.replacementTotal)]]});
       if (exchange.customer) infoLine('Kliens',exchange.customer);
       infoLine('Különbözet',exchange.difference>0.005
-        ? `Vevő ráfizetése: ${amount(exchange.difference)}`
-        : exchange.difference < -0.005 ? `Vevő javára: ${amount(-exchange.difference)}` : 'Értékazonos csere: 0,00 RON');
+        ? `A vevő ráfizetése ${amount(exchange.difference)}`
+        : exchange.difference < -0.005 ? `A vevő javára ${amount(-exchange.difference)}`
+        : exchange.mismatch || exchange.incomplete ? '0,00 RON' : 'Értékazonos csere · 0,00 RON · Nincs pénzmozgás.');
       if (exchange.settlementAmount>0.005) infoLine(
         exchange.settlementDirection==='out'?'Vevőnek visszafizetve':'Vevőtől átvéve',
         `${amount(exchange.settlementAmount)} • ${receiptMethod(exchange.settlementMethod)}`);
       if (exchange.voucherRestored>0.005) infoLine('Utalványra visszaírva',amount(exchange.voucherRestored));
+      if (exchange.mismatch) infoLine('Ellenőrzés szükséges','A termékek értéke és a könyvelt pénzmozgás eltér.');
       if (exchange.incomplete) infoLine('Ellenőrzés szükséges','A csere összetartozó visszáru-tételei hiányosak.');
       y += 6;
     }
@@ -661,7 +671,13 @@ export function writeShopDailySummaryPdf(doc, report) {
   put(report.period?'Időszaki pénzügyi összefoglaló':'Napi pénzügyi összefoglaló',M,y,CW,{lineBreak:false});y+=27;
   cards([['1. Bruttó',`${money(a.gross)} RON`],[report.period?'2. Időszaki pénzbevétel':'2. Napi pénzbevétel',`${money(a.received)} RON`],
     ['3. Készpénz',`${money(a.cash)} RON`],['4. Bankkártya',`${money(a.card)} RON`]]);
-   if(a.voucherIssued || a.voucherRedeemed || a.voucherRestored){
+  const exchanges = report.sections.flatMap(s => s.exchanges || []);
+  if (exchanges.length) {
+    const net = totalOf(exchanges, 'difference');
+    line(`Csere és visszáru (${exchanges.length} bizonylat)`,
+      `Vissza ${money(totalOf(exchanges,'returnCredit'))} · Elvitt ${money(totalOf(exchanges,'replacementTotal'))} · Különbözet ${money(net)} RON`,true);
+  }
+  if(a.voucherIssued || a.voucherRedeemed || a.voucherRestored){
      line('Ajándékutalvány eladás · pénz érkezett',`${money(a.voucherIssued)} RON`,true);
      line('Ajándékutalvány beváltás · nem új pénz',`${money(a.voucherRedeemed)} RON`);
      line('Utalvány visszaírás · nem új pénz',`${money(a.voucherRestored)} RON`);
@@ -790,11 +806,12 @@ function buildTotals(employee) {
   const netNew=totalOf(regular,'line_total');
   const settledNet=totalOf(employee.settlements,'amount');
   const settledGross=totalOf(employee.settlements,'gross');
-  const discounts=moneyNumber(grossNew-netNew + settledGross-settledNet);
+  const adjustments = employee.exchanges || [];
+  const discounts=moneyNumber(grossNew-netNew + settledGross-settledNet + totalOf(adjustments,'discountAdjustment'));
   return {
     newSales:netNew,creditReceived:settledNet,
     received:totalOf(payments.filter(p=>p.method!=='voucher'),'amount'),
-    gross:moneyNumber(grossNew+settledGross),discount:discounts,
+    gross:moneyNumber(grossNew+settledGross+totalOf(adjustments,'grossAdjustment')),discount:discounts,
     creditIssued:totalOf(employee.credits,'net_total'),
     cash:totalOf(payments.filter(p=>p.method==='cash'),'amount'),
     card:totalOf(payments.filter(p=>p.method==='card'),'amount'),
@@ -857,7 +874,7 @@ async function readProductNotes(client,locationId,date){
 
 export async function loadShopDailyAudit({client,location,date,employee=null,handoverId=null,loadCreditHistory,scope='mine'}){
   const id=location.id;
-  const [original,receiptLines,customerReceipts,normalReceipts,exchangePayments,handovers,closings,dailyNotes,cashMoves,saleEvents,saleNotes,returnEvents]=await Promise.all([
+  const [original,receiptLines,customerReceipts,normalReceipts,exchangePayments,handovers,closings,dailyNotes,cashMoves,saleEvents,saleNotes]=await Promise.all([
     client.query(`SELECT s.id AS sale_id,s.sale_number,s.sold_at,s.actor,s.customer_name,s.customer_phone,s.sale_type,s.status,s.note AS sale_note,
       sl.id AS line_id,sl.product_title,sl.brand_name,
       COALESCE(NULLIF(btrim(stock_code.supplier_product_code),''),NULLIF(btrim(v.attributes->>'legacyProductCode'),''),NULLIF(btrim(v.internal_sku),''),NULLIF(btrim(sl.product_code),'')) AS product_code,
@@ -928,38 +945,22 @@ export async function loadShopDailyAudit({client,location,date,employee=null,han
     client.query(`SELECT s.sale_number,s.sold_at,s.actor,s.note FROM aif_shop_sales s
       WHERE s.location_id=$1 AND (s.sold_at AT TIME ZONE 'Europe/Bucharest')::date=$2::date
       AND NULLIF(btrim(COALESCE(s.note,'')),'') IS NOT NULL ORDER BY s.sold_at`,[id,date]),
-    client.query(`SELECT e.id,e.exchange_number,e.actor,e.created_at,e.returned_qty,e.return_credit,e.original_snapshot,
-      s.sale_number,s.customer_name,sl.product_title,sl.brand_name,
-      COALESCE(NULLIF(btrim(stock_code.supplier_product_code),''),NULLIF(btrim(v.attributes->>'legacyProductCode'),''),NULLIF(btrim(v.internal_sku),''),NULLIF(btrim(sl.product_code),'')) AS product_code,
-      COALESCE(NULLIF(sl.barcode,''),NULLIF(v.barcode,'')) AS barcode,
-      COALESCE(NULLIF(sl.color_name,''),NULLIF(v.color_name,'')) AS color_name,
-      sl.size, NULLIF(v.sn_cod,'') AS sn_cod
-      FROM aif_shop_exchanges e JOIN aif_shop_sales s ON s.id=e.source_sale_id
-      JOIN aif_shop_sale_lines sl ON sl.id=e.source_sale_line_id
-      LEFT JOIN aif_product_variants v ON v.id=sl.variant_id
-      LEFT JOIN LATERAL (
-        SELECT sc.supplier_product_code
-        FROM aif_variant_supplier_codes sc
-        WHERE sc.variant_id=v.id AND NULLIF(btrim(sc.supplier_product_code),'') IS NOT NULL
-        ORDER BY COALESCE(sc.is_active,true) DESC,
-          sc.updated_at DESC NULLS LAST, sc.created_at DESC NULLS LAST, sc.id::text DESC
-        LIMIT 1
-      ) stock_code ON true
-      WHERE e.location_id=$1 AND e.status='completed'
-      AND (e.created_at AT TIME ZONE 'Europe/Bucharest')::date=$2::date ORDER BY e.created_at`,[id,date]),
   ]);
   // Immutable exchange headers and item snapshots, including zero-difference exchanges.
-  const exchangeDetails = await client.query(`SELECT e.*, to_jsonb(sl) AS source_line,
+  const exchangeDetails = await client.query(`SELECT e.*, COALESCE(to_jsonb(sl),to_jsonb(prev)) AS source_line,
+      s.sale_number AS source_number, s.sale_type AS source_sale_type, s.status AS source_sale_status,
       COALESCE(repl.lines,'[]'::jsonb) AS replacement_lines
     FROM aif_shop_exchanges e
+    JOIN aif_shop_sales s ON s.id=e.source_sale_id
     LEFT JOIN aif_shop_sale_lines sl ON sl.id=e.source_sale_line_id
+    LEFT JOIN aif_shop_exchange_lines prev ON prev.id=NULLIF(to_jsonb(e)->>'source_exchange_line_id','')::uuid
     LEFT JOIN LATERAL (
       SELECT jsonb_agg(to_jsonb(el) ORDER BY el.line_no, el.id) AS lines
       FROM aif_shop_exchange_lines el WHERE el.exchange_id=e.id
     ) repl ON true
     WHERE e.location_id=$1 AND e.status='completed'
       AND (e.created_at AT TIME ZONE 'Europe/Bucharest')::date=$2::date
-    ORDER BY e.created_at,e.id`,[id,date]);
+    ORDER BY e.created_at,COALESCE(sl.line_no,prev.line_no),e.id`,[id,date]);
   // Az utalvany eladasa onallo penznaplo (nincs termeksor), a bevaltas
   // ellenorzott tender a normal ruhaeladasban. Mindketto AZNAPI esemény.
   const voucherTransactions=await client.query(`SELECT t.id::text,t.voucher_id::text,t.kind,
@@ -967,7 +968,7 @@ export async function loadShopDailyAudit({client,location,date,employee=null,han
       v.code,v.language,COALESCE(v.buyer_name,'') AS buyer_name
       FROM aif_gift_voucher_transactions t
       JOIN aif_gift_vouchers v ON v.id=t.voucher_id
-      WHERE t.location_code=$1 AND (t.created_at AT TIME ZONE 'Europe/Bucharest')::date=$2::date
+      WHERE t.location_code=(SELECT code FROM aif_locations WHERE id=$1) AND (t.created_at AT TIME ZONE 'Europe/Bucharest')::date=$2::date
       ORDER BY t.created_at,t.id`,[id,date]);
   const voucherIssues=voucherTransactions.rows.filter(t=>t.kind==='issue');
   const voucherRedeems=voucherTransactions.rows.filter(t=>t.kind==='redeem');
@@ -980,7 +981,14 @@ export async function loadShopDailyAudit({client,location,date,employee=null,han
   const redemptionBySale=amountsBySale(voucherRedeems,r=>r.sale_id);
   if(paymentsBySale.size!==redemptionBySale.size || [...paymentsBySale].some(([key,n])=>redemptionBySale.get(key)!==n))
     throw Object.assign(new Error('Az utalvanybevaltas es az eredeti eladas penznaploja elter: PDF audit blokkolva.'),{statusCode:409});
-  const refundEvents=returnEvents.rows;
+  const settlements = new Map();
+  for (const payment of exchangePayments.rows) {
+    const key = String(payment.exchange_id);
+    if (!settlements.has(key)) settlements.set(key, []);
+    settlements.get(key).push(payment);
+  }
+  for (const row of exchangeDetails.rows) row.settlements = settlements.get(String(row.id)) || [];
+  const refundEvents=exchangeDetails.rows;
   const expectedRefunds=new Map(refundEvents.filter(e=>Number(e.original_snapshot?.voucherRefund?.restored||0)>0)
     .map(e=>[String(e.id),Math.round(Number(e.original_snapshot.voucherRefund.restored)*100)]));
   const actualRefunds=new Map(voucherRestores.map(t=>[String(t.exchange_id),Math.round(Number(t.amount)*100)]));
@@ -1186,7 +1194,7 @@ export async function loadShopDailyAudit({client,location,date,employee=null,han
     const payments=[
       ...normalReceipts.rows.filter(r=>matches(r.receipt_actor)&&withinShift({at:r.paid_at},handover)).map(r=>({paid_at:r.paid_at,at:r.paid_at,amount:moneyNumber(r.amount),type:'Eladás',description:describeNormalPayment(r),method:r.method})),
       ...customerReceipts.rows.filter(r=>matches(r.actor)&&withinShift({at:r.paid_at},handover)).map(r=>({paid_at:r.paid_at,at:r.paid_at,amount:moneyNumber(r.amount),type:'Régi tartozás',description:describeCustomerPayment(r),method:r.method})),
-      ...exchangePayments.rows.filter(r=>matches(r.actor)&&withinShift({at:r.created_at},handover)).map(r=>({paid_at:r.created_at,at:r.created_at,amount:moneyNumber(r.amount)*(r.direction==='out'?-1:1),type:'Csere különbözet',description:'Csere / visszáru pénzügyi különbözete',method:r.method})),
+      ...exchangePayments.rows.filter(r=>matches(r.actor)&&withinShift({at:r.created_at},handover)).map(r=>({paid_at:r.created_at,at:r.created_at,amount:moneyNumber(r.amount)*(r.direction==='out'?-1:1),type:'Csere / visszáru',description:`${r.exchange_number} · ${r.direction==='out'?'Visszafizetve':'Ráfizetés'}`,method:r.method})),
       ...voucherIssues.filter(r=>matches(r.actor)&&withinShift({at:r.created_at},handover))
         .map(r=>({paid_at:r.created_at,at:r.created_at,amount:moneyNumber(r.amount),
           type:'Ajándékutalvány eladása',description:`Ajándékutalvány kiadása • ${r.code} (${r.language}) • nem áru`,
@@ -1216,19 +1224,8 @@ export async function loadShopDailyAudit({client,location,date,employee=null,han
     for(const m of cashMoves.rows)if(matches(m.requested_by))
       for(const ev of aifDailyAuditCashEvents(m,date))
         if(withinShift(ev,handover))moves.push(ev);
-    for(const e of returnEvents.rows)if(matches(e.actor)&&withinShift({at:e.created_at},handover)){
-      // A voucher restore is not a physical refund: never print the full
-      // return_credit as cash when only its external portion left the till.
-      const voucherRefund=e.original_snapshot?.voucherRefund;
-      const externalRefund=voucherRefund ? moneyNumber(voucherRefund.externalRefund) : moneyNumber(e.return_credit);
-      moves.push({at:e.created_at,
-        type:voucherRefund?'Visszáru · utalvány':'Visszáru',
-        people:[e.product_title,aifAuditIdentity(e)].filter(Boolean).join(' • '),
-        status:voucherRefund
-          ? `Utalványra visszaírva: ${amount(voucherRefund.restored)}; külső visszatérítés: ${amount(externalRefund)}`
-          : 'Visszavett',
-        amount:-externalRefund});
-    }
+    // A visszavett áru értéke nem kasszakiadás. A termékek a csere
+    // részleteinél, a tényleges pénzmozgások a fizetésekben szerepelnek.
     for(const t of accepted.rows){
       if(!withinShift({at:t.decided_at||t.requested_at},handover))continue;
       if(matches(t.from_actor)||matches(t.to_actor)){

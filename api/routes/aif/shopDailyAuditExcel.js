@@ -4,6 +4,7 @@
 // use the linked product's actual subcategory (Hungarian, then Romanian).
 // Missing subcategories remain blank; no inference from title, code or brand.
 import express from 'express';
+import { issuedPrices, returnedPrices, exchangeAuditTotals } from './exchangeAudit.js';
 import { aifReadCashCardPayment, aifAllocateCashCardToLines } from './cashCardPayment.js';
 import { buildAifDailyAuditXlsx } from './shopAuditXlsxWriter.js';
 import { ensureAifVoucherFinanceSchema } from '../vouchers.js';
@@ -180,7 +181,10 @@ async function loadPeriod(client, args) {
     ORDER BY cp.paid_at,la.id LIMIT 50001`;
   const exchangeQuery = `
     SELECT e.id::text AS id,e.exchange_number,e.created_at,e.actor,e.customer_name,e.original_snapshot,
-      e.returned_qty,e.return_credit,e.replacement_total,e.difference,
+      e.returned_qty,e.return_unit_credit,e.return_credit,e.replacement_total,e.difference,
+      s.sale_type AS source_sale_type, s.status AS source_sale_status,
+      jsonb_build_object('line_no',COALESCE(sl.line_no,prev.line_no),
+        'list_price',sl.list_price,'discount_percent',sl.discount_percent,'raw',jsonb_build_object('discount',prev.raw->'discount')) AS source_line,
       e.settlement_direction,e.settlement_method,e.settlement_amount,e.note,
       sl.product_title AS returned_product_title,
       sl.product_code AS returned_product_code,
@@ -188,13 +192,12 @@ async function loadPeriod(client, args) {
         NULLIF(btrim(return_subc.name_hu),''),NULLIF(btrim(return_subc.name_ro),'')) AS returned_subcategory,
       return_code.supplier_product_code AS returned_supplier_product_code,
       rm.model_code AS returned_model_code,
-      sl.barcode AS returned_barcode,sl.brand_name AS returned_brand,sl.color_name AS returned_color,
-      sl.size AS returned_size,sl.list_price AS returned_list_price,
-      sl.unit_price AS returned_unit_price,
+      COALESCE(sl.barcode,prev.barcode) AS returned_barcode,COALESCE(sl.brand_name,prev.brand_name) AS returned_brand,
+      COALESCE(sl.color_name,prev.color_name) AS returned_color,COALESCE(sl.size,prev.size) AS returned_size,
       COALESCE(NULLIF(v.sn_cod,''),NULLIF(sl.raw->>'snCod','')) AS returned_sn,
       (SELECT COALESCE(jsonb_agg(jsonb_build_object(
-        'id',el.id,'quantity',el.quantity,'unit_price',el.unit_price,'line_total',el.line_total,
-        'product_title',el.product_title,
+        'id',el.id,'line_no',el.line_no,'quantity',el.quantity,'unit_price',el.unit_price,'line_total',el.line_total,
+        'product_title',el.product_title,'discount',el.raw->'discount',
         'product_code',el.product_code,
         'subcategory',COALESCE(NULLIF(btrim(el.raw->>'subcategoryName'),''),
           NULLIF(btrim(el.raw->>'subcategory_name'),''),
@@ -220,7 +223,9 @@ async function loadPeriod(client, args) {
         ORDER BY es.id),'[]'::jsonb)
         FROM aif_shop_exchange_settlements es WHERE es.exchange_id=e.id) AS settlements
     FROM aif_shop_exchanges e
+    JOIN aif_shop_sales s ON s.id=e.source_sale_id
     LEFT JOIN aif_shop_sale_lines sl ON sl.id=e.source_sale_line_id
+    LEFT JOIN aif_shop_exchange_lines prev ON prev.id=NULLIF(to_jsonb(e)->>'source_exchange_line_id','')::uuid
     LEFT JOIN aif_product_variants v ON v.id=e.source_variant_id
     LEFT JOIN aif_product_models rm ON rm.id=v.model_id
     LEFT JOIN aif_categories return_subc ON return_subc.id=rm.subcategory_id
@@ -482,43 +487,62 @@ function excelEntries(data, employee = null) {
     }
   }
   // Exchanges: show the returned and replacement goods separately from any cash difference.
+  const exchangeGroups=new Map();
   for(const e of data.exchanges) {
-    if(Number(e.returned_qty||0)>0) {
-      add({id:`exchange-return:${e.id}`,at:e.created_at,dateTime:bookDateTime(e.created_at),
-        brand:e.returned_brand,sn:e.returned_sn,
-        productCode:aifAuditProductCode({supplierProductCode:e.returned_supplier_product_code,
-          modelCode:e.returned_model_code,saleProductCode:e.returned_product_code,brand:e.returned_brand}),
-        barcode:e.returned_barcode,subcategory:e.returned_subcategory,
-        color:e.returned_color,size:e.returned_size,
-        customer:e.customer_name,qty:-Number(e.returned_qty),listPrice:round(e.returned_list_price),
-        discountPercent:0,discount:0,lineTotal:-round(e.return_credit),method:'Csere / visszáru',
-        document:e.exchange_number,actor:e.actor,kind:'Csere: visszahozott',collected:0,
-        stockQty:Number(e.returned_qty),note:'Készlet-visszavétel, nem új készpénzmozgás.'});
-    }
-    for (const line of Array.isArray(e.new_lines)?e.new_lines:[]) {
-      add({id:`exchange-new:${line.id}`,at:e.created_at,dateTime:bookDateTime(e.created_at),
-        brand:line.brand_name,sn:line.sn_cod,
-        productCode:aifAuditProductCode({supplierProductCode:line.supplier_product_code,
-          modelCode:line.model_code,saleProductCode:line.product_code,brand:line.brand_name}),
-        barcode:line.barcode,subcategory:line.subcategory,
-        color:line.color_name,size:line.size,customer:e.customer_name,qty:Number(line.quantity||0),
-        listPrice:round(line.unit_price),discountPercent:0,discount:0,lineTotal:round(line.line_total),
-        method:'Csere',document:e.exchange_number,actor:e.actor,kind:'Csere: új termék',
-        collected:0,stockQty:-Number(line.quantity||0),note:'Cserehelyettesítés; csak a különbözet pénzmozgás.'});
-    }
-    const settlements=Array.isArray(e.settlements)&&e.settlements.length?e.settlements:
-      Number(e.settlement_amount||0)>0.005?[{method:e.settlement_method,direction:e.settlement_direction,amount:e.settlement_amount}]:[];
-    for(let i=0;i<settlements.length;i++) {
-      const p=settlements[i];const direction=p.direction==='out'?-1:1;
-      const cash=round(Number(p.amount||0)*direction);
-      if(!cash) continue;
-      totals.exchangeCash+=cash;
-      totals[p.method==='cash'?'cash':p.method==='card'?'card':p.method==='bank_transfer'?'transfer':'other']+=cash;
-      add({id:`exchange-cash:${e.id}:${i}`,at:e.created_at,dateTime:bookDateTime(e.created_at),
-        customer:e.customer_name,qty:0,listPrice:0,discountPercent:0,discount:0,lineTotal:cash,
-        method:methodName(p.method),document:e.exchange_number,actor:e.actor,
-        kind:cash>0?'Csere: befizetett különbözet':'Csere: visszafizetett különbözet',
-        collected:cash,stockQty:0,note:e.note||'Csere különbözet, nem termékeladás.'});
+    if(!shouldInclude(e.actor))continue;
+    const batch=e.original_snapshot?.returnBatchId;
+    const key=batch ? `${normalize(e.actor)}:${batch}` : e.id;
+    if(!exchangeGroups.has(key))exchangeGroups.set(key,[]);
+    exchangeGroups.get(key).push(e);
+  }
+  for(const [key, members] of exchangeGroups) {
+    const check=exchangeAuditTotals(members);
+    totals.discount+=check.discountAdjustment;
+    const primary=members.find(e=>e.original_snapshot?.returnBatchPrimary) || members[0];
+    const suffix=String(primary.exchange_number||'').split('/').pop();
+    const label=check.incomplete || check.mismatch ? 'Ellenőrizendő' : suffix;
+    for(const e of members) {
+      const product=e.original_snapshot?.product || {};
+      const returned=returnedPrices(e);
+      if(Number(e.returned_qty||0)>0) {
+        add({id:`exchange:${key}:1:${String(e.source_line?.line_no || 0).padStart(4,"0")}:${e.id}`,at:e.created_at,dateTime:bookDateTime(e.created_at),
+          brand:product.brandName || e.returned_brand,sn:e.returned_sn,
+          productCode:aifAuditProductCode({supplierProductCode:e.returned_supplier_product_code,
+            modelCode:e.returned_model_code,saleProductCode:product.productCode || e.returned_product_code,brand:product.brandName || e.returned_brand}),
+          barcode:product.barcode || e.returned_barcode,subcategory:e.returned_subcategory,
+          color:product.colorName || e.returned_color,size:product.size || e.returned_size,
+          customer:e.customer_name,qty:-Number(e.returned_qty),listPrice:returned.listPrice,
+          discountPercent:returned.discountPercent,discount:-returned.discount,lineTotal:-round(e.return_credit),method:`Vissza · ${label}`,
+          document:e.exchange_number,actor:e.actor,kind:'Csere: visszahozott',collected:0,
+          stockQty:Number(e.returned_qty),note:'Készlet-visszavétel, nem új készpénzmozgás.'});
+      }
+      for (const line of Array.isArray(e.new_lines)?e.new_lines:[]) {
+        add({id:`exchange:${key}:2:${String(line.line_no || 0).padStart(4,"0")}:${line.id}`,at:e.created_at,dateTime:bookDateTime(e.created_at),
+          brand:line.brand_name,sn:line.sn_cod,
+          productCode:aifAuditProductCode({supplierProductCode:line.supplier_product_code,
+            modelCode:line.model_code,saleProductCode:line.product_code,brand:line.brand_name}),
+          barcode:line.barcode,subcategory:line.subcategory,
+          color:line.color_name,size:line.size,customer:e.customer_name,qty:Number(line.quantity||0),
+          ...issuedPrices(line),lineTotal:round(line.line_total),
+          method:`Elvitt · ${label}`,document:e.exchange_number,actor:e.actor,kind:'Csere: új termék',
+          collected:0,stockQty:-Number(line.quantity||0),note:'Csak a különbözet jelent pénzmozgást.'});
+      }
+      const settlements=Array.isArray(e.settlements) ? e.settlements : [];
+      for(let i=0;i<settlements.length;i++) {
+        const p=settlements[i];const direction=p.direction==='out'?-1:1;
+        const cash=round(Number(p.amount||0)*direction);
+        if(!cash) continue;
+        totals.exchangeCash+=cash;
+        totals[p.method==='cash'?'cash':p.method==='card'?'card':p.method==='bank_transfer'?'transfer':'other']+=cash;
+        // Az O oszlopban a két előjeles terméksor már kiadja a különbözetet.
+        // A pénztétel a fizetési móddal együtt szerepel, másodszor nem adható hozzá.
+        add({id:`exchange:${key}:3:${e.id}:${i}`,at:e.created_at,dateTime:bookDateTime(e.created_at),
+          customer:e.customer_name,qty:0,listPrice:0,discountPercent:0,discount:0,lineTotal:0,
+          subcategory:`Csere / visszáru · ${label}`,
+          method:`${methodName(p.method)} ${cash>0?'+':''}${cash.toFixed(2).replace('.',',')}`,document:e.exchange_number,actor:e.actor,
+          kind:cash>0?'Csere: befizetett különbözet':'Csere: visszafizetett különbözet',
+          collected:cash,stockQty:0,note:e.note||'Csere különbözet, nem termékeladás.'});
+      }
     }
   }
   totals.voucherRedeemed=round(totals.voucher);

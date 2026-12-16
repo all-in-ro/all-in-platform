@@ -27,14 +27,17 @@ export default function createAifShopReturnsRouter({
   function readReplacementDiscount(input) {
     const fail = (message) => { throw Object.assign(new Error(message), { statusCode: 400, code: 'exchange_discount_invalid' }); };
     const mode = input.discountMode ?? 'amount';
-    if (!['amount', 'percent'].includes(mode)) fail('Érvénytelen kedvezménytípus.');
+    if (!['amount', 'percent', 'auto'].includes(mode)) fail('Érvénytelen kedvezménytípus.');
     const raw = String(input.discountValue ?? 0).trim().replace(',', '.');
     if (!/^\d+(?:\.\d{1,2})?$/.test(raw)) fail('A kedvezmény nem negatív szám lehet, legfeljebb két tizedessel.');
     const value = Number(raw);
     if (!Number.isFinite(value) || value > 99999999.99 || (mode === 'percent' && value > 100)) fail('Érvénytelen kedvezményérték.');
     const expected = input.expectedListPrice;
     if (expected != null && (typeof expected !== 'number' || !Number.isFinite(expected) || expected < 0)) fail('Érvénytelen eredeti ár.');
-    return { mode, value, expectedListPrice: expected };
+    const total = input.expectedLineTotal;
+    if (total != null && (!Number.isFinite(total) || total < 0)) fail('Érvénytelen csereérték.');
+    if (mode === 'auto' && (value !== 0 || expected == null || total == null)) fail('Hiányos automatikus csereár.');
+    return { mode, value, expectedListPrice: expected, expectedLineTotal: total };
   }
 
   function priceReplacement(price, quantity, discount) {
@@ -59,6 +62,93 @@ export default function createAifShopReturnsRouter({
     };
   }
 
+  // Az előnézet és a lezárás ugyanabból a bizonylatsorból áraz. Azonos
+  // listaárnál a ténylegesen fizetett egységár a mérvadó, a kerekítéssel együtt.
+  function exchangePrice(line, listPrice, quantity) {
+    const prior = line.replacement_raw?.discount;
+    const original = Math.round(Number(prior?.listPrice ?? line.list_price) * 100);
+    const paid = Math.round(Number(line.unit_price) * 100);
+    const cents = Math.round(listPrice * 100);
+    if (!(original > paid && paid >= 0 && cents > 0) || line.unit_price == null) return null;
+    const percent = Number(prior ? (prior.mode === 'percent' ? prior.value : 0) : line.discount_percent);
+    const rate = percent > 0 && percent <= 100 ? percent : 0;
+    // Más listaárnál csak a százalék jár tovább. A külön összegű engedmény
+    // nem válik százalékos kedvezménnyé. Az eladás felfelé kerekít banira.
+    if (original !== cents && !rate) return null;
+    const net = original === cents ? paid : Math.ceil(cents * (1 - rate / 100) - 1e-9);
+    if (net >= cents) return null;
+    const amount = (cents - net) / 100;
+    const priced = priceReplacement(listPrice, quantity, { mode: 'amount', value: amount });
+    if (rate) {
+      Object.assign(priced.discount, { mode: 'percent', value: rate, discountPercent: rate });
+    }
+    priced.discount.inheritedFrom = String(line.source_exchange_line_id || line.sale_line_id);
+    return priced;
+  }
+
+  // Csak a megnyitott bizonylat árra jogosult sorához készül ajánlat.
+  // Nem támaszkodunk terméknévre, gyártói cikkszámra vagy vonalkód-egyezésre.
+  const offerVariantsSql = `(SELECT jsonb_agg(jsonb_build_array(sib.id, sib.sell_price))
+    FROM aif_product_variants sib
+    WHERE sib.model_id=v.model_id AND COALESCE(sib.status,'active')='active'
+      AND sib.sell_price>0) AS exchange_variants,`;
+
+  function exchangeOffers(line) {
+    const offers = [];
+    for (const [variantId, price] of line.exchange_variants || []) {
+      const offer = exchangePrice(line, Number(price), 1);
+      if (offer) offers.push({ variantId, listPrice: offer.discount.listPrice,
+        unitPrice: offer.unitPrice, discountPercent: offer.discount.discountPercent });
+    }
+    return offers;
+  }
+
+  // A készletet a teljes kért mennyiségre ellenőriztük. Külön áron kiadott
+  // darabok külön bizonylatsort kapnak, így később külön is visszavehetők.
+  function priceExchangeCart(cart, sources, variants) {
+    const availableSources = sources.map(({ line, qty }) => ({
+      line, remaining: qty, model: variants.get(String(line.variant_id))?.model_id,
+    })).sort((a, b) => a.line.line_no - b.line.line_no);
+    const changed = () => Object.assign(new Error('A csere kedvezménye megváltozott. Frissítsd az oldalt, és nyisd meg újra a bizonylatot.'),
+      { statusCode: 409, code: 'exchange_discount_changed' });
+    return cart.flatMap(item => {
+      const { variantId, quantity, discount } = item;
+      const product = variants.get(variantId);
+      const price = Number(product.sell_price);
+      const automatic = discount.mode === 'auto';
+      const regular = automatic ? { mode: 'amount', value: 0, expectedListPrice: discount.expectedListPrice } : discount;
+      const base = priceReplacement(price, quantity, regular);
+      const parts = [];
+      let left = quantity;
+      // A pénztáros által felülírt sor is felhasználja a hozzá tartozó
+      // visszahozott mennyiséget. A következő darabra már nem jár még egyszer.
+      for (const source of availableSources) {
+        if (!left) break;
+        if (!source.remaining || !source.model || source.model !== product.model_id) continue;
+        const count = Math.min(left, source.remaining);
+        const priced = exchangePrice(source.line, price, count);
+        if (!priced) continue;
+        source.remaining -= count;
+        left -= count;
+        if (automatic) parts.push({ ...item, quantity: count, ...priced });
+        // Régi felület nullás, ellenőrizetlen kérésére ne legyen téves ráfizetés.
+        else if (!discount.value && discount.expectedLineTotal == null) throw changed();
+      }
+      if (!parts.length) parts.push({ ...item, ...base });
+      else if (left) parts.push({ ...item, quantity: left, ...priceReplacement(price, left, regular) });
+      if (discount.expectedLineTotal != null &&
+          parts.reduce((sum, p) => sum + Math.round(p.lineTotal * 100), 0) !== Math.round(discount.expectedLineTotal * 100)) throw changed();
+      return parts;
+    });
+  }
+
+  function checkExchangeDifference(body, actual) {
+    if (body.expectedDifference === undefined) return; // Régi pénztárak
+    if (!Number.isFinite(body.expectedDifference) || Math.round(body.expectedDifference * 100) !== Math.round(actual * 100)) {
+      throw Object.assign(new Error('A kijelzett és a lezáráskor számolt különbözet eltér. Nyisd meg újra a bizonylatot.'),
+        { statusCode: 409, code: 'exchange_difference_changed' });
+    }
+  }
 
   // A cserekent kiadott termek is onallo, ujra visszaveheto bizonylatsor.
   // A gyoker-eladasra hivatkozas megmarad, de nem novelheti az eredeti
@@ -151,6 +241,7 @@ export default function createAifShopReturnsRouter({
       unitPrice: priceVisible ? amount : null,
       discountAmount: priceVisible ? aifNumber(row.replacement_raw?.discount?.unitDiscount) : null,
       discountPercent: priceVisible ? aifNumber(row.replacement_raw?.discount?.discountPercent) : null,
+      ...(priceVisible && row.line_no != null ? { exchangeOffers: exchangeOffers(row) } : {}),
       lineTotal: priceVisible ? aifNumber(row.line_total) : null,
       saleTotal: priceVisible ? aifNumber(row.sale_total) : null,
     };
@@ -160,6 +251,7 @@ export default function createAifShopReturnsRouter({
     const result = await client.query(
       `SELECT
          el.id AS source_exchange_line_id, el.exchange_id AS parent_exchange_id,
+         el.line_no, ${lock ? "" : offerVariantsSql}
          el.variant_id, el.quantity, el.unit_price, el.line_total, el.raw AS replacement_raw, el.buy_price_snapshot,
          COALESCE(NULLIF(el.product_title,''),NULLIF(m.title_ro,''),'Ismeretlen termek') AS product_title,
          COALESCE(NULLIF(el.product_code,''),NULLIF(v.internal_sku,'')) AS product_code,
@@ -317,6 +409,7 @@ export default function createAifShopReturnsRouter({
       unitPrice: priceVisible ? aifNumber(row.unit_price) : null,
       discountAmount: priceVisible ? aifNumber(row.discount_amount) : null,
       discountPercent: priceVisible ? aifNumber(row.discount_percent) : null,
+      ...(priceVisible && row.line_no != null ? { exchangeOffers: exchangeOffers(row) } : {}),
       lineTotal: priceVisible ? aifNumber(row.line_total) : null,
       // Az egesz eredeti vasarlas osszege segit a datumhoz tartozo nyugta azonositásaban.
       // Masik uzlet vegosszege sem jelenhet meg feloldas nelkul.
@@ -328,6 +421,7 @@ export default function createAifShopReturnsRouter({
     const result = await client.query(
       `SELECT
          sl.id AS sale_line_id,
+         sl.line_no, ${lock ? "" : offerVariantsSql}
          sl.sale_id,
          sl.variant_id,
          sl.quantity,
@@ -1679,7 +1773,7 @@ export default function createAifShopReturnsRouter({
       }
 
       // Voucher-funded receipts are processed by the settlement plan below.
-      const replacements = [];
+      const cart = [];
       const seenVariants = new Set();
       for (const inputRow of replacementsInput) {
         const variantId = text(inputRow.variantId || inputRow.variant_id);
@@ -1688,7 +1782,7 @@ export default function createAifShopReturnsRouter({
           throw errorResponse("Duplikalt vagy ervenytelen csere-termek.", "return_batch_replacement_invalid", 400);
         }
         seenVariants.add(variantId);
-        replacements.push({ variantId, quantity, discount: readReplacementDiscount(inputRow) });
+        cart.push({ variantId, quantity, discount: readReplacementDiscount(inputRow) });
       }
 
       const returnQtyByVariant = new Map();
@@ -1696,9 +1790,9 @@ export default function createAifShopReturnsRouter({
         const id = String(line.source.variant_id);
         returnQtyByVariant.set(id, aifNumber(returnQtyByVariant.get(id)) + line.returnedQty);
       }
-      const variantsToLock = Array.from(new Set([...returnQtyByVariant.keys(), ...replacements.map(x => x.variantId)])).sort();
+      const variantsToLock = Array.from(new Set([...returnQtyByVariant.keys(), ...cart.map(x => x.variantId)])).sort();
       const variantRows = await client.query(
-        `SELECT v.id AS variant_id, v.internal_sku, v.barcode, v.sell_price, v.buy_price,
+        `SELECT v.id AS variant_id, v.model_id, v.internal_sku, v.barcode, v.sell_price, v.buy_price,
                 v.size, v.color_name, v.color_code, v.image_url, v.status AS variant_status,
                 m.status AS model_status, m.model_code,
                 COALESCE(NULLIF(m.title_ro,''), NULLIF(m.shopify_title,''), m.model_code, v.internal_sku) AS title,
@@ -1732,7 +1826,7 @@ export default function createAifShopReturnsRouter({
           throw errorResponse("Az egyik visszahozott termek nem talalhato a termektorzsben.", "return_batch_source_variant_missing");
         }
       }
-      for (const item of replacements) {
+      for (const item of cart) {
         const product = variantMap.get(item.variantId);
         if (!product || String(product.variant_status) !== "active" || String(product.model_status) !== "active") {
           throw errorResponse("Az egyik csere-termek inaktiv vagy nem talalhato.", "return_batch_replacement_inactive");
@@ -1745,13 +1839,14 @@ export default function createAifShopReturnsRouter({
         if (!Number.isFinite(price) || price < 0) {
           throw errorResponse(`${product.title}: ervenytelen eladasi ar.`, "return_batch_replacement_price", 400);
         }
-        Object.assign(item, priceReplacement(price, item.quantity, item.discount));
         item.buyPrice = product.buy_price == null ? null : aifRoundMoney(product.buy_price);
         item.product = product;
       }
+      const replacements = priceExchangeCart(cart, sourceLines.map(x => ({ line: x.source, qty: x.returnedQty })), variantMap);
       const totalCredit = aifRoundMoney(sourceLines.reduce((sum, x) => sum + x.credit, 0));
       const replacementTotal = aifRoundMoney(replacements.reduce((sum, x) => sum + x.lineTotal, 0));
       const difference = aifRoundMoney(replacementTotal - totalCredit);
+      checkExchangeDifference(body, difference);
       const direction = difference > 0.005 ? "in" : difference < -0.005 ? "out" : "none";
       const settle = direction === "none" ? 0 : aifRoundMoney(Math.abs(difference));
       const voucherPlan = await prepareAifVoucherReturn(client, {
@@ -2046,7 +2141,7 @@ export default function createAifShopReturnsRouter({
         if(!Number.isFinite(unit)||unit<0)throw fail('A csere eredeti kiadasi ara hianyzik.','chain_price_invalid');
         sourceRows.push({...w,line,auth,unit,credit:aifRoundMoney(unit*w.qty)});
       }
-      const replacements=[];
+      const cart=[];
       const seenVariants=new Set();
       for(const row of replacementInput){
         const id=text(row.variantId||row.variant_id);
@@ -2054,15 +2149,15 @@ export default function createAifShopReturnsRouter({
         if(!isUuidText(id)||!Number.isSafeInteger(qty)||qty<=0||seenVariants.has(id))
           throw fail('Ervenytelen vagy ismetelt csere-termek.','chain_replacement_invalid',400);
         seenVariants.add(id);
-        replacements.push({id,qty,discount:readReplacementDiscount(row)});
+        cart.push({variantId:id, quantity:qty, discount:readReplacementDiscount(row)});
       }
       const returnsByVariant=new Map();
       for(const r of sourceRows){
         const id=String(r.line.variant_id);
         returnsByVariant.set(id,(returnsByVariant.get(id)||0)+r.qty);
       }
-      const variantIds=Array.from(new Set([...returnsByVariant.keys(),...replacements.map(r=>r.id)])).sort();
-      const vr=await client.query(`SELECT v.id AS variant_id,v.internal_sku,v.barcode,v.buy_price,v.sell_price,
+      const variantIds=Array.from(new Set([...returnsByVariant.keys(),...cart.map(r=>r.variantId)])).sort();
+      const vr=await client.query(`SELECT v.id AS variant_id,v.model_id,v.internal_sku,v.barcode,v.buy_price,v.sell_price,
                v.size,v.color_name,v.color_code,v.image_url,v.status AS variant_status,m.status AS model_status,
                m.model_code,COALESCE(NULLIF(m.title_ro,''),m.shopify_title,v.internal_sku) AS title,
                b.name AS brand_name,sc.supplier_product_code
@@ -2083,21 +2178,22 @@ export default function createAifShopReturnsRouter({
       for(const id of returnsByVariant.keys()){
         if(!byVariant.has(id))throw fail('Visszahozo termek torzsadata hianyzik.','chain_source_variant_missing');
       }
-      for(const r of replacements){
-        const v=byVariant.get(r.id);
+      for(const r of cart){
+        const v=byVariant.get(r.variantId);
         if(!v||v.variant_status!=='active'||v.model_status!=='active')
           throw fail('A csere-termek nem aktiv.','chain_replacement_inactive');
-        const available=aifNumber(v.qty)-aifNumber(v.reserved_qty)+(returnsByVariant.get(r.id)||0);
-        if(r.qty>available)throw fail(`${v.title}: nem eleg a keszlet (${available} db).`,'chain_insufficient_stock');
+        const available=aifNumber(v.qty)-aifNumber(v.reserved_qty)+(returnsByVariant.get(r.variantId)||0);
+        if(r.quantity>available)throw fail(`${v.title}: nem eleg a keszlet (${available} db).`,'chain_insufficient_stock');
         const unit=Number(v.sell_price);
         if(!Number.isFinite(unit)||unit<0)throw fail(`${v.title}: hianyzik az eladasi ar.`,'chain_missing_replacement_price');
-        const priced=priceReplacement(unit,r.qty,r.discount);
-        r.product=v;r.unit=priced.unitPrice;r.total=priced.lineTotal;r.discount=priced.discount;
+        r.product=v;
         r.buy=v.buy_price==null?null:aifRoundMoney(v.buy_price);
       }
+      const replacements=priceExchangeCart(cart,sourceRows,byVariant);
       const totalCredit=aifRoundMoney(sourceRows.reduce((n,r)=>n+r.credit,0));
-      const replacementTotal=aifRoundMoney(replacements.reduce((n,r)=>n+r.total,0));
+      const replacementTotal=aifRoundMoney(replacements.reduce((n,r)=>n+r.lineTotal,0));
       const difference=aifRoundMoney(replacementTotal-totalCredit);
+      checkExchangeDifference(body, difference);
       const direction=difference>0.005?'in':difference< -0.005?'out':'none';
       const settle=direction==='none'?0:aifRoundMoney(Math.abs(difference));
       if(direction!=='none'&&!['cash','card','bank_transfer'].includes(method))
@@ -2119,7 +2215,10 @@ export default function createAifShopReturnsRouter({
           chainDepth:Math.max(2,Number(parent.chainDepth||1)+1),
           sourceLocation:{id:parentLocationId,code:r.line.sale_location_code,name:r.line.sale_location_name},
           product:{variantId:String(r.line.variant_id),title:r.line.product_title,
-            productCode:r.line.product_code,barcode:r.line.barcode,colorName:r.line.color_name,size:r.line.size},
+            productCode:r.line.product_code,barcode:r.line.barcode,colorName:r.line.color_name,size:r.line.size,
+            brandName:r.line.brand_name,imageUrl:r.line.image_url},
+          listPrice:aifRoundMoney(r.line.replacement_raw?.discount?.listPrice ?? r.unit),
+          discountPercent:aifNumber(r.line.replacement_raw?.discount?.discountPercent),
           returnedQty:r.qty,unitPrice:r.unit,returnCredit:r.credit,
           sourceBuyPrice:r.line.buy_price_snapshot==null?null:aifRoundMoney(r.line.buy_price_snapshot),
           chainBatchPrimary:primary,chainBatchCount:sourceRows.length,
@@ -2142,7 +2241,7 @@ export default function createAifShopReturnsRouter({
           r.line.customer_name||null,r.line.customer_phone||null,actor,text(body.note)||null,
           r.auth?.id || null,
           JSON.stringify(snap),JSON.stringify(primary?replacements.map(x=>({
-            variantId:x.id,quantity:x.qty,unitPrice:x.unit,lineTotal:x.total,buyPrice:x.buy,discount:x.discount,
+            variantId:x.variantId,quantity:x.quantity,unitPrice:x.unitPrice,lineTotal:x.lineTotal,buyPrice:x.buy,discount:x.discount,
           })):[]),requestId,
         ]);
         headers.push({header:created.rows[0],source:r});
@@ -2155,7 +2254,7 @@ export default function createAifShopReturnsRouter({
            (exchange_id,line_no,variant_id,quantity,unit_price,line_total,buy_price_snapshot,
             product_title,product_code,barcode,brand_name,color_name,size,image_url,raw)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb)`,[
-          main.id,lineNo++,r.id,r.qty,r.unit,r.total,r.buy,
+          main.id,lineNo++,r.variantId,r.quantity,r.unitPrice,r.lineTotal,r.buy,
           v.title||null,v.supplier_product_code||v.model_code||v.internal_sku||null,
           v.barcode||null,v.brand_name||null,v.color_name||v.color_code||null,v.size||null,v.image_url||null,
           JSON.stringify({source:'shop_exchange_chain',parentExchangeId:parentId,rootSaleId,discount:r.discount}),
@@ -2181,19 +2280,19 @@ export default function createAifShopReturnsRouter({
         if(!logged)throw fail('A lanc-csere bevetele nem naplozhato.','chain_return_stock_log',500);
       }
       for(const r of replacements){
-        const v=byVariant.get(r.id),before=running.get(r.id),after=before-r.qty;
+        const v=byVariant.get(r.variantId),before=running.get(r.variantId),after=before-r.quantity;
         if(after<aifNumber(v.reserved_qty))throw fail('A csere-termek keszlete megvaltozott.','chain_insufficient_stock');
         await client.query(`INSERT INTO aif_stock(location_id,variant_id,qty,reserved_qty,updated_at)
           VALUES($1,$2,$3,$4,now()) ON CONFLICT(location_id,variant_id)
-          DO UPDATE SET qty=$3,reserved_qty=$4,updated_at=now()`,[location.id,r.id,after,v.reserved_qty]);
-        running.set(r.id,after);
+          DO UPDATE SET qty=$3,reserved_qty=$4,updated_at=now()`,[location.id,r.variantId,after,v.reserved_qty]);
+        running.set(r.variantId,after);
         const logged=await insertStockMovementSafe(client,{
           movementType:'sale',sourceType:'shop_exchange_out',sourcePrefix:'ex_out',
           fallbackSourceType:'manual_stock_edit',sourceId:String(main.id),
-          locationId:location.id,variantId:r.id,qtyDelta:-r.qty,qtyBefore:before,qtyAfter:after,actor,
+          locationId:location.id,variantId:r.variantId,qtyDelta:-r.quantity,qtyBefore:before,qtyAfter:after,actor,
           raw:{reason:'shop_exchange_out',exchangeId:String(main.id),exchangeNumber:main.exchange_number,
-            parentExchangeId:parentId,sourceSaleId:rootSaleId,quantity:r.qty,
-            unitPrice:r.unit,lineTotal:r.total},
+            parentExchangeId:parentId,sourceSaleId:rootSaleId,quantity:r.quantity,
+            unitPrice:r.unitPrice,lineTotal:r.lineTotal},
         });
         if(!logged)throw fail('A lanc-csere kiadasa nem naplozhato.','chain_out_stock_log',500);
       }
@@ -2377,7 +2476,7 @@ export default function createAifShopReturnsRouter({
         }
       }
 
-      const replacements = [];
+      const cart = [];
       const seen = new Set();
       for (const input of replacementsInput) {
         const variantId = text(input.variantId || input.variant_id);
@@ -2393,13 +2492,13 @@ export default function createAifShopReturnsRouter({
           throw error;
         }
         seen.add(variantId);
-        replacements.push({ variantId, quantity, discount: readReplacementDiscount(input) });
+        cart.push({ variantId, quantity, discount: readReplacementDiscount(input) });
       }
 
-      const variantIdsToLock = Array.from(new Set([String(source.variant_id), ...replacements.map((item) => item.variantId)])).sort();
+      const variantIdsToLock = Array.from(new Set([String(source.variant_id), ...cart.map((item) => item.variantId)])).sort();
       const variantRows = await client.query(
         `SELECT
-           v.id AS variant_id, v.internal_sku, v.barcode, v.sell_price, v.buy_price, v.size, v.color_name, v.color_code, v.image_url,
+           v.id AS variant_id, v.model_id, v.internal_sku, v.barcode, v.sell_price, v.buy_price, v.size, v.color_name, v.color_code, v.image_url,
            v.status AS variant_status, m.status AS model_status,
            m.model_code, COALESCE(NULLIF(m.title_ro,''), NULLIF(m.shopify_title,''), m.model_code, v.internal_sku) AS title,
            b.name AS brand_name,
@@ -2443,7 +2542,7 @@ export default function createAifShopReturnsRouter({
         error.statusCode = 409;
         throw error;
       }
-      for (const replacement of replacements) {
+      for (const replacement of cart) {
         const stock = stockByVariant.get(replacement.variantId);
         if (!stock || String(stock.variant_status || "active") !== "active" || String(stock.model_status || "active") !== "active") {
           const error = new Error("Az egyik csere-termék nem található az aktív terméktörzsben.");
@@ -2464,17 +2563,18 @@ export default function createAifShopReturnsRouter({
           error.statusCode = 400;
           throw error;
         }
-        Object.assign(replacement, priceReplacement(unitPrice, replacement.quantity, replacement.discount));
         replacement.buyPrice = stock.buy_price === null || stock.buy_price === undefined || stock.buy_price === ""
           ? null
           : aifRoundMoney(stock.buy_price);
         replacement.stock = stock;
       }
 
+      const replacements = priceExchangeCart(cart, [{ line: source, qty: returnedQty }], stockByVariant);
       const returnUnitCredit = aifRoundMoney(source.unit_price);
       const returnCredit = aifRoundMoney(returnUnitCredit * returnedQty);
       const replacementTotal = aifRoundMoney(replacements.reduce((sum, item) => sum + item.lineTotal, 0));
       const difference = aifRoundMoney(replacementTotal - returnCredit);
+      checkExchangeDifference(body, difference);
       const settlementDirection = difference > 0.005 ? "in" : difference < -0.005 ? "out" : "none";
       const settlementAmount = settlementDirection === "none" ? 0 : aifRoundMoney(Math.abs(difference));
       const voucherPlan = await prepareAifVoucherReturn(client, {
