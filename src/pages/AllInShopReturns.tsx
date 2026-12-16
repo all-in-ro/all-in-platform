@@ -210,6 +210,48 @@ function replacementPrice(line: ReplacementLine) {
   return { unit: net / 100, total: net * line.quantity / 100, discount: (cents - net) / 100 };
 }
 
+function displayPercent(rate: unknown, list?: unknown, unit?: unknown) {
+  const price = numberValue(list);
+  const pct = numberValue(rate) || (price > 0 && unit != null ? Math.max(0, (price - numberValue(unit)) / price * 100) : 0);
+  return `${pct.toLocaleString("ro-RO", { maximumFractionDigits: 2 })}%`;
+}
+
+type PricePart = { quantity: number; unitPrice: number; discountPercent: number };
+
+// Sorrendben párosítunk a szerver által előkészített, azonos modellhez
+// tartozó árakkal. A keret közös az összes új szín és méret között.
+function priceExchangeCart(cart: ReplacementLine[], receipt: AifShopReturnSaleMatch[], selected: Record<string, number>) {
+  const sources = receipt.filter(row => row.priceVisible && row.eligible !== false && selected[row.saleLineId] > 0)
+    .map(row => ({ remaining: Math.min(row.remainingQty, selected[row.saleLineId]), offers: row.exchangeOffers || [] }));
+  return cart.map(line => {
+    const list = numberValue(line.sellPrice);
+    const auto: PricePart[] = [];
+    let left = line.quantity;
+    for (const source of sources) {
+      if (!left) break;
+      if (!source.remaining) continue;
+      const offer = source.offers.find(x => x.variantId === line.variantId && x.listPrice === list);
+      if (!offer) continue;
+      const quantity = Math.min(left, source.remaining);
+      auto.push({ quantity, unitPrice: offer.unitPrice, discountPercent: offer.discountPercent });
+      source.remaining -= quantity;
+      left -= quantity;
+    }
+    const manual = Boolean(line.discountMode);
+    const price = replacementPrice(line);
+    const parts: PricePart[] = manual ? [{
+      quantity: line.quantity, unitPrice: price.unit,
+      discountPercent: line.discountMode === "percent" ? numberValue(line.discountValue) : list ? price.discount * 100 / list : 0,
+    }] : [...auto, ...(left ? [{ quantity: left, unitPrice: list, discountPercent: 0 }] : [])];
+    const total = parts.reduce((sum, p) => sum + Math.round(p.unitPrice * 100) * p.quantity, 0) / 100;
+    const rates = Array.from(new Set(parts.filter(p => p.discountPercent > 0).map(p => displayPercent(p.discountPercent))));
+    const discountedQty = parts.reduce((sum, p) => sum + (p.discountPercent ? p.quantity : 0), 0);
+    const badge = rates.length > 2 ? `${rates[0]} + ${rates.length - 1}`
+      : rates.length === 2 ? rates.join(" / ") : discountedQty && discountedQty < line.quantity
+        ? `${rates[0]} · ${discountedQty} db` : rates[0] || "0%";
+    return { line, parts, total, badge, auto, inherited: !manual && auto.length > 0 };
+  });
+}
 
 type AuthorizationState = {
   saleLineId: string;
@@ -344,7 +386,10 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
   const [discountMode, setDiscountMode] = useState<DiscountMode>("amount");
   const [discountDraft, setDiscountDraft] = useState("");
   const discountDialogRef = useRef<HTMLFormElement | null>(null);
-  const discountLine = replacementCart.find((line) => line.variantId === discountTarget);
+  const pricedCart = useMemo(() => priceExchangeCart(replacementCart, receiptLines, selectedReturns),
+    [replacementCart, receiptLines, selectedReturns]);
+  const discountRow = pricedCart.find(row => row.line.variantId === discountTarget);
+  const discountLine = discountRow?.line;
   const discountText = discountDraft.trim().replace(",", ".");
   const discountValue = Number(discountText);
   const discountValid = /^\d+(?:\.\d{1,2})?$/.test(discountText) && Number.isFinite(discountValue) && discountValue >= 0
@@ -352,6 +397,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
   const discountPreview = discountLine && discountValid ? replacementPrice({ ...discountLine, discountMode, discountValue }) : null;
   const replacementInputRef = useRef<HTMLInputElement | null>(null);
   const replacementTimerRef = useRef<number | null>(null);
+  const replacementRequestRef = useRef(0);
 
   const [settlementMethod, setSettlementMethod] = useState<SettlementMethod>("cash");
   const [note, setNote] = useState("");
@@ -397,10 +443,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
   );
   const selectedCount = receiptLines.filter((item) => numberValue(selectedReturns[item.saleLineId]) > 0).length;
   const selectedQty = receiptLines.reduce((sum, item) => sum + numberValue(selectedReturns[item.saleLineId]), 0);
-  const replacementTotal = useMemo(
-    () => Math.round(replacementCart.reduce((sum, item) => sum + replacementPrice(item).total, 0) * 100) / 100,
-    [replacementCart],
-  );
+  const replacementTotal = pricedCart.reduce((sum, row) => sum + Math.round(row.total * 100), 0) / 100;
   const difference = Math.round((replacementTotal - returnCredit + Number.EPSILON) * 100) / 100;
   const settlementDirection = difference > 0.005 ? "in" : difference < -0.005 ? "out" : "none";
   const voucherRefundPreview = useMemo(() => {
@@ -509,6 +552,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
           priceVisible: true,
           listPrice: item.listPrice, unitPrice: item.unitPrice,
           discountPercent: item.discountPercent, discountAmount: item.discountAmount,
+          exchangeOffers: item.exchangeOffers,
           lineTotal: item.lineTotal,
         };
       });
@@ -622,6 +666,8 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
     } : {});
     setAuthorization(null);
     void loadReceipt(item);
+    replacementRequestRef.current += 1;
+    setReplacementLoading(false);
     setReplacementQuery("");
     setReplacementResults([]);
     setReplacementCart([]);
@@ -643,6 +689,8 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
     setReceiptReady(false);
     setSelectedReturns({});
     setAuthorizedReturns({});
+    replacementRequestRef.current += 1;
+    setReplacementLoading(false);
     setReplacementQuery("");
     setReplacementResults([]);
     setReplacementCart([]);
@@ -668,8 +716,10 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
   async function searchReplacement(value = replacementQuery, autoAddExact = false) {
     if(voucherFunding?.hasVoucher){setError('Utalvannyal fizetett vasarlasnal a csere-termek egyelore nem engedelyezett.');return;}
     const query = value.trim();
+    const request = ++replacementRequestRef.current;
     cancelReplacementTimer();
     if (!query) {
+      setReplacementLoading(false);
       setReplacementResults([]);
       return;
     }
@@ -677,25 +727,24 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
     setError("");
     try {
       const response = await apiAifShopSaleCatalog({ location: locationCode, search: query, limit: 80 });
+      if (request !== replacementRequestRef.current) return;
       const items = response.items || [];
       setReplacementResults(items);
       if (autoAddExact) {
         const exact = items.filter((item) => exactCatalogMatch(item, query));
         if (exact.length === 1) {
           addReplacement(exact[0]);
-          setReplacementQuery("");
-          setReplacementResults([]);
-          window.setTimeout(() => replacementInputRef.current?.focus(), 0);
         }
       }
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "A csere-termék keresése nem sikerült.");
+      if (request === replacementRequestRef.current) setError(caught instanceof Error ? caught.message : "A csere-termék keresése nem sikerült.");
     } finally {
-      setReplacementLoading(false);
+      if (request === replacementRequestRef.current) setReplacementLoading(false);
     }
   }
 
   function addReplacement(item: AifShopSaleCatalogItem) {
+    if (submitting) return;
     if(voucherFunding?.hasVoucher){setError('Utalvanyos visszarunal csak az eredeti fizetesi modokra torteno visszaterites engedelyezett.');return;}
     const available = numberValue(item.availableQty);
     if (available <= 0) {
@@ -703,6 +752,12 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
       return;
     }
     invalidateRequest();
+    cancelReplacementTimer();
+    replacementRequestRef.current += 1;
+    setReplacementLoading(false);
+    setReplacementQuery("");
+    setReplacementResults([]);
+    window.setTimeout(() => replacementInputRef.current?.focus(), 0);
     setReplacementCart((current) => {
       const existing = current.find((line) => line.variantId === item.variantId);
       if (existing) {
@@ -727,9 +782,23 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
 
   function openDiscount(line: ReplacementLine) {
     if (submitting) return;
-    setDiscountMode(line.discountMode || "amount");
-    setDiscountDraft(String(line.discountValue || 0).replace(".", ","));
+    const row = pricedCart.find(item => item.line.variantId === line.variantId);
+    const inherited = row?.inherited && row.parts.length === 1 ? row.parts[0] : null;
+    const rate = inherited?.discountPercent || 0;
+    const exactRate = inherited && Math.abs(Math.round(rate * 100) - rate * 100) < 1e-8 &&
+      replacementPrice({ ...line, discountMode: "percent", discountValue: rate }).unit === inherited.unitPrice;
+    const value = !inherited ? line.discountValue || 0 : exactRate ? rate : Math.round((line.sellPrice - inherited.unitPrice) * 100) / 100;
+    setDiscountMode(line.discountMode || (exactRate ? "percent" : "amount"));
+    setDiscountDraft(row?.inherited && row.parts.length > 1 ? "" : String(value).replace(".", ","));
     setDiscountTarget(line.variantId);
+  }
+
+  function restoreDiscount() {
+    if (!discountLine || submitting) return;
+    invalidateRequest();
+    setReplacementCart(current => current.map(line => line.variantId === discountTarget
+      ? { ...line, discountMode: undefined, discountValue: undefined } : line));
+    setDiscountTarget(null);
   }
 
   function applyDiscount(remove = false) {
@@ -741,7 +810,8 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
   }
 
   async function completeExchange() {
-    if (submitting || discountTarget) return;
+    if (submitting || discountTarget || replacementLoading) return;
+    cancelReplacementTimer();
     if (!selectedSource || !receiptReady) return;
     const chosen = receiptLines.filter((item) => numberValue(selectedReturns[item.saleLineId]) > 0);
     if (!chosen.length) {
@@ -775,9 +845,12 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
     try {
       const input = {
         location: locationCode,
-        replacements: replacementCart.map((item) => ({ variantId: item.variantId, quantity: item.quantity,
-          discountMode: item.discountMode || "amount", discountValue: item.discountValue || 0,
-          expectedListPrice: numberValue(item.sellPrice) })),
+        expectedDifference: difference,
+        replacements: pricedCart.map(({ line, total }) => ({
+          variantId: line.variantId, quantity: line.quantity, expectedListPrice: numberValue(line.sellPrice),
+          discountMode: line.discountMode ?? ("auto" as const), discountValue: line.discountValue || 0,
+          ...(!line.discountValue ? { expectedLineTotal: total } : {}),
+        })),
         settlementMethod: settlementDirection === "none" ? null : settlementMethod,
         note: note.trim() || null,
         idempotencyKey: requestKeyRef.current,
@@ -842,7 +915,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
   }, [searchDate, dateWindowDays]);
 
   useEffect(() => {
-    if (!open || !selectedSource) return;
+    if (!open || !selectedSource || submitting || success) return;
     cancelReplacementTimer();
     const value = replacementQuery.trim();
     if (value.length < 8 || /\s/.test(value)) return;
@@ -851,7 +924,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
       void searchReplacement(value, true);
     }, 180);
     return cancelReplacementTimer;
-  }, [open, replacementQuery, selectedSource]);
+  }, [open, replacementQuery, selectedSource, submitting, success]);
 
   useEffect(() => {
     if (!authorization || authorization.status !== "pending") return;
@@ -958,7 +1031,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
                         <p className="mt-1 text-[11px] text-white/45">{formatDateTime(item.createdAt)} • {item.actor || "–"} • Eredet: {item.sourceLocation.name}</p>
                       </div>
                       <div><p className="text-[9px] uppercase text-white/38">Visszavett érték</p><p className="mt-1 text-sm text-[#d7fffd]">{formatMoney(totalCredit)}</p></div>
-                      <div><p className="text-[9px] uppercase text-white/38">Új termékek</p><p className="mt-1 text-sm">{formatMoney(totalReplacement)}</p>{group.flatMap((row) => row.replacementLines || []).filter((line) => numberValue(line.discountAmount) > 0).map((line) => <p key={line.id} className="mt-1 text-[11px] text-[#9be9e5]">{line.title} • {line.quantity} db • Kedv. {line.discountMode === "percent" ? `${line.discountValue}%` : `${formatMoney(line.discountValue)} / db`} • {formatMoney(line.listPrice)} → {formatMoney(line.unitPrice)} / db</p>)}</div>
+                      <div><p className="text-[9px] uppercase text-white/38">Új termékek</p><p className="mt-1 text-sm">{formatMoney(totalReplacement)}</p>{group.flatMap((row) => row.replacementLines || []).filter((line) => numberValue(line.discountAmount) > 0).map((line) => <p key={line.id} className="mt-1 text-[11px] text-[#9be9e5]">{line.title} • {line.quantity} db • <span className="rounded bg-[#108D8B] px-1.5 py-0.5 font-semibold text-white">Kedvezmény {displayPercent(line.discountPercent, line.listPrice, line.unitPrice)}</span> • {formatMoney(line.listPrice)} → {formatMoney(line.unitPrice)} / db</p>)}</div>
                       <div className={`rounded-xl border px-3 py-2 text-right ${totalDifference > 0 ? "border-amber-200/25 bg-amber-400/10 text-amber-50" : totalDifference < 0 ? "border-sky-200/25 bg-sky-400/10 text-sky-50" : "border-[#7bd7d4]/25 bg-[#2a8d8b]/12 text-[#d7fffd]"}`}>
                         <p className="text-[9px] uppercase opacity-60">Különbözet</p><p className="mt-1 text-sm">{formatMoney(totalDifference)}</p>
                       </div>
@@ -1124,7 +1197,14 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
                                   <p className="text-xs text-amber-100">Másik üzlet • ár feloldása szükséges</p>
                                 ) : (
                                   <>
-                                    <p className="text-[10px] text-white/45">Eredeti {formatMoney(item.listPrice)} • Kedv. {numberValue(item.discountPercent).toLocaleString("ro-RO", { maximumFractionDigits: 2 })}%</p>
+                                    <div className="mb-1 flex flex-wrap items-center gap-2 text-xs">
+                                      <span className="text-white/75">Eredeti {formatMoney(item.listPrice)}</span>
+                                      {numberValue(item.listPrice) > numberValue(item.unitPrice) && (
+                                        <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#93efe8]/70 bg-[#108D8B] px-2 py-1 font-semibold text-white">
+                                          Kedvezmény <span className="rounded bg-white px-1.5 text-sm font-bold tabular-nums text-[#075957]">{displayPercent(item.discountPercent, item.listPrice, item.unitPrice)}</span>
+                                        </span>
+                                      )}
+                                    </div>
                                     <p className="mt-0.5 text-sm tabular-nums text-[#d7fffd]">{formatMoney(item.unitPrice)} / db</p>
                                   </>
                                 )}
@@ -1168,20 +1248,46 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
                 <section className="rounded-[24px] border border-white/14 bg-[#374357] p-4">
                   <div><p className="text-[10px] uppercase tracking-[0.12em] text-white/42">2. lépés</p><h3 className="mt-1 text-lg">Mire cseréli?</h3><p className="mt-1 text-xs text-white/46">{voucherFunding?.hasVoucher ? 'Utalvánnyal fizetett vásárlásnál most csak visszatérítés engedélyezett, új terméket külön vásárlásként rögzíts.' : 'Olvasd be az új terméket. Több terméket is hozzáadhatsz.'}</p></div>
                   <div className="mt-3 grid gap-2 sm:grid-cols-[1fr_auto]">
-                    <label className="relative block"><Barcode className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-[#91e5e1]" size={21} /><input disabled={Boolean(voucherFunding?.hasVoucher)} ref={replacementInputRef} value={replacementQuery} onChange={(event) => setReplacementQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") void searchReplacement(event.currentTarget.value, true); }} placeholder="Új termék vonalkódja…" className="h-14 w-full rounded-2xl border border-white/18 bg-[#273243] pl-12 pr-4 text-base outline-none placeholder:text-white/35 focus:border-[#72d8d4]" /></label>
-                    <button type="button" disabled={replacementLoading || Boolean(voucherFunding?.hasVoucher)} onClick={() => void searchReplacement(replacementQuery, true)} className="inline-flex h-14 min-w-[130px] items-center justify-center gap-2 rounded-2xl border border-[#9be9e5]/40 bg-[#2a8d8b] px-4 text-sm disabled:opacity-50">{replacementLoading ? <Loader2 className="animate-spin" size={18} /> : <Search size={18} />} Keresés</button>
+                    <label className="relative block"><Barcode className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-[#91e5e1]" size={21} /><input disabled={submitting || Boolean(voucherFunding?.hasVoucher)} ref={replacementInputRef} value={replacementQuery} onChange={(event) => {
+                      replacementRequestRef.current += 1;
+                      setReplacementLoading(false);
+                      setReplacementResults([]);
+                      setReplacementQuery(event.target.value);
+                    }} onKeyDown={(event) => { if (event.key === "Enter") void searchReplacement(event.currentTarget.value, true); }} placeholder="Új termék vonalkódja…" className="h-14 w-full rounded-2xl border border-white/18 bg-[#273243] pl-12 pr-4 text-base outline-none placeholder:text-white/35 focus:border-[#72d8d4]" /></label>
+                    <button type="button" disabled={submitting || replacementLoading || Boolean(voucherFunding?.hasVoucher)} onClick={() => void searchReplacement(replacementQuery, true)} className="inline-flex h-14 min-w-[130px] items-center justify-center gap-2 rounded-2xl border border-[#9be9e5]/40 bg-[#2a8d8b] px-4 text-sm disabled:opacity-50">{replacementLoading ? <Loader2 className="animate-spin" size={18} /> : <Search size={18} />} Keresés</button>
                   </div>
 
-                  {replacementResults.length ? <div className="mt-3 grid max-h-[220px] gap-2 overflow-y-auto pr-1 sm:grid-cols-2">{replacementResults.map((item) => <button key={item.variantId} type="button" onClick={() => addReplacement(item)} className="grid grid-cols-[58px_1fr_auto] items-center gap-2 rounded-2xl border border-white/10 bg-[#293548] p-2 text-left hover:border-[#72d8d4]/40"><span className="flex h-[58px] w-[58px] items-center justify-center overflow-hidden rounded-xl bg-white/95">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-contain" /> : <PackageSearch size={22} className="text-[#526173]" />}</span><span className="min-w-0"><span className="block truncate text-sm">{item.title}</span><span className="mt-1 block truncate text-[10px] text-white/45">{[item.colorName, item.size, productCode(item)].filter(Boolean).join(" • ")}</span></span><span className="text-right"><span className="block text-sm text-[#d7fffd]">{formatMoney(item.sellPrice)}</span><span className="mt-1 block text-[10px] text-white/40">{item.availableQty} db</span></span></button>)}</div> : null}
+                  {replacementResults.length ? <p className="mt-3 text-xs text-white/80">Keresési találatok · listaár</p> : null}
+                  {replacementResults.length ? <div className="mt-2 grid max-h-[220px] gap-2 overflow-y-auto pr-1 sm:grid-cols-2">{replacementResults.map((item) => <button key={item.variantId} type="button" disabled={submitting} onClick={() => addReplacement(item)} className="grid grid-cols-[58px_1fr_auto] items-center gap-2 rounded-2xl border border-white/10 bg-[#293548] p-2 text-left hover:border-[#72d8d4]/40"><span className="flex h-[58px] w-[58px] items-center justify-center overflow-hidden rounded-xl bg-white/95">{item.imageUrl ? <img src={item.imageUrl} alt="" className="h-full w-full object-contain" /> : <PackageSearch size={22} className="text-[#526173]" />}</span><span className="min-w-0"><span className="block truncate text-sm">{item.title}</span><span className="mt-1 block truncate text-[10px] text-white/45">{[item.colorName, item.size, productCode(item)].filter(Boolean).join(" • ")}</span></span><span className="text-right"><span className="block text-sm text-[#d7fffd]">{formatMoney(item.sellPrice)}</span><span className="mt-1 block text-[10px] text-white/40">{item.availableQty} db</span></span></button>)}</div> : null}
 
                   <div className="mt-4 space-y-2">
-                    {replacementCart.map((line) => (
-                      <div key={line.variantId} className="grid grid-cols-[58px_1fr_auto] items-center gap-3 rounded-2xl border border-white/10 bg-[#293548] p-3">
+                    {pricedCart.map(({ line, parts, total, badge, inherited }) => (
+                      <div key={line.variantId} className="grid grid-cols-[58px_minmax(0,1fr)] items-center gap-3 rounded-2xl border border-white/10 bg-[#293548] p-3 sm:grid-cols-[58px_minmax(0,1fr)_auto]">
                         <span className="flex h-[58px] w-[58px] items-center justify-center overflow-hidden rounded-xl bg-white/95">{line.imageUrl ? <img src={line.imageUrl} alt="" className="h-full w-full object-contain" /> : <PackageSearch size={22} className="text-[#526173]" />}</span>
-                        <div className="min-w-0"><p className="truncate text-sm">{line.title}</p><p className="mt-1 truncate text-[10px] text-white/45">{[line.colorName, line.size, productCode(line)].filter(Boolean).join(" • ")}</p><p className="mt-1 text-sm text-[#d7fffd]">{formatMoney(replacementPrice(line).total)}</p>{numberValue(line.discountValue) > 0 ? <p className="mt-1 text-[11px] text-white/55"><span className="line-through">{formatMoney(numberValue(line.sellPrice) * line.quantity)}</span> • Kedv. {line.discountMode === "percent" ? `${line.discountValue}%` : `${formatMoney(line.discountValue)} / db`}</p> : null}</div>
-                        <div className="flex flex-col items-end gap-2">
-                          <button type="button" disabled={submitting} onClick={() => openDiscount(line)} className="inline-flex h-9 items-center justify-center rounded-xl border border-[#7bd7d4]/30 bg-[#2a8d8b]/20 px-3 text-xs text-[#d7fffd] hover:bg-[#2a8d8b]/35 disabled:opacity-50">Kedvezmény</button>
-                          <div className="inline-grid grid-cols-[36px_42px_36px] overflow-hidden rounded-xl border border-white/12 bg-[#253144]"><button type="button" onClick={() => setReplacementQty(line.variantId, line.quantity - 1)} className="h-10 hover:bg-white/8"><Minus size={14} className="mx-auto" /></button><span className="inline-flex h-10 items-center justify-center border-x border-white/10">{line.quantity}</span><button type="button" onClick={() => setReplacementQty(line.variantId, line.quantity + 1)} className="h-10 hover:bg-white/8"><Plus size={14} className="mx-auto" /></button></div>
+                        <div className="min-w-0">
+                          <p className="break-words text-sm">{line.title}</p>
+                          <p className="mt-1 truncate text-[11px] text-white/70">{[line.colorName, line.size, productCode(line)].filter(Boolean).join(" • ")}</p>
+                          <div className="mt-1 flex flex-wrap items-baseline gap-x-2 tabular-nums">
+                            {parts.some(p => p.unitPrice < line.sellPrice) && <s className="text-xs text-white/65">{formatMoney(line.sellPrice * line.quantity)}</s>}
+                            <span className="text-base font-semibold text-white">{formatMoney(total)}</span>
+                          </div>
+                          {parts.length > 1 ? parts.map((p, index) => (
+                            <p key={index} className="mt-1 text-xs tabular-nums text-white">
+                              {p.quantity} db × {formatMoney(p.unitPrice)} · <span className={p.discountPercent ? "font-semibold text-[#85f5e8]" : "text-white/80"}>
+                                {p.discountPercent ? `Kedvezmény ${displayPercent(p.discountPercent)}` : "Teljes ár"}
+                              </span>
+                            </p>
+                          )) : inherited ? <p className="text-xs font-medium text-[#85f5e8]">A bizonylat kedvezményével</p>
+                            : line.discountMode === "amount" && numberValue(line.discountValue) > 0
+                              ? <p className="text-xs text-[#85f5e8]">−{formatMoney(line.discountValue)} / db</p> : null}
+                        </div>
+                        <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 sm:col-span-1 sm:flex-col sm:items-end">
+                          <button type="button" disabled={submitting} onClick={() => openDiscount(line)}
+                            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-[#97eee8] bg-[#108D8B] px-3 py-1.5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#0b7876] focus-visible:outline focus-visible:outline-2 focus-visible:outline-white disabled:opacity-50">
+                            Kedvezmény
+                            <span className="rounded-md bg-white px-2 py-0.5 text-base font-bold tabular-nums text-[#075957]">{badge}</span>
+                          </button>
+                          <div className="inline-grid grid-cols-[36px_42px_36px] overflow-hidden rounded-xl border border-white/12 bg-[#253144]"><button type="button" aria-label="Kiadandó mennyiség csökkentése" disabled={submitting} onClick={() => setReplacementQty(line.variantId, line.quantity - 1)} className="h-10 hover:bg-white/8"><Minus size={14} className="mx-auto" /></button><span className="inline-flex h-10 items-center justify-center border-x border-white/10">{line.quantity}</span><button type="button" aria-label="Kiadandó mennyiség növelése" disabled={submitting || line.quantity >= line.availableQty} onClick={() => setReplacementQty(line.variantId, line.quantity + 1)} className="h-10 hover:bg-white/8 disabled:opacity-30"><Plus size={14} className="mx-auto" /></button></div>
                         </div>
                       </div>
                     ))}
@@ -1232,7 +1338,7 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
 
                 <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
                   <p className="max-w-3xl text-xs leading-relaxed text-white/45">A kijelölt tételek és a csere egy műveletként kerülnek mentésre.</p>
-                  <button type="button" disabled={submitting || !receiptReady || selectedCount === 0 || Boolean(voucherFunding?.hasVoucher && (!voucherFunding.enabled || voucherFunding.consistent===false || voucherFunding.sameStore===false || !voucherRefundPreview || replacementCart.length>0))} onClick={() => void completeExchange()} className="inline-flex min-h-14 items-center gap-2 rounded-2xl border border-[#a4efeb]/50 bg-gradient-to-r from-[#2a8d8b] to-[#207572] px-6 text-base shadow-[0_12px_26px_rgba(42,141,139,0.22)] hover:brightness-110 disabled:opacity-55">
+                  <button type="button" disabled={submitting || replacementLoading || !receiptReady || selectedCount === 0 || Boolean(voucherFunding?.hasVoucher && (!voucherFunding.enabled || voucherFunding.consistent===false || voucherFunding.sameStore===false || !voucherRefundPreview || replacementCart.length>0))} onClick={() => void completeExchange()} className="inline-flex min-h-14 items-center gap-2 rounded-2xl border border-[#a4efeb]/50 bg-gradient-to-r from-[#2a8d8b] to-[#207572] px-6 text-base shadow-[0_12px_26px_rgba(42,141,139,0.22)] hover:brightness-110 disabled:opacity-55">
                     {submitting ? <Loader2 className="animate-spin" size={21} /> : <Receipt size={21} />} {replacementCart.length ? "Csere lezárása" : "Visszáru lezárása"}
                   </button>
                 </div>
@@ -1257,16 +1363,24 @@ export default function AllInShopReturns({ open, actor, locationCode, locationNa
               if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
               else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
             }}
-            className="w-full max-w-[440px] overflow-hidden rounded-2xl border border-white/[0.16] bg-[#354153] text-white shadow-2xl">
+            className="max-h-[94vh] w-full max-w-[440px] overflow-y-auto rounded-2xl border border-white/[0.16] bg-[#354153] text-white shadow-2xl">
             <header className="flex items-center justify-between border-b border-white/[0.10] px-5 py-4">
-              <h3 id="exchange-discount-title" className="text-lg">Kedvezmény</h3>
+              <h3 id="exchange-discount-title" className="rounded-lg bg-[#108D8B] px-3 py-1.5 text-base font-semibold text-white">Kedvezmény {discountRow?.badge}</h3>
               <button type="button" onClick={() => setDiscountTarget(null)} aria-label="Kedvezményablak bezárása" className="rounded-lg p-2 hover:bg-white/10"><X size={18} /></button>
             </header>
             <div className="space-y-4 p-5">
               <div><p className="truncate text-sm">{discountLine.title}</p><p className="mt-1 text-xs text-white/55">{[discountLine.colorName, discountLine.size].filter(Boolean).join(" • ")} • {discountLine.quantity} db</p></div>
+              {discountRow?.auto.length ? (
+                <div className="rounded-xl border border-[#8ce7e2]/50 bg-[#24595b] p-3 text-sm text-white">
+                  <p className="font-semibold">Eredeti kedvezmény</p>
+                  {discountRow.auto.map((part, i) => <p key={i}>{part.quantity} db × {formatMoney(part.unitPrice)} · {displayPercent(part.discountPercent)}</p>)}
+                  {!discountRow.inherited && <button type="button" onClick={restoreDiscount} className="mt-2 rounded-lg bg-white px-3 py-2 text-xs font-semibold text-[#075957]">Eredeti kedvezmény visszaállítása</button>}
+                </div>
+              ) : null}
+              {discountLine.quantity > 1 && <p className="text-sm text-amber-100">A kézi beállítás a teljes sorra érvényes ({discountLine.quantity} db).</p>}
               <div className="grid grid-cols-2 gap-2">{([['amount', 'Érték (RON / db)'], ['percent', 'Százalék (%)']] as const).map(([mode, title]) => <button key={mode} type="button" aria-pressed={discountMode === mode} onClick={() => setDiscountMode(mode)} className={`h-11 rounded-xl border text-sm ${discountMode === mode ? 'border-[#7bd7d4]/50 bg-[#2a8d8b]' : 'border-white/[0.14] bg-white/[0.04]'}`}>{title}</button>)}</div>
               <label className="block text-xs text-white/65">{discountMode === "amount" ? "Kedvezmény (RON / db)" : "Kedvezmény (%)"}<input aria-label="Kedvezmény értéke" inputMode="decimal" value={discountDraft} onChange={(event) => setDiscountDraft(event.target.value)} className="mt-2 h-12 w-full rounded-xl border border-white/[0.18] bg-[#293548] px-3 text-xl text-white outline-none focus:border-[#7bd7d4]" /></label>
-              {!discountValid ? <p role="alert" className="text-xs text-red-300">{discountMode === "percent" ? "0–100 közötti százalékot adj meg, legfeljebb két tizedessel." : `0–${formatMoney(discountLine.sellPrice)} közötti összeget adj meg, legfeljebb két tizedessel.`}</p> : null}
+              {discountText && !discountValid ? <p role="alert" className="text-xs text-red-300">{discountMode === "percent" ? "0–100 közötti százalékot adj meg, legfeljebb két tizedessel." : `0–${formatMoney(discountLine.sellPrice)} közötti összeget adj meg, legfeljebb két tizedessel.`}</p> : null}
               <div className="flex items-center justify-between rounded-xl border border-[#7bd7d4]/20 bg-[#2a8d8b]/15 p-3"><span className="text-xs text-white/65">{formatMoney(discountLine.sellPrice)} →</span><span className="text-lg text-[#d7fffd]">{discountPreview ? formatMoney(discountPreview.unit) : '–'} / db</span></div>
             </div>
             <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.10] p-4">

@@ -1458,7 +1458,7 @@ function CustomerQuickViewModal({
             <div className="rounded-2xl border border-red-300/45 bg-red-600/18 px-4 py-4 text-sm text-red-50">
               {error}
             </div>
-          ) : customer && summary ? (
+          ) : detail && customer && summary ? (
             <div className="space-y-3">
               <section className="rounded-[22px] border border-white/12 bg-[#374357] p-4">
                 <div className="flex flex-wrap items-start justify-between gap-4">
@@ -1619,8 +1619,14 @@ function DailyExchangeDetails({ locationCode, exchangeId }: { locationCode: stri
               <span>{line.quantity} db × {formatMoney(line.unitPrice)}</span>
               <span className="text-sm tabular-nums text-white">{formatMoney(line.lineTotal)}</span>
             </div>
-            {numberValue(line.listPrice) > numberValue(line.unitPrice) + 0.005 ? <p className="mt-1 text-xs text-amber-100/80">
-              Eredeti ár: {formatMoney(line.listPrice)} / db · Kedvezmény: {formatMoney((numberValue(line.listPrice) - numberValue(line.unitPrice)) * numberValue(line.quantity))}
+            {numberValue(line.listPrice) > numberValue(line.unitPrice) + 0.005 ? <p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-white/85">
+              <span>Listaár {formatMoney(line.listPrice)} / db</span>
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#93efe8]/70 bg-[#108D8B] px-2 py-1 font-semibold text-white">
+                Kedvezmény <span className="rounded bg-white px-1.5 text-sm font-bold tabular-nums text-[#075957]">
+                  {(numberValue(line.discountPercent) || (1 - numberValue(line.unitPrice) / numberValue(line.listPrice)) * 100).toLocaleString("ro-RO", { maximumFractionDigits: 2 })}%
+                </span>
+                {formatMoney(numberValue(line.listPrice) * numberValue(line.quantity) - numberValue(line.lineTotal))}
+              </span>
             </p> : null}
           </div>
         </div>
@@ -1645,6 +1651,8 @@ function DailyExchangeDetails({ locationCode, exchangeId }: { locationCode: stri
         <p className="text-[11px] text-white/55">{label}</p><p className="mt-1 text-lg tabular-nums text-white">{formatMoney(Number(amount))}</p>
       </div>)}
     </div>
+    {detail.lines.length > 0 && Math.abs(difference) < 0.005 && !numberValue(exchange.settlementAmount) &&
+      !numberValue(exchange.voucherRestored) ? <p className="text-sm font-medium text-[#95efe4]">Nincs pénzmozgás.</p> : null}
     {numberValue(exchange.settlementAmount) > 0.005 ? <p className="text-xs text-[#bdf8f5]">
       {exchange.settlementDirection === "out" ? "Visszafizetve a vevőnek" : "Vevőtől átvéve"}: {formatMoney(exchange.settlementAmount)} · {detail.paymentLabel}
     </p> : null}
@@ -1793,6 +1801,11 @@ function DailySaleDetailModal({
                   </div>
                 </div>
                 <div className="text-right">
+                  {numberValue(line.listPrice) > numberValue(line.unitPrice) + 0.005 && (
+                    <p className="mb-1 rounded-lg bg-[#108D8B] px-2 py-1 text-xs font-semibold text-white">
+                      Kedvezmény {(numberValue(line.discountPercent) || (1 - numberValue(line.unitPrice) / numberValue(line.listPrice)) * 100).toLocaleString("ro-RO", { maximumFractionDigits: 2 })}%
+                    </p>
+                  )}
                   <p className="text-[10px] text-white/45">Visszahozva</p>
                   <p className="mt-1 text-xl text-white">{line.quantity} db</p>
                   <p className="mt-1 text-sm text-[#d7fffd]">{formatMoney(line.lineTotal)}</p>
@@ -1869,11 +1882,11 @@ function DailySaleDetailModal({
                           <span className="text-[10px] uppercase tracking-[0.1em] text-[#cffffd]/62">Listaár</span>
                           <span className="text-[13px] text-white/88">{formatMoney(line.listPrice)}</span>
                         </div>
-                        <div className="mt-2 flex items-center justify-between gap-3 border-t border-[#9be9e5]/18 pt-2">
-                          <span className="text-[10px] uppercase tracking-[0.1em] text-[#bff8f5]/78">Kedvezmény</span>
+                        <div className={`mt-2 flex items-center justify-between gap-3 ${isExchange && lineDiscount ? "rounded-lg bg-[#108D8B] px-2 py-1.5 font-semibold text-white" : "border-t border-[#9be9e5]/18 pt-2"}`}>
+                          <span className="text-xs">Kedvezmény</span>
                           <span className={`text-[13px] ${lineDiscount ? "text-white" : "text-white/55"}`}>
                             {lineDiscount
-                              ? `${formatMoney(line.discountAmount)}${numberValue(line.discountPercent) > 0.005 ? ` • ${numberValue(line.discountPercent).toLocaleString("ro-RO", { maximumFractionDigits: 1 })}%` : ""}`
+                              ? `${formatMoney(isExchange ? numberValue(line.listPrice) * numberValue(line.quantity) - numberValue(line.lineTotal) : line.discountAmount)}${numberValue(line.discountPercent) > 0.005 ? ` • ${numberValue(line.discountPercent).toLocaleString("ro-RO", { maximumFractionDigits: 1 })}%` : ""}`
                               : "Nincs"}
                           </span>
                         </div>
@@ -4762,7 +4775,7 @@ export default function AllInShopOperations({
                                       type="button"
                                       onClick={(event) => {
                                         event.stopPropagation();
-                                        void openCustomerQuickView(item.customerId, item.customerName || "");
+                                        if (item.customerId) void openCustomerQuickView(item.customerId, item.customerName || "");
                                       }}
                                       className="group/customer inline-flex max-w-[430px] items-center gap-1.5 text-[12px] text-[#d7fffd] transition hover:text-white"
                                       title="Kliens adatlap megnyitása"
