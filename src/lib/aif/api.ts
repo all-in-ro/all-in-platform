@@ -5039,6 +5039,7 @@ export type AifShopReturnSaleMatch = {
   saleLocation: { id: string; code: string; name: string };
   sameStore: boolean;
   priceVisible: boolean;
+  exchangeOffers?: Array<{ variantId: string; listPrice: number; unitPrice: number; discountPercent: number }>;
   actor?: string | null;
   customerName?: string | null;
   customerPhone?: string | null;
@@ -5363,7 +5364,8 @@ export function apiAifCancelShopExchange(
 export function apiAifCompleteShopExchange(input: AifShopReturnSourceInput & {
   location: string;
   returnedQty: number;
-  replacements: Array<{ variantId: string; quantity: number; discountMode?: "amount" | "percent"; discountValue?: number; expectedListPrice?: number }>;
+  expectedDifference?: number;
+  replacements: Array<{ variantId: string; quantity: number; discountMode?: "amount" | "percent" | "auto"; discountValue?: number; expectedListPrice?: number; expectedLineTotal?: number }>;
   settlementMethod?: "cash" | "card" | "bank_transfer" | null;
   authorizationId?: string | null;
   unlockToken?: string | null;
