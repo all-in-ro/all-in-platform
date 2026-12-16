@@ -45,7 +45,59 @@ eq(invalid.delta,0,'invalid inputs');eq(invalid.warnings.length,2,'two warnings'
 eq((src.match(/\$\{AIF_EXCHANGE_DISCOUNT_REPORT_SELECT\}/g)||[]).length,2,'daily and shift projection');
 eq((src.match(/\$\{AIF_EXCHANGE_DISCOUNT_REPORT_JOINS\}/g)||[]).length,2,'daily and shift joins');
 eq((src.match(/const exchangeDiscountReport = aifExchangeDiscountReport\(/g)||[]).length,2,'daily and shift calculation');
-eq((src.match(/exchangeDiscountAdjustment: exchangeDiscountReport\.delta/g)||[]).length,2,'daily and shift metadata');
+eq((src.match(/exchangeDiscountAdjustment: exchangeDiscountReport\.reportAdjustment/g)||[]).length,2,'daily and shift metadata');
+eq((src.match(/exchangeDiscountDetailDelta: exchangeDiscountReport\.delta/g)||[]).length,2,'detail only delta');
+const paidSale={source_sale_type:'sale',source_sale_status:'completed'};
+const swapped=ret(1,89.50,85.03,{...paidSale,replacement_lines:[issued(1,89.50,85.03)]});
+check([swapped],0);
+eq(report([swapped]).returned,4.47,'original discount');
+eq(report([swapped]).replacement,4.47,'carried discount');
+eq(report([swapped]).reportAdjustment,0,'equal exchange leaves the till unchanged');
+const extra={...swapped,replacement_lines:[...swapped.replacement_lines,issued(1,89.50,89.50)]};
+eq(report([extra]).replacement,4.47,'additional piece at full price');
+eq(report([extra]).reportAdjustment,0,'extra sale counts only once');
+const refund=ret(1,89.50,85.03,{...paidSale,refund_only:true});
+eq(report([refund]).reportAdjustment,-4.47,'confirmed cash refund reverses sale discount');
+eq(report([{...refund,refund_only:false}]).reportAdjustment,0,'unconfirmed return');
+eq(report([{...refund,source_exchange_line_id:'child',chain_discount:{listPrice:89.50}}]).reportAdjustment,0,'chain does not reverse original sale again');
 assert.ok(joins.includes("source_chain.id=NULLIF(to_jsonb(e)->>'source_exchange_line_id','')::uuid"));count++;
 assert.ok(select.includes('exchange_price_rows'));count++;
-console.log(`AIF EXCHANGE GROSS V1: ${count} assertions passed. Actual extracted reporting helper; no DB writes.`);
+
+// Run the actual pricing functions on the same example as the reports.
+// Extract only the pure helpers, so the shell check never starts the API.
+const returns = fs.readFileSync(path.resolve(__dirname, '../api/routes/aif/shopReturns.js'), 'utf8');
+function part(text, start, end) {
+  const first = text.indexOf(start), last = text.indexOf(end, first);
+  assert.ok(first >= 0 && last > first, 'Missing helper ' + start);
+  return text.slice(first, last);
+}
+const {priceExchangeCart,readReplacementDiscount,checkExchangeDifference} = vm.runInNewContext(
+  part(src, 'function aifRoundMoney(value)', 'function aifRoundMoneyUp(value)') +
+  part(returns, 'function readReplacementDiscount(', '// A cserekent') +
+  '\n({priceExchangeCart,readReplacementDiscount,checkExchangeDifference})'
+);
+const variants = new Map([
+  ['140', {model_id:'M2761'}], ['146', {model_id:'M2761', sell_price:'89.50'}],
+  ['blue', {model_id:'M2761', sell_price:'89.50'}], ['other', {model_id:'other', sell_price:'89.50'}],
+]);
+const source = {line_no:1, sale_line_id:'line', variant_id:'140', list_price:'89.50', unit_price:'85.03', discount_percent:'5.000'};
+function item(variantId, quantity, expectedLineTotal) {
+  return {variantId, quantity, discount:readReplacementDiscount({discountMode:'auto', expectedListPrice:89.50, expectedLineTotal})};
+}
+const price = (...items) => priceExchangeCart(items, [{line:source,qty:1}], variants);
+const [single] = price(item('146',1,85.03));
+eq(single.unitPrice,85.03,'same-model size exchange');
+eq(single.discount.discountPercent,5,'sale percentage');
+eq(single.discount.unitDiscount,4.47,'exact discount');
+eq(single.lineTotal - Number(source.unit_price),0,'no payment');
+eq(price(item('blue',1,85.03))[0].unitPrice,85.03,'same-model colour exchange');
+const two = price(item('146',2,174.53));
+eq(two.length,2,'split price tiers');
+eq(two[0].lineTotal,85.03,'one returned piece');
+eq(two[1].lineTotal,89.50,'one additional piece');
+eq(price(item('146',1,85.03),item('blue',1,89.50))[1].unitPrice,89.50,'no double carry-over');
+eq(price(item('other',1,89.50))[0].unitPrice,89.50,'unrelated model');
+assert.throws(() => price(item('146',1,89.50)), {code:'exchange_discount_changed'}); count++;
+assert.throws(() => checkExchangeDifference({expectedDifference:0},4.47), {code:'exchange_difference_changed'}); count++;
+console.log('M2761 | 140 → 146 | Kedvezmény 5% | 85,03 − 85,03 = 0,00 RON | +1 db = 89,50 RON');
+console.log(`AIF EXCHANGE: ${count} assertions passed. Pricing and reporting helpers, no DB writes.`);
