@@ -1,3 +1,4 @@
+import { priceShopCart } from '../../../lib/aifSalePricing.js';
 import { fail, txt, money, couponDiscount, generateShortCouponCode } from './domain.js';
 import { ensureSmsSchema, audit } from './schema.js';
 
@@ -62,19 +63,19 @@ export function createCouponService(pool) {
       await db.query(`UPDATE aif_shop_sales SET raw=raw || $2::jsonb WHERE id=$1`,[sale.id,JSON.stringify({smsCoupon:{code:coupon.code,discount:coupon.amount,customerId:coupon.customerId}})]);
       await audit(db,{customerId:coupon.customerId,locationId:coupon.locationId,actor,event:'coupon_redeemed',payload:{code:coupon.code,saleId:String(sale.id),saleNumber:sale.sale_number,discount:coupon.amount}});
     },
-    async quote({code,customerId,locationId,lines,manualExtraDiscount=0}) {
+    async quote({code,customerId,locationId,lines,manualExtraDiscount=0,credit=false}) {
       await ensureSmsSchema(pool);
       if(!Array.isArray(lines)||!lines.length||lines.length>250)throw fail('A kuponhoz nem üres kosár szükséges.');
       const ids=lines.map(l=>txt(l.variantId));
       if(new Set(ids).size!==ids.length)throw fail('Dupla terméksor a kosárban.');
       const prices=(await pool.query(`SELECT id::text,sell_price FROM aif_product_variants WHERE id::text=ANY($1::text[]) AND status='active'`,[ids])).rows;
-      let baseTotal=0;
+      const cart=[];
       for(const l of lines){
         const v=prices.find(p=>p.id===l.variantId),qty=Number(l.quantity),d=Number(l.discountPercent||0),price=Number(v?.sell_price);
         if(!v||v.sell_price===null||!Number.isFinite(price)||price<0||!Number.isInteger(qty)||qty<1||qty>9999||!Number.isFinite(d)||d<0||d>100)throw fail('Érvénytelen kosártétel.');
-        const unit=d>0?Math.ceil(price*(1-d/100)*100-1e-9)/100:money(price);
-        baseTotal=money(baseTotal+unit*qty);
+        cart.push({variantId:l.variantId,listPrice:price,quantity:qty,discountPercent:d});
       }
+      const {percentDiscountedTotal:baseTotal}=priceShopCart(cart,credit===true);
       const coupon=await validate(pool,{code,customerId,locationId,baseTotal,manualExtraDiscount,hasPercentDiscount:lines.some(l=>Number(l.discountPercent)>0)});
       return {code:coupon.code,discount:coupon.amount,payable:money(baseTotal-manualExtraDiscount-coupon.amount),validUntil:coupon.rules.validUntil,stackable:coupon.rules.stackable};
     }

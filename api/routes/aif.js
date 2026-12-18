@@ -1,9 +1,10 @@
+import { priceShopCart, splitShopSaleLine } from "../lib/aifSalePricing.js";
 import { registerImageRefreshRoutes } from "../lib/aifShopifyImageRefresh.js";
 import { registerAifHourlySales } from "../lib/aifHourlySales.js";
 import { receptionDateKey, validateReceptionChronology } from "../lib/aifReceptionChronology.js";
 import { requireAifImagePermission } from "../lib/aifImagePermissions.js";
 import express from "express";
-import { aifValidateCashCardPayment, aifReadCashCardPayment, aifCashCardAggregateSql } from "./aif/cashCardPayment.js";
+import { aifPaymentBani, aifValidateCashCardPayment, aifReadCashCardPayment, aifCashCardAggregateSql } from "./aif/cashCardPayment.js";
 import createAifSmsModule from "./aif/sms/index.js";
 import { ensureAifVoucherFinanceSchema, voucherFinanceEnabled, lockAifVoucherForSale, commitAifVoucherRedemption } from "./vouchers.js";
 import createAifAdminShopsRouter from "./aif/adminShops.js";
@@ -37962,8 +37963,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       }
 
       const saleLines = [];
-      let subtotal = 0;
-      let percentDiscountedTotal = 0;
+      const isCredit = paymentMethod === "credit";
       let itemCount = 0;
       for (const input of preparedInput) {
         const stock = stockByVariant.get(input.variantId);
@@ -37984,22 +37984,13 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           error.code = "missing_sell_price";
           throw error;
         }
-        const baseUnitPrice = aifDiscountedUnitPrice(listPrice, input.discountPercent);
-        const lineSubtotal = aifRoundMoney(listPrice * input.quantity);
-        const baseLineTotal = aifRoundMoney(baseUnitPrice * input.quantity);
-        const percentDiscountAmount = aifRoundMoney(lineSubtotal - baseLineTotal);
-        subtotal = aifRoundMoney(subtotal + lineSubtotal);
-        percentDiscountedTotal = aifRoundMoney(percentDiscountedTotal + baseLineTotal);
         itemCount += input.quantity;
-        saleLines.push({
-          ...input,
-          stock,
-          listPrice: aifRoundMoney(listPrice),
-          baseUnitPrice,
-          baseLineTotal,
-          percentDiscountAmount,
-        });
+        saleLines.push({ ...input, stock, listPrice: aifRoundMoney(listPrice) });
       }
+      // Only locked server-side prices determine the amount due.
+      const pricing = priceShopCart(saleLines, isCredit);
+      const { subtotal, percentDiscountedTotal } = pricing;
+      saleLines.forEach((line, index) => Object.assign(line, pricing.lines[index]));
 
       const smsCoupon = await aifSms.coupons.prepare(client, {
         body, location, lines: saleLines, baseTotal: percentDiscountedTotal,
@@ -38032,6 +38023,16 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
 
       const percentDiscountTotal = aifRoundMoney(subtotal - percentDiscountedTotal);
       const discountTotal = aifRoundMoney(subtotal - total);
+      // Old open tabs have no expectedTotal and still round each unit up.
+      // Stop an affected sale before recording a different amount.
+      const staleTab = body.expectedTotal === undefined && pricing.receiptDiscount &&
+        priceShopCart(saleLines, true).percentDiscountedTotal !== percentDiscountedTotal;
+      if (staleTab || (body.expectedTotal !== undefined && aifPaymentBani(body.expectedTotal) !== aifPaymentBani(total))) {
+        throw Object.assign(new Error(staleTab
+          ? "Frissítsd az eladási oldalt (Ctrl+F5), majd ellenőrizd a fizetendő összeget. Az eladás nem lett rögzítve."
+          : "A fizetendő összeg megváltozott. Ellenőrizd a kosár árait és a kedvezményeket. Az eladás nem lett rögzítve."),
+          { statusCode: 409, code: "sale_total_changed" });
+      }
       // Ugyanaz a tranzakcio zarolja az utalvanyegyenleget es a ruhakeszletet.
       // Ketto vagy tobb bolti kassza kozul csak az egyik koltheti el ugyanazt a lejt.
       const lockedVoucher = voucherCode
@@ -38162,7 +38163,6 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       }
 
       const saleNumber = await aifAllocateShopSaleNumber(client, location);
-      const isCredit = paymentMethod === "credit";
       const saleTvaSettings = await readSalesTvaSettings(client);
       const saleInsert = await client.query(
         `INSERT INTO aif_shop_sales (
@@ -38192,6 +38192,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           idempotencyKey,
           JSON.stringify({
             source: "shop_sale_screen",
+            ...(pricing.receiptDiscount ? { percentDiscountRounding: "receipt_discount_half_up" } : {}),
             paymentMethod,
             ...(cashCardPayment ? { cashCardPayment } : {}),
             voucherCode: lockedVoucher ? lockedVoucher.code : null,
@@ -38212,52 +38213,61 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       const sale = saleInsert.rows[0];
 
       let lineNo = 1;
+      for (const item of saleLines) {
+        const before = Number(item.stock.qty || 0);
+        const receiptRows = pricing.receiptDiscount ? splitShopSaleLine(item) : [item];
+        for (const line of receiptRows) {
+          await client.query(
+            `INSERT INTO aif_shop_sale_lines (
+               sale_id, line_no, variant_id, quantity, list_price, unit_price,
+               discount_amount, discount_percent, extra_discount_amount, line_total, buy_price_snapshot,
+               product_title, product_code, barcode, brand_name, category_name,
+               subcategory_name, color_name, size, image_url, raw
+             ) VALUES (
+               $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb
+             )`,
+            [
+              sale.id,
+              lineNo++,
+              line.variantId,
+              line.quantity,
+              line.listPrice,
+              line.unitPrice,
+              line.lineDiscount,
+              line.discountPercent,
+              line.extraDiscountAmount,
+              line.lineTotal,
+              toMoney(line.stock.buy_price),
+              line.stock.title || null,
+              line.stock.supplier_product_code || line.stock.model_code || line.stock.internal_sku || null,
+              line.stock.barcode || null,
+              line.stock.brand_name || null,
+              line.stock.category_name || null,
+              line.stock.subcategory_name || null,
+              line.stock.color_name || null,
+              line.stock.size || null,
+              line.stock.image_url || null,
+              JSON.stringify({
+                availableBefore: before - Number(line.stock.reserved_qty || 0),
+                listPriceSource: "variant_sell_price",
+                basePercentUnitPrice: line.baseUnitPrice,
+                basePercentLineTotal: line.baseLineTotal,
+                percentDiscountAmount: line.percentDiscountAmount,
+                extraDiscountAmount: line.extraDiscountAmount,
+                effectiveUnitPriceExact: line.quantity > 0 ? line.lineTotal / line.quantity : 0,
+                discountCompositionVersion: 1,
+                imageUrl: line.stock.image_url || null,
+              }),
+            ]
+          );
+        }
+      }
+
+      // One stock decrement and movement per scanned variant, even if its
+      // receipt now contains two unit prices that differ by one ban.
       for (const line of saleLines) {
         const before = Number(line.stock.qty || 0);
         const after = before - line.quantity;
-        await client.query(
-          `INSERT INTO aif_shop_sale_lines (
-             sale_id, line_no, variant_id, quantity, list_price, unit_price,
-             discount_amount, discount_percent, extra_discount_amount, line_total, buy_price_snapshot,
-             product_title, product_code, barcode, brand_name, category_name,
-             subcategory_name, color_name, size, image_url, raw
-           ) VALUES (
-             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb
-           )`,
-          [
-            sale.id,
-            lineNo++,
-            line.variantId,
-            line.quantity,
-            line.listPrice,
-            line.unitPrice,
-            line.lineDiscount,
-            line.discountPercent,
-            line.extraDiscountAmount,
-            line.lineTotal,
-            toMoney(line.stock.buy_price),
-            line.stock.title || null,
-            line.stock.supplier_product_code || line.stock.model_code || line.stock.internal_sku || null,
-            line.stock.barcode || null,
-            line.stock.brand_name || null,
-            line.stock.category_name || null,
-            line.stock.subcategory_name || null,
-            line.stock.color_name || null,
-            line.stock.size || null,
-            line.stock.image_url || null,
-            JSON.stringify({
-              availableBefore: before - Number(line.stock.reserved_qty || 0),
-              listPriceSource: "variant_sell_price",
-              basePercentUnitPrice: line.baseUnitPrice,
-              basePercentLineTotal: line.baseLineTotal,
-              percentDiscountAmount: line.percentDiscountAmount,
-              extraDiscountAmount: line.extraDiscountAmount,
-              effectiveUnitPriceExact: line.quantity > 0 ? line.lineTotal / line.quantity : 0,
-              discountCompositionVersion: 1,
-              imageUrl: line.stock.image_url || null,
-            }),
-          ]
-        );
         await client.query(
           `UPDATE aif_stock SET qty=$3, updated_at=now() WHERE location_id=$1 AND variant_id=$2`,
           [location.id, line.variantId, after]
@@ -38357,7 +38367,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
             discountTotal,
             total,
             itemCount,
-            lineCount: saleLines.length,
+            lineCount: lineNo - 1,
             customerId: customerRow?.id || null,
           }),
         ]
