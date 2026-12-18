@@ -1,3 +1,4 @@
+import { priceShopCart } from "../../api/lib/aifSalePricing.js";
 import { useSmsCoupon } from "../components/aif/sms/SmsCouponBox";
 import AllInSellerTransfers from "./AllInSellerTransfers";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -151,17 +152,13 @@ function roundMoney(value: number) {
   return Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
 }
 
-function roundMoneyUp(value: number) {
-  const amount = Number(value || 0);
-  if (!Number.isFinite(amount)) return 0;
-  return Math.ceil(amount * 100 - 1e-9) / 100;
-}
-
-function discountedUnitPrice(listPrice: number, discountPercent: number) {
-  const price = numberValue(listPrice);
-  const discount = Math.max(0, Math.min(100, numberValue(discountPercent)));
-  if (discount <= 0) return roundMoney(price);
-  return roundMoneyUp(price * (1 - discount / 100));
+function priceCart(cart: CartLine[], credit: boolean) {
+  return priceShopCart(cart.map(line => ({
+    variantId: line.variantId,
+    quantity: line.quantity,
+    listPrice: numberValue(line.sellPrice),
+    discountPercent: line.discountPercent,
+  })), credit);
 }
 
 function createRequestKey() {
@@ -597,17 +594,10 @@ export default function AllInMagazinSale({
     return selectedType ? aifSizeMatchesType(row.size, selectedType) : aifSizeKey(row.size) === aifSizeKey(saleSizeFilter);
   }), [scopedSaleProducts, saleSizeFilter, categorySizeRules]);
 
-  const subtotal = useMemo(
-    () => roundMoney(cart.reduce((sum, line) => sum + roundMoney(numberValue(line.sellPrice)) * line.quantity, 0)),
-    [cart],
-  );
-  const percentDiscountedTotal = useMemo(
-    () => roundMoney(cart.reduce((sum, line) => {
-      const unitPrice = discountedUnitPrice(numberValue(line.sellPrice), line.discountPercent);
-      return sum + unitPrice * line.quantity;
-    }, 0)),
-    [cart],
-  );
+  // Opening the mixed-payment dialog already previews the amount to collect.
+  const creditPricing = paymentMethod === "credit" && !splitOpen;
+  const pricing = useMemo(() => priceCart(cart, creditPricing), [cart, creditPricing]);
+  const { subtotal, percentDiscountedTotal } = pricing;
   const percentDiscountTotal = Math.max(0, roundMoney(subtotal - percentDiscountedTotal));
   const requestedExtraDiscount = Math.max(0, roundMoney(moneyInputValue(extraDiscountInput)));
   const extraDiscountTooLarge = requestedExtraDiscount > percentDiscountedTotal + 0.005;
@@ -620,7 +610,7 @@ export default function AllInMagazinSale({
   const smsCoupon = useSmsCoupon({
     location: locationCode, customerId: selectedCustomer?.id,
     lines: cart.map(line => ({variantId: line.variantId, quantity: line.quantity, discountPercent: line.discountPercent})),
-    manualDiscount: extraDiscountAmount, beforeCoupon, locked: submitting,
+    manualDiscount: extraDiscountAmount, beforeCoupon, credit: creditPricing, locked: submitting,
     onChange: invalidateRequestKey,
   });
   const total = roundMoney(Math.max(0, beforeCoupon - smsCoupon.discount));
@@ -647,13 +637,17 @@ export default function AllInMagazinSale({
     () => discountEditor ? cart.find((line) => line.variantId === discountEditor.variantId) || null : null,
     [cart, discountEditor],
   );
-  const editingDiscountValue = Math.max(0, Math.min(100, numberValue(discountEditor?.value)));
+  const editingDiscountValue = Math.round(Math.max(0, Math.min(100, numberValue(discountEditor?.value))) * 1000) / 1000;
   const editingDiscountOriginal = editingDiscountLine
     ? roundMoney(numberValue(editingDiscountLine.sellPrice) * editingDiscountLine.quantity)
     : 0;
-  const editingDiscountFinal = editingDiscountLine
-    ? roundMoney(discountedUnitPrice(numberValue(editingDiscountLine.sellPrice), editingDiscountValue) * editingDiscountLine.quantity)
-    : 0;
+  const editingDiscountFinal = useMemo(() => {
+    if (!editingDiscountLine) return 0;
+    const index = cart.indexOf(editingDiscountLine);
+    const preview = cart.slice();
+    preview[index] = { ...editingDiscountLine, discountPercent: editingDiscountValue };
+    return priceCart(preview, creditPricing).lines[index].baseLineTotal;
+  }, [cart, creditPricing, editingDiscountLine, editingDiscountValue]);
 
   function cancelAutomaticLookup() {
     if (automaticLookupTimerRef.current !== null) {
@@ -1148,6 +1142,7 @@ export default function AllInMagazinSale({
         voucherCode: voucherInfo?.code || undefined,
         voucherAmount: voucherInfo ? voucherUsed : undefined,
         idempotencyKey: requestKeyRef.current,
+        expectedTotal: total,
         extraDiscountAmount,
         couponCode: smsCoupon.valid ? smsCoupon.code : undefined,
         couponExpectedDiscount: smsCoupon.expectedDiscount,
@@ -1464,10 +1459,8 @@ export default function AllInMagazinSale({
             </div>
 
             <div ref={cartScrollRef} className="mt-3 max-h-[43vh] space-y-2 overflow-y-auto pr-1">
-              {cart.length ? cart.map((line) => {
-                const listPrice = numberValue(line.sellPrice);
-                const discountedUnit = discountedUnitPrice(listPrice, line.discountPercent);
-                const lineTotal = roundMoney(discountedUnit * line.quantity);
+              {cart.length ? cart.map((line, index) => {
+                const lineTotal = pricing.lines[index].baseLineTotal;
                 return (
                   <div key={line.variantId} className="rounded-[18px] border border-white/13 bg-[#3b475a] p-3">
                     <div className="grid grid-cols-[52px_1fr_auto] gap-2">
@@ -1511,7 +1504,7 @@ export default function AllInMagazinSale({
                             ? "border-white/24 bg-white/12"
                             : "border-white/12 bg-black/10"
                         }`}>
-                          {line.discountPercent.toLocaleString("ro-RO", { maximumFractionDigits: 2 })}%
+                          {line.discountPercent.toLocaleString("ro-RO", { maximumFractionDigits: 3 })}%
                         </span>
                       </button>
                     </div>

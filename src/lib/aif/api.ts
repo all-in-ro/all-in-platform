@@ -5431,6 +5431,7 @@ export function apiAifReturnShopCustomerCreditLine(input: {
 
 export function apiAifCompleteShopSale(input: {
   location: string;
+  expectedTotal: number;
   paymentMethod: AifShopSalePaymentMethod | "cash_card";
   cashCardPayment?: AifCashCardPayment;
   idempotencyKey: string;

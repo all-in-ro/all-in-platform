@@ -3,7 +3,7 @@ import {Ticket,CheckCircle2,Loader2,X} from 'lucide-react';
 import {smsApi,type SmsQuote} from '../../../lib/aif/smsApi';
 import './sms.css';
 type Line={variantId:string;quantity:number;discountPercent:number};
-type Options={location:string;customerId?:string;lines:Line[];manualDiscount:number;beforeCoupon:number;locked:boolean;onChange:()=>void};
+type Options={location:string;customerId?:string;lines:Line[];credit:boolean;manualDiscount:number;beforeCoupon:number;locked:boolean;onChange:()=>void};
 const ron=(v:number)=>`${v.toLocaleString('ro-RO',{minimumFractionDigits:2,maximumFractionDigits:2})} RON`;
 /** A quote is read-only and belongs to exactly one customer and cart snapshot. */
 export function useSmsCoupon(options:Options){
@@ -23,9 +23,9 @@ export function useSmsCoupon(options:Options){
     const current=++request.current,captured=signature;
     busy.current=true;setLoading(true);setError('');setQuote(null);
     try{
-      const result=await smsApi<SmsQuote>('/coupon/quote',{location:options.location,customerId:options.customerId,code,lines:options.lines,manualExtraDiscount:options.manualDiscount});
+      const result=await smsApi<SmsQuote>('/coupon/quote',{location:options.location,customerId:options.customerId,code,lines:options.lines,credit:options.credit,manualExtraDiscount:options.manualDiscount});
       if(current!==request.current||latest.current!==captured)return;
-      if(!Number.isFinite(result.discount)||!Number.isFinite(result.payable)||Math.abs(result.payable-(options.beforeCoupon-result.discount))>.011){
+      if(!Number.isFinite(result.discount)||!Number.isFinite(result.payable)||Math.round(result.payable*100)!==Math.round(options.beforeCoupon*100)-Math.round(result.discount*100)){
         setError('A termékár időközben megváltozott. Frissítsd a kosár termékárait, majd ellenőrizd újra a kupont.');return;
       }
       setQuote({value:result,signature:captured});options.onChange();
