@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { colorIdentityKey, preferredColorLabel, canonicalShopifyColorLabel } from "./aifShopifyColorNames.js";
+import { masterColorJoin, trustedColorName } from "./aifShopifyColorSource.js";
 import { aifImageGallery } from "./aifImageGallery.js";
 import {
   enqueueAifShopifyVariant,
@@ -1085,20 +1086,20 @@ function humanColorLabel(values) {
   return source.find((value) => !isLikelySupplierColorCode(value)) || "";
 }
 
+// Retain the former identity calculation only for stable handles and archived CSV checks.
+function legacyExportColorName(row) {
+  return humanColorLabel([row?.color_name, row?.supplier_color_name, row?.mapped_color_name]);
+}
+
 function resolvedRowColorName(row) {
-  return humanColorLabel([
-    row?.color_name,
-    row?.supplier_color_name,
-    row?.mapped_color_name,
-  ]);
+  return trustedColorName(row) || humanColorLabel([row?.color_name, row?.supplier_color_name]);
 }
 
 /*
  * AIF_SHOPIFY_EXPORT_OPTION_NORMALIZATION_V2
  *
- * - live emberi színnév > supplier színnév > brand-color mapping
- * - ha egy product-code csoportban pontosan egy emberi szín ismert,
- *   az üres legacy variánsok azt biztonságosan öröklik
+ * - aktív AllIn márka + variáns saját színkódja > mentett név > beszállítói név
+ * - másik színkódú variánstól nem veszünk át színnevet
  * - ha az egész csoport szín nélküli, csak Méret opcióval exportálunk
  * - több ismert szín mellett egy üres szín továbbra is valódi hiba
  */
@@ -1106,6 +1107,7 @@ function normalizeExportRowsForOptions(rows, groupingMode = "product_code") {
   const baseRows = (rows || []).map((row) => ({
     ...row,
     color_name: resolvedRowColorName(row),
+    legacy_option_color: legacyExportColorName(row),
   }));
 
   const grouped = new Map();
@@ -1131,39 +1133,48 @@ function normalizeExportRowsForOptions(rows, groupingMode = "product_code") {
     // Nem vonunk össze különböző gyári kódokat, SKU-kat vagy szín+méret
     // ütközést: azt a lentebbi létező validáció továbbra is blokkolja.
     const labelsByIdentity = new Map();
+    const masterLabels = new Map();
     for (const item of groupRows) {
       const direct = resolvedRowColorName(item);
       if (!direct) continue;
       const key = colorIdentityKey(direct);
+      const master = trustedColorName(item);
+      if (master) masterLabels.set(key, master);
       const labels = labelsByIdentity.get(key) || [];
       labels.push(direct);
-      for (const hint of [item?.supplier_color_name, item?.mapped_color_name]) {
-        if (colorIdentityKey(hint) === key) labels.push(hint);
-      }
+      if (colorIdentityKey(item.supplier_color_name) === key) labels.push(item.supplier_color_name);
       labelsByIdentity.set(key, labels);
     }
     const labelByIdentity = new Map(
-      [...labelsByIdentity].map(([key, values]) => [key, preferredColorLabel(values)])
+      [...labelsByIdentity].map(([key, values]) => [key, masterLabels.get(key) || preferredColorLabel(values)])
     );
 
     const singleKnownColor = groupColors.length === 1
       ? labelByIdentity.get(colorIdentityKey(groupColors[0])) || groupColors[0] : "";
     const colorRequired = groupColors.length > 0;
-    const separateByCode = canSeparateAmbiguousColorways(groupRows);
+    // A rename must not create/split handles. If the new names introduce an
+    // option collision, the existing duplicate-option validation rejects it.
+    const separateByCode = canSeparateAmbiguousColorways(groupRows.map(row => ({
+      ...row, color_name: row.legacy_option_color,
+    })));
+    const sameCode = new Set(groupRows.map(row => text(row.color_code)
+      ? `variant:${text(row.color_code).toLowerCase()}`
+      : `supplier:${text(row.supplier_color_code).toLowerCase()}`
+    )).size === 1;
     const mode = cleanGroupingMode(groupingMode);
 
     for (const row of groupRows) {
       const originalColor = resolvedRowColorName(row);
       const directColor = originalColor
         ? labelByIdentity.get(colorIdentityKey(originalColor)) || originalColor : "";
-      const inheritedColor = !directColor && singleKnownColor ? singleKnownColor : "";
+      const inheritedColor = !directColor && sameCode && singleKnownColor ? singleKnownColor : "";
       const colorCode = exportColorIdentityCode(row);
       const plainColor = directColor || inheritedColor;
       // Ugyanazon "multicolor / S" és "multicolor / M" érték nem szerepelhet
       // kétszer. A beszállítói 968 / 376 kóddal megkülönböztethető, valódi
       // színösszeállítások: a szöveg román címke marad, a kód ellenőrizhető.
-      const finalColor = separateByCode
-        ? `${plainColor || "Multicolor"} (${colorCode})`
+      const finalColor = separateByCode && !trustedColorName(row) && plainColor
+        ? `${plainColor} (${colorCode})`
         : plainColor;
       const originalGroupCode = productGroupCode(row, mode);
       const splitGroupCode = separateByCode && mode === "product_code"
@@ -1369,6 +1380,8 @@ async function loadExportCandidates(client, variantIds, selectionMode) {
        sc.supplier_color_code,
        sc.supplier_color_name,
        sc.supplier_size,
+       aif_master.name_ro AS master_color_name,
+       aif_master.color_id AS master_color_id,
        cc.mapped_color_name,
        COALESCE(
          v.attributes->>'customsTariffCode',
@@ -1401,6 +1414,8 @@ async function loadExportCandidates(client, variantIds, selectionMode) {
        ORDER BY sc.updated_at DESC NULLS LAST, sc.created_at DESC NULLS LAST
        LIMIT 1
      ) sc ON true
+     ${masterColorJoin}
+     -- Previous display labels are used only to preserve existing grouping.
      LEFT JOIN LATERAL (
        SELECT COALESCE(
          NULLIF(trim(ct.name_ro),''),
@@ -1427,7 +1442,7 @@ async function loadExportCandidates(client, variantIds, selectionMode) {
        AND lower(COALESCE(m.status,'active')) = 'active'
      GROUP BY v.id, m.id, b.id, c.id, subc.id,
               sc.supplier_product_code, sc.supplier_variant_code, sc.supplier_color_code, sc.supplier_color_name, sc.supplier_size,
-              cc.mapped_color_name,
+              aif_master.name_ro, aif_master.color_id, cc.mapped_color_name,
               svm.variant_id, svm.shopify_product_id, svm.shopify_variant_id, svm.shopify_inventory_item_id,
               svm.shopify_product_title, svm.shopify_variant_title, svm.sync_status
      ORDER BY COALESCE(b.name,''), m.title_ro, v.color_name, v.size`,
@@ -1475,8 +1490,7 @@ async function prepareExport(client, options = {}) {
   // Read all active siblings first; only then select the requested group(s).
   const rows = await loadExportCandidates(client, options.variantIds, "all_model_variants");
   // A Shopify felé csak ember által olvasható színnév mehet.
-  // A normalizáló a live színnév, supplier színnév és brand-color mapping alapján
-  // dolgozik; teljesen szín nélküli product-code csoportnál csak Méret opciót használ.
+  // Az AllIn színtörzse elsődleges. Teljesen szín nélküli csoportnál csak Méret opciót használunk.
   const safeTitleRows = rows.map((row) => {
     const selected = aifShopifyResolvedExportTitle(row);
     return {
@@ -2337,6 +2351,7 @@ export async function createAifShopifyProductExport(client, options = {}) {
             groupingMode: prepared.groupingMode,
             handle: item.handle,
             color: item.color_name || "",
+            masterColor: trustedColorName(item) ? item.color_name : null,
             size: item.size,
             internalSku: item.internal_sku,
             sku: item.sku,
@@ -2410,7 +2425,10 @@ export async function getAifShopifyProductExportCsv(client, exportId) {
     const savedVariantIds = new Set(exportableItems.map((row) => text(row.variant_id)));
     const liveSource = await loadExportCandidates(client, [...savedVariantIds], "all_model_variants");
     const groupMode = cleanGroupingMode(exportRow.summary?.groupingMode || "product_code");
-    const live = normalizeExportRowsForOptions(liveSource, groupMode);
+    // Historic downloads retain the original option labels and family checks.
+    const live = normalizeExportRowsForOptions(liveSource.map(row => ({
+      ...row, master_color_name: null, master_color_id: null, color_name: legacyExportColorName(row),
+    })), groupMode);
     const liveById = new Map(live.map((row) => [text(row.variant_id), row]));
     const savedGroupKeys = new Set();
     for (const stored of exportableItems) {
@@ -4993,6 +5011,19 @@ async function enqueueInitialMiercureaProductExportStock(client, variantId, quan
   );
 }
 
+function exportMetadataColors(item, variant) {
+  const master = text(item.snapshot?.masterColor);
+  if (!master) return displayColorValues([
+    text(item.snapshot?.color), text(item.live_color_name), text(item.live_supplier_color_name),
+  ]);
+  // Reconciliation can run much later than the CSV import. Do not write an
+  // obsolete color (or a partial color list) when the assignment has changed.
+  if (!item.color_source_active || trustedColorName(item) !== master ||
+      text(variant.sku) !== text(item.sku) || text(variant.product?.handle) !== text(item.handle) ||
+      (text(variant.barcode) && text(variant.barcode) !== text(item.sku))) return null;
+  return [master];
+}
+
 export async function reconcileAifShopifyProductExport(client, exportId, options = {}) {
   await ensureAifShopifyExportSchema(client);
   const metadataOnly = bool(options.metadataOnly, false);
@@ -5005,7 +5036,11 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
        b.name AS live_brand_name,
        b.code AS live_brand_code,
        v.color_name AS live_color_name,
-       v.color_code AS live_color_code,
+       v.color_code,
+       aif_master.name_ro AS master_color_name,
+       aif_master.color_id AS master_color_id,
+       (v.model_id=e.model_id AND v.status='active' AND m.status='active'
+         AND trim(v.barcode)=trim(e.sku)) AS color_source_active,
        sc.supplier_color_name AS live_supplier_color_name,
        sc.supplier_color_code AS live_supplier_color_code,
        sc.supplier_product_code AS live_supplier_product_code,
@@ -5021,6 +5056,7 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
      FROM aif_shopify_product_export_items e
      JOIN aif_product_variants v ON v.id=e.variant_id
      JOIN aif_product_models m ON m.id=v.model_id
+     ${masterColorJoin}
      LEFT JOIN aif_brands b ON b.id=m.brand_id
      LEFT JOIN aif_categories c ON c.id=m.category_id
      LEFT JOIN aif_categories subc ON subc.id=m.subcategory_id
@@ -5128,11 +5164,7 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
         productId,
         modelId: item.model_id,
         brand: text(item.snapshot?.brand || item.live_brand_name || item.live_brand_code),
-        colors: displayColorValues([
-          text(item.snapshot?.color),
-          text(item.live_color_name),
-          text(item.live_supplier_color_name),
-        ]),
+        colors: exportMetadataColors(item, variant),
         sizes: unique([text(item.snapshot?.size), text(item.live_size)]),
         materials: unique([text(item.snapshot?.material), text(item.live_material)]),
         genders: unique([
@@ -5221,7 +5253,8 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
       productTasks.set(productId, existingTask ? {
         ...existingTask,
         brand: existingTask.brand || taskData.brand,
-        colors: unique([...(existingTask.colors || []), ...taskData.colors]),
+        colors: existingTask.colors && taskData.colors
+          ? unique([...existingTask.colors, ...taskData.colors]) : null,
         sizes: unique([...(existingTask.sizes || []), ...taskData.sizes]),
         materials: unique([...(existingTask.materials || []), ...taskData.materials]),
         genders: unique([...(existingTask.genders || []), ...taskData.genders]),

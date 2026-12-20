@@ -13,6 +13,7 @@ import { processAifShopifyWarehouseBatch } from "./aifShopifyWarehouse.js";
 
 import { processAifShopifyPriceSyncBatch } from "./aifShopifyPriceSync.js";
 import { processAifShopifyPrpSyncBatch } from "./aifShopifyPrp.js";
+import { processAifShopifyColorSync } from "./aifShopifyColorSync.js";
 
 const GLOBAL_STATE_KEY = Symbol.for("allin.shopify.embeddedWorker");
 
@@ -267,6 +268,25 @@ async function tick(state) {
       }
     }
 
+    // Keep catalog maintenance last. A failed color check never changes
+    // stock worker health or prevents orders, prices or PRP from syncing.
+    if (outbound.enabled && !outbound.blocked && !outbound.held && !outbound.errors &&
+        !warehouse.errors && !orders.errors && Date.now() >= state.nextColorSyncAt) {
+      state.nextColorSyncAt = Date.now() + 60000;
+      try {
+        const color = await processAifShopifyColorSync(state.pool);
+        if (!["idle", "disabled", "retry"].includes(color.status)) {
+          state.nextColorSyncAt = Date.now() + (color.status === "busy" ? 10000 : 5000);
+        }
+        if (color.status === "retry") console.error("AIF Shopify color retry", color.productId, color.error);
+        else if (color.status === "changed" || color.status === "partial") {
+          console.log("AIF Shopify colors", JSON.stringify(color));
+        }
+      } catch (error) {
+        console.error("AIF Shopify color sync error", error?.message || String(error));
+      }
+    }
+
     if (!inbound.enabled && !orders.enabled && !outbound.enabled) {
       schedule(state, state.disabledDelayMs);
     } else {
@@ -356,6 +376,7 @@ export function startAifShopifyEmbeddedWorker(pool, options = {}) {
     lastNewnessSyncAt: 0,
     lastPriceSyncAt: 0,
     lastPrpSyncAt: 0,
+    nextColorSyncAt: 0,
     imageBacklogSeeded: false,
   };
 
