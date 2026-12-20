@@ -1,5 +1,7 @@
 import { priceShopCart, splitShopSaleLine } from "../lib/aifSalePricing.js";
 import { ensureAifPrpSchema, parsePrpRon, readPrpRon, PRP_ERROR } from "../lib/aifPrp.js";
+import { prepareAifExportPrp, syncAifPrpIds, aifShopifyPrpEnabled } from "../lib/aifShopifyPrp.js";
+import { fillPrpSizes } from "../lib/aifPrpSizes.js";
 import { registerPrpImport } from "./aif/prpImport.js";
 import { registerImageRefreshRoutes } from "../lib/aifShopifyImageRefresh.js";
 import { registerAifHourlySales } from "../lib/aifHourlySales.js";
@@ -12365,7 +12367,15 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     );
     const st = state.rows[0] || { total_rows: 0, committed_rows: 0, error_rows: 0, remaining_rows: 0 };
 
+    let prpFilled = [];
     if (Number(st.remaining_rows || 0) <= 0 && Number(st.total_rows || 0) > 0) {
+      // Wait until every reviewed row, including later sizes with an explicit
+      // Excel PRP, has been persisted. A partial batch must never decide it.
+      const {rows: priced} = await client.query(
+        `SELECT DISTINCT variant_id::text AS id FROM aif_import_rows
+         WHERE batch_id=$1 AND status='committed' AND variant_id IS NOT NULL
+           AND nullif(btrim(normalized->>'prpRon'),'') IS NOT NULL`, [batchId]);
+      if (priced.length) prpFilled = await fillPrpSizes(client, priced.map(r => r.id));
       await client.query(
         `UPDATE aif_import_batches
          SET status='committed', committed_at=COALESCE(committed_at, now()), error_count=0, updated_at=now()
@@ -12409,6 +12419,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
 
     return {
       committed,
+      prpFilled,
       totalRows: Number(st.total_rows || 0),
       committedRows: Number(st.committed_rows || 0),
       remainingRows: Number(st.remaining_rows || 0),
@@ -16659,8 +16670,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         savedStockRows.push({ locationId: stockRow.location.id, locationCode: stockRow.location.code, locationName: stockRow.location.name, qty: stockRow.qty });
       }
 
+      const prpFilled = await fillPrpSizes(client, [variantId], {onlySupplied: prpRon == null});
       await client.query("COMMIT");
-      res.json({ ok: true, variantId, modelId, qty: savedQty, stockRows: savedStockRows });
+      res.json({ ok: true, variantId, modelId, prpFilled, qty: savedQty, stockRows: savedStockRows });
     } catch (e) {
       try { await client.query("ROLLBACK"); } catch {}
       if (e?.code === "barcode_conflict" || e?.code === "23505") {
@@ -18073,7 +18085,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     try {
       await client.query("BEGIN");
       await ensureSnCodSchema(client);
-      if (galleryProvided || primaryProvided) {
+      if (galleryProvided || primaryProvided || (hasPrp && prpRon != null)) {
         const galleryPreflight = await client.query(`
           SELECT model_id::text FROM aif_product_variants
           WHERE id::text=$1 OR internal_sku=$1 OR barcode=$1 LIMIT 1`, [id]);
@@ -18103,10 +18115,14 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       if (hasPrp && Object.keys(body).every(key => key === "prpRon" || key === "prp_ron")) {
         // Changing the recommendation alone must not trigger activation, gallery,
         // sale-price ledger, Shopify price changes or stock movements.
-        await client.query(`UPDATE aif_product_variants SET prp_ron=$2, updated_at=now()
+        await client.query(`UPDATE aif_product_variants SET prp_ron=$2, updated_at=now(),
+            attributes=CASE WHEN $2::numeric IS NULL
+              THEN coalesce(attributes,'{}'::jsonb) || '{"prpManuallyCleared":true}'::jsonb
+              ELSE coalesce(attributes,'{}'::jsonb) - 'prpManuallyCleared' END
           WHERE id=$1 AND prp_ron IS DISTINCT FROM $2::numeric`, [variantId, prpRon]);
+        const prpFilled = prpRon == null ? [] : await fillPrpSizes(client, [variantId]);
         await client.query("COMMIT");
-        return res.json({ ok: true, prpRon, updatedGalleryVariantIds: [] });
+        return res.json({ ok: true, prpRon, prpFilled, updatedGalleryVariantIds: [] });
       }
       const modelId = current.rows[0].model_id;
       const previousBuyPrice = current.rows[0].buy_price;
@@ -18259,7 +18275,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       }
       if (buyPriceProvided) addVariant("buy_price", nextBuyPrice);
       if (sellPriceProvided) addVariant("sell_price", nextSellPrice);
-      if (hasPrp) addVariant("prp_ron", prpRon);
+      if (hasPrp) {
+        addVariant("prp_ron", prpRon);
+        variantAttributePatch.prpManuallyCleared = prpRon == null;
+      }
       if (compareAtPriceProvided) addVariant("compare_at_price", nextCompareAtPrice);
       if (body.weightGrams !== undefined || body.weight_grams !== undefined) addVariant("weight_grams", toInt(body.weightGrams ?? body.weight_grams));
       // A régi image_url mező továbbra is mindig a kijelölt fő kép.
@@ -18592,8 +18611,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         sharedGalleryPrevious = galleryResult.previous;
         if (sharedGalleryPrevious.length) await aifQueueGalleryChanges(client, sharedGalleryPrevious);
       }
+      const prpFilled = hasPrp && prpRon != null ? await fillPrpSizes(client, [variantId]) : [];
       await client.query("COMMIT");
-      res.json({ ok: true, prpRon, productCode: manualProductCodeProvided ? manualProductCode : undefined,
+      res.json({ ok: true, prpRon, prpFilled, productCode: manualProductCodeProvided ? manualProductCode : undefined,
         updatedGalleryVariantIds: sharedGalleryPrevious.map(row => row.variantId) });
     } catch (e) {
       try { await client.query("ROLLBACK"); } catch {}
@@ -25437,17 +25457,33 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
 
   router.post("/shopify/product-exports/:id/reconcile", requireAdminOrSecret, async (req, res) => {
     const client = await pool.connect();
+    let queued=[];
     try {
       const result = await reconcileAifShopifyProductExport(client, req.params.id, {
         enqueueStock: req.body?.enqueueStock !== false && req.body?.enqueue_stock !== false,
       });
       if (!result) return res.status(404).json({ error: "Shopify export nem található." });
-      res.json(result);
+      const {prpVariantIds=[], ...reply}=result;
+      if (prpVariantIds.length) {
+        try {
+          const filled=await prepareAifExportPrp(client,prpVariantIds);
+          if (aifShopifyPrpEnabled()) queued=prpVariantIds;
+          reply.prp={filled,queued:queued.length};
+        } catch (e) {
+          console.error("AIF export PRP preparation failed",e);
+          reply.prp={error:"A PRP ellenőrzését meg kell ismételni."};
+          reply.productWarnings=[...(reply.productWarnings||[]),{message:reply.prp.error}];
+        }
+      }
+      res.json(reply);
     } catch (e) {
       console.error("AIF Shopify product export reconcile failed", e);
       res.status(Number(e?.statusCode || 500)).json({ error: e?.message || "A Shopify import utáni párosítás nem sikerült.", code: e?.code || null });
     } finally {
       client.release();
+      if (queued.length) {
+        void syncAifPrpIds(pool,queued).catch(e=>console.error("AIF export PRP sync failed",e));
+      }
     }
   });
 
