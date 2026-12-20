@@ -12,6 +12,7 @@ import { processAifShopifyOrderBatch } from "./aifShopifyOrders.js";
 import { processAifShopifyWarehouseBatch } from "./aifShopifyWarehouse.js";
 
 import { processAifShopifyPriceSyncBatch } from "./aifShopifyPriceSync.js";
+import { processAifShopifyPrpSyncBatch } from "./aifShopifyPrp.js";
 
 const GLOBAL_STATE_KEY = Symbol.for("allin.shopify.embeddedWorker");
 
@@ -173,6 +174,22 @@ async function tick(state) {
       } catch (error) {
         state.lastPriceSyncAt = Date.now() + 25000;
         console.error("AIF Shopify price sync batch error", error?.message || String(error));
+      }
+    }
+
+    // PRP is a separate, optional storefront reference price. A missing field
+    // or a Shopify error cannot fail the stock or selling-price batch.
+    if (Date.now() - state.lastPrpSyncAt >= 15000) {
+      state.lastPrpSyncAt = Date.now();
+      try {
+        const prp = await processAifShopifyPrpSyncBatch(state.pool);
+        if (prp.processed) {
+          const log = prp.blocked || prp.retry ? console.warn : console.log;
+          log("AIF Shopify PRP batch", JSON.stringify({ instanceId:state.instanceId, ...prp }));
+        }
+      } catch (error) {
+        state.lastPrpSyncAt = Date.now() + 45000;
+        console.error("AIF Shopify PRP sync error", error?.message || String(error));
       }
     }
 
@@ -338,6 +355,7 @@ export function startAifShopifyEmbeddedWorker(pool, options = {}) {
 
     lastNewnessSyncAt: 0,
     lastPriceSyncAt: 0,
+    lastPrpSyncAt: 0,
     imageBacklogSeeded: false,
   };
 
