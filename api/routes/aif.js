@@ -36082,7 +36082,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            LIMIT 1`,
           [id, location.id, restrictToActor, sessionActor]
         );
-        if (!header.rowCount) return res.status(404).json({ error: "A csere nem található ennél az üzletnél vagy eladónál." });
+        if (!header.rowCount) return res.status(404).json({ error: "A bizonylat nem található ennél az üzletnél vagy eladónál." });
         let e = header.rows[0];
         // One batch can have several returned items but only one financial header.
         let returnHeaders = [e];
@@ -36098,7 +36098,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           const primary = batch.rows.filter(row => row.original_snapshot?.returnBatchPrimary === true);
           const expectedCount = aifNumber(primary[0]?.original_snapshot?.returnBatchCount);
           if (primary.length !== 1 || (expectedCount > 0 && batch.rows.length !== expectedCount)) {
-            return res.status(409).json({ error: "A csere összetartozó tételei hiányosak, ellenőrzés szükséges." });
+            return res.status(409).json({ error: "A bizonylat összetartozó tételei hiányosak, ellenőrzés szükséges." });
           }
           returnHeaders = batch.rows;
           e = primary[0];
@@ -36109,10 +36109,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
             `SELECT
                ${commonLineSelect("el")},
                el.quantity,
-               COALESCE((el.raw->'discount'->>'listPrice')::numeric, el.unit_price) AS list_price,
+               COALESCE(CASE WHEN el.raw->'discount'->>'listPrice' ~ '^[0-9]+([.][0-9]+)?$' THEN (el.raw->'discount'->>'listPrice')::numeric END, el.unit_price) AS list_price,
                el.unit_price,
-               COALESCE((el.raw->'discount'->>'unitDiscount')::numeric, 0) AS discount_amount,
-               COALESCE((el.raw->'discount'->>'discountPercent')::numeric, 0) AS discount_percent,
+               COALESCE(CASE WHEN el.raw->'discount'->>'unitDiscount' ~ '^[0-9]+([.][0-9]+)?$' THEN (el.raw->'discount'->>'unitDiscount')::numeric END, 0) AS discount_amount,
+               COALESCE(CASE WHEN el.raw->'discount'->>'discountPercent' ~ '^[0-9]+([.][0-9]+)?$' THEN (el.raw->'discount'->>'discountPercent')::numeric END, 0) AS discount_percent,
                el.line_total
              FROM aif_shop_exchange_lines el
              LEFT JOIN aif_product_variants v ON v.id=el.variant_id
@@ -36144,7 +36144,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
                LIMIT 1
              ) model_image ON true
              WHERE el.exchange_id=$1
-             ORDER BY el.line_no ASC`,
+             ORDER BY el.line_no ASC, el.id ASC`,
             [e.id]
           ),
           pool.query(
@@ -36185,9 +36185,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
                  v2.updated_at DESC NULLS LAST
                LIMIT 1
              ) model_image ON true
-             WHERE sl.id=$1
-             LIMIT 1`,
-            [e.source_sale_line_id]
+             WHERE sl.id=ANY($1::uuid[])`,
+            [returnHeaders.map(row => row.source_sale_line_id).filter(Boolean)]
           ),
           pool.query(
             `SELECT method, direction, amount, created_at AS paid_at
@@ -36227,11 +36226,11 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           paidAt: row.paid_at ? new Date(row.paid_at).toISOString() : null,
         }));
         const replacementLines = linesResult.rows.map(mapLine);
-        const originalLine = returnedResult.rows[0] ? mapLine(returnedResult.rows[0]) : null;
+        const sourceLines = new Map(returnedResult.rows.map(row => [String(row.id), mapLine(row)]));
         const returnedLines = returnHeaders.map((row) => {
           const snapshot = row.original_snapshot || {};
           const product = snapshot.product || {};
-          const fallback = String(row.id) === String(e.id) ? originalLine : null;
+          const fallback = sourceLines.get(String(row.source_sale_line_id));
           return {
             ...fallback,
             id: String(row.id),
@@ -36258,9 +36257,11 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         const replacementSubtotal = aifRoundMoney(replacementLines.reduce((sum, line) => sum + line.listPrice * line.quantity, 0));
         const paymentLabel = payments.length
           ? Array.from(new Set(payments.map((row) => row.label))).join(", ")
-          : e.settlement_direction === "none"
-            ? "Értékazonos csere"
-            : "Csere különbözet";
+          : aifNumber(e.settlement_amount) > 0 && e.settlement_method
+            ? aifPaymentMethodLabel(e.settlement_method)
+            : aifNumber(e.original_snapshot?.voucherRefund?.restored) > 0 ? "Utalvány"
+            : !replacementLines.length ? "Visszáru"
+            : aifNumber(e.difference) === 0 ? "Értékazonos csere" : "Csere különbözet";
 
         return res.json({
           ok: true,
@@ -36296,6 +36297,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
             settlementMethod: e.settlement_method || null,
             settlementAmount: aifNumber(e.settlement_amount),
             voucherRestored: aifNumber(e.original_snapshot?.voucherRefund?.restored),
+            creditReturn: e.original_snapshot?.source === "shop_customer_credit_return",
           },
           location: { id: String(location.id), code: location.code, name: location.name },
         });
@@ -37001,26 +37003,30 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
              'exchange'::text AS record_type,
              COALESCE(NULLIF(el.product_title,''), NULLIF(el.product_code,''), 'Ismeretlen termék') AS title,
              el.product_code,
+             el.barcode,
              el.brand_name,
              COALESCE(NULLIF(subc.name_hu,''), NULLIF(subc.name_ro,'')) AS subcategory_name,
              el.color_name,
              el.size,
              COALESCE(NULLIF(el.image_url,''), NULLIF(v.image_url,'')) AS image_url,
              el.quantity::numeric AS qty,
-             COALESCE(el.unit_price,0)::numeric AS list_price,
+             price.list_price,
              COALESCE(el.unit_price,0)::numeric AS unit_price,
-             COALESCE(el.line_total,0)::numeric AS list_total,
-             0::numeric AS discount_percent,
+             (price.list_price * el.quantity)::numeric AS list_total,
+             COALESCE(CASE WHEN el.raw->'discount'->>'discountPercent' ~ '^[0-9]+([.][0-9]+)?$' THEN (el.raw->'discount'->>'discountPercent')::numeric END,0) AS discount_percent,
              COALESCE(el.line_total,0)::numeric AS revenue,
              COALESCE(el.line_total,0)::numeric AS net_total,
-             0::numeric AS discount_total,
+             GREATEST(price.list_price * el.quantity - el.line_total,0)::numeric AS discount_total,
              1::int AS transactions
            FROM filtered_exchanges e
            JOIN aif_shop_exchange_lines el ON el.exchange_id=e.id
+           CROSS JOIN LATERAL (
+             SELECT COALESCE(CASE WHEN el.raw->'discount'->>'listPrice' ~ '^[0-9]+([.][0-9]+)?$' THEN (el.raw->'discount'->>'listPrice')::numeric END,el.unit_price,0) AS list_price
+           ) price
            LEFT JOIN aif_product_variants v ON v.id=el.variant_id
            LEFT JOIN aif_product_models m ON m.id=v.model_id
            LEFT JOIN aif_categories subc ON subc.id=m.subcategory_id
-           ORDER BY e.created_at DESC, el.line_no ASC`,
+           ORDER BY e.created_at DESC, el.line_no ASC, el.id ASC`,
           baseArgs
         ),
         pool.query(
@@ -37336,7 +37342,19 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           baseArgs
         ),
         pool.query(
-          `SELECT
+          // A közös visszavételhez egy pénzügyi fejléc tartozik. A kimutatás
+          // összegeit nem ezekből a megjelenítésre szolgáló sorokból képezzük.
+          `WITH receipts AS (
+             SELECT e.*,
+               SUM(e.return_credit) OVER receipt AS returned_total,
+               SUM(e.returned_qty) OVER receipt AS returned_items,
+               COUNT(*) OVER receipt AS returned_line_count
+             FROM aif_shop_exchanges e
+             WHERE ${exchangeFilter}
+             WINDOW receipt AS (PARTITION BY e.location_id, e.actor,
+               COALESCE(NULLIF(e.original_snapshot->>'returnBatchId',''), e.id::text))
+           )
+           SELECT
              e.id,
              e.exchange_number AS sale_number,
              e.created_at AS sold_at,
@@ -37349,27 +37367,38 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
              0::numeric AS balance_due,
              'paid'::text AS payment_status,
              'exchange'::text AS sale_type,
-             COALESCE(lines.line_count,0)::int AS line_count,
-             COALESCE(lines.item_count,0)::int AS item_count,
-             CASE
-               WHEN e.settlement_direction='in' THEN
-                 CASE e.settlement_method
-                   WHEN 'cash' THEN 'Készpénz'
-                   WHEN 'card' THEN 'Bankkártya'
-                   WHEN 'bank_transfer' THEN 'Átutalás'
-                   ELSE 'Csere különbözet'
-                 END
-               WHEN e.settlement_direction='out' THEN 'Visszafizetett különbözet'
-               ELSE 'Értékazonos csere'
-             END AS payment_label,
-             'exchange'::text AS record_type
-           FROM aif_shop_exchanges e
-           LEFT JOIN LATERAL (
+             'exchange'::text AS record_type,
+             lines.line_count,
+             lines.item_count,
+             (lines.line_count=0) AS exchange_return_only,
+             e.returned_total AS return_credit,
+             e.returned_items AS returned_qty,
+             e.returned_line_count,
+             e.replacement_total, e.difference AS exchange_difference,
+             e.settlement_direction, e.settlement_method, e.settlement_amount,
+             e.original_snapshot->'voucherRefund'->>'restored' AS voucher_restored,
+             e.original_snapshot->>'source' = 'shop_customer_credit_return' AS credit_return,
+             COALESCE(NULLIF(e.original_snapshot->'product'->>'title',''),NULLIF(src.product_title,''),NULLIF(m.title_ro,''),src.product_code,'Ismeretlen termék') AS title,
+             COALESCE(NULLIF(e.original_snapshot->'product'->>'productCode',''),src.product_code) AS product_code,
+             COALESCE(NULLIF(e.original_snapshot->'product'->>'barcode',''),src.barcode,v.barcode) AS barcode,
+             COALESCE(NULLIF(e.original_snapshot->'product'->>'brandName',''),src.brand_name,b.name) AS brand_name,
+             COALESCE(NULLIF(src.subcategory_name,''),NULLIF(subc.name_hu,''),subc.name_ro) AS subcategory_name,
+             COALESCE(NULLIF(e.original_snapshot->'product'->>'colorName',''),src.color_name,v.color_name) AS color_name,
+             COALESCE(NULLIF(e.original_snapshot->'product'->>'size',''),src.size,v.size) AS size,
+             COALESCE(NULLIF(e.original_snapshot->'product'->>'imageUrl',''),NULLIF(src.image_url,''),NULLIF(v.image_url,'')) AS image_url
+           FROM receipts e
+           LEFT JOIN aif_shop_sale_lines src ON src.id=e.source_sale_line_id
+           LEFT JOIN aif_product_variants v ON v.id=e.source_variant_id
+           LEFT JOIN aif_product_models m ON m.id=v.model_id
+           LEFT JOIN aif_brands b ON b.id=m.brand_id
+           LEFT JOIN aif_categories subc ON subc.id=m.subcategory_id
+           CROSS JOIN LATERAL (
              SELECT count(*)::int AS line_count, COALESCE(sum(el.quantity),0)::int AS item_count
              FROM aif_shop_exchange_lines el
              WHERE el.exchange_id=e.id
-           ) lines ON true
-           WHERE ${exchangeFilter}`,
+           ) lines
+           WHERE NULLIF(e.original_snapshot->>'returnBatchId','') IS NULL
+              OR e.original_snapshot->>'returnBatchPrimary'='true'`,
           baseArgs
         ),
         aifLoadDailyCreditHistory(pool, { locationId: location.id, date, employee }),
@@ -37463,11 +37492,48 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           money_transferred_to:t.to_actor,money_transfer_decided_at:t.decided_at} : row;
       };
       const incomingRows=ownTransferImpact.filter(t=>t.sign>0).map(aifSellerTransferLineProjection);
+      // A csere az elvitt termékekkel szerepel. Ha nem volt elvitel,
+      // a visszahozott áru külön megjelenítési sort kap, eladási bevétel nélkül.
+      const exchangeReceipts = new Map();
+      const returnOnlyRows = [];
+      for (const receipt of exchangeSalesResult.rows) {
+        const id = String(receipt.id);
+        const method = receipt.settlement_method;
+        receipt.payment_label = method && aifNumber(receipt.settlement_amount) > 0
+          ? aifPaymentMethodLabel(method)
+          : aifNumber(receipt.voucher_restored) > 0 ? "Utalvány"
+          : receipt.credit_return ? "Tartozás csökkentése"
+          : receipt.exchange_return_only ? "Visszáru"
+          : aifNumber(receipt.total) === 0 ? "Értékazonos csere" : "Csere különbözet";
+        exchangeReceipts.set(id, receipt);
+        if (!receipt.exchange_return_only) continue;
+        returnOnlyRows.push({
+          ...receipt, key: 'exchange-return:' + id, line_id: 'exchange-return:' + id,
+          sale_id: id, qty: receipt.returned_qty, transactions: 0,
+          revenue: 0, net_total: 0, list_total: 0,
+        });
+      }
+      const exchangeInfo = receipt => receipt ? {
+        exchangeReturnOnly: receipt.exchange_return_only === true,
+        returnedQty: aifNumber(receipt.returned_qty),
+        returnedLineCount: aifNumber(receipt.returned_line_count),
+        replacementLineCount: aifNumber(receipt.line_count),
+        returnCredit: aifNumber(receipt.return_credit),
+        replacementTotal: aifNumber(receipt.replacement_total),
+        exchangeDifference: aifNumber(receipt.exchange_difference),
+        settlementDirection: receipt.settlement_direction || null,
+        settlementMethod: receipt.settlement_method || null,
+        settlementAmount: aifNumber(receipt.settlement_amount),
+        voucherRestored: aifNumber(receipt.voucher_restored),
+        creditReturn: receipt.credit_return === true,
+        paymentLabel: receipt.payment_label,
+      } : {};
       const productLineRows = [
         ...productLinesResult.rows.filter(r=>!outgoingIds.has(String(r.line_id))).map(annotateMoneyTransfer),
         ...incomingRows.map(annotateMoneyTransfer),
         ...creditHistory.productLines,
         ...exchangeProductLinesResult.rows,
+        ...returnOnlyRows,
         ...settlementProductLinesResult.rows,
       ].sort((a, b) => new Date(b.sold_at || 0).getTime() - new Date(a.sold_at || 0).getTime());
 
@@ -37683,6 +37749,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           moneyTransferredTo: row.money_transferred_to || null,
           moneyTransferDecidedAt: row.money_transfer_decided_at ? new Date(row.money_transfer_decided_at).toISOString() : null,
           stockEffect: aifNumber(row.stock_effect),
+          ...(row.record_type === "exchange" ? {
+            ...exchangeInfo(exchangeReceipts.get(String(row.sale_id))),
+            barcode: row.barcode || null,
+          } : {}),
         })),
         sales: saleRows.map((row) => ({
           id: String(row.id),
@@ -37708,6 +37778,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
           paymentLabel: row.payment_label,
           cashCardPayment: row.cash_card_payment || null,
           recordType: row.record_type || "sale",
+          ...(row.record_type === "exchange" ? exchangeInfo(row) : {}),
         })),
       });
     } catch (error) {
