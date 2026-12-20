@@ -1,4 +1,4 @@
-import { priceShopCart, splitShopSaleLine } from "../lib/aifSalePricing.js";
+aimport { priceShopCart, splitShopSaleLine } from "../lib/aifSalePricing.js";
 import { registerImageRefreshRoutes } from "../lib/aifShopifyImageRefresh.js";
 import { registerAifHourlySales } from "../lib/aifHourlySales.js";
 import { receptionDateKey, validateReceptionChronology } from "../lib/aifReceptionChronology.js";
@@ -21,7 +21,7 @@ import createAifShopifyWarehouseReadRouter from "./aif/shopifyWarehouseRead.js";
 import createAifLegacyExportRouter from "./aif/legacyExport.js";
 import createAifGiveawaysRouter from "./aif/giveaways.js";
 import { createHash, randomUUID } from "node:crypto";
-import { aifImageGallery, aifImageUrl, aifValidatedGallery, aifGalleryFamilyKey } from "../lib/aifImageGallery.js";
+import { aifImageGallery, aifImageUrl, aifValidatedGallery, aifGalleryFamilyKey, aifGalleryIdentityPart } from "../lib/aifImageGallery.js";
 import { ensureAifShopifyImageSchema, enqueueAifShopifyImagesForVariant } from "../lib/aifShopifyImages.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -11392,6 +11392,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       for (const row of rows.rows || []) addMerged(row);
       const mergedRows = Array.from(merged.values()).sort((a, b) => Number(a.import_row_no || 0) - Number(b.import_row_no || 0));
 
+      await aifWarehouseThumbnails(mergedRows);
       const variantIds = Array.from(new Set(mergedRows.map((row) => text(row.variant_id)).filter(Boolean)));
       const totalQty = mergedRows.reduce((sum, row) => sum + Number(row.import_qty || 0), 0);
       res.json({
@@ -17512,11 +17513,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     return r.rows[0] || null;
   }
 
-  async function aifGalleryFamily(client, variantId, { lock = false, supplierProductCode = null } = {}) {
-    const identity = await aifGalleryOwnerModel(client, variantId);
-    if (!identity) return null;
-    if (lock) await aifGalleryModelLock(client, identity.model_id);
-    const r = await client.query(`
+  // Az adatlap és a raktárlista ugyanazzal a beszállítói kóddal csoportosít.
+  // A listán megjelenő kódot kézi vagy importált érték is felülírhatja.
+  const aifGalleryRowsSql = `
       SELECT v.id::text AS id, v.model_id::text AS model_id,
              v.color_code,v.color_name,v.size,v.status,v.image_url,v.images,
              sc.supplier_product_code
@@ -17527,54 +17526,97 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         WHERE s.variant_id=v.id AND COALESCE(s.is_active,true)=true
         ORDER BY s.updated_at DESC NULLS LAST,s.created_at DESC NULLS LAST
         LIMIT 1
-      ) sc ON true
+      ) sc ON true`;
+
+  // AIF_MISSING_COLOR_GALLERY_FAMILY_V27_20261125
+  // Együttesen érkezhet több modell, de név csak azonos modell, színkód
+  // és termékkód mellett, egyetlen egyértelmű színnévből egészíthető ki.
+  function aifGalleryFamiliesById(rows) {
+    const names = new Map();
+    const indexed = rows.map(row => {
+      const code = aifGalleryIdentityPart(row.color_code);
+      const product = aifGalleryIdentityPart(row.supplier_product_code);
+      const name = aifGalleryIdentityPart(row.color_name);
+      const group = code && product && row.model_id
+        ? JSON.stringify([row.model_id, code, product]) : null;
+      const named = name && name !== code;
+      if (group && named && row.status !== 'archived') {
+        if (!names.has(group)) names.set(group, new Map());
+        names.get(group).set(name, String(row.color_name).trim());
+      }
+      return { row, missingNameGroup: named ? null : group };
+    });
+
+    const families = new Map();
+    const byId = new Map();
+    for (const { row, missingNameGroup } of indexed) {
+      const candidates = names.get(missingNameGroup);
+      const owner = candidates?.size === 1
+        ? { ...row, color_name: candidates.values().next().value } : row;
+      const familyKey = aifGalleryFamilyKey(owner);
+      // Az azonosíthatatlan vagy archivált sor csak saját képet használhat.
+      const key = familyKey && owner.status !== 'archived' ? familyKey : owner.id;
+      if (!families.has(key)) families.set(key, { siblings: [], sources: new Map() });
+      const { siblings, sources } = families.get(key);
+      siblings.push(owner);
+      byId.set(owner.id, { owner, siblings, sources, familyKey });
+      const gallery = aifImageGallery(owner.images, owner.image_url);
+      if (!gallery.length) continue;
+      const signature = JSON.stringify(gallery);
+      if (!sources.has(signature)) sources.set(signature, { gallery, variants: [] });
+      sources.get(signature).variants.push({ id: owner.id, size: owner.size });
+    }
+    return byId;
+  }
+
+  async function aifGalleryFamily(client, variantId, { lock = false, supplierProductCode = null } = {}) {
+    const identity = await aifGalleryOwnerModel(client, variantId);
+    if (!identity) return null;
+    if (lock) await aifGalleryModelLock(client, identity.model_id);
+    const r = await client.query(`
+      ${aifGalleryRowsSql}
       WHERE v.model_id=$1::uuid
       ORDER BY v.id
       ${lock ? 'FOR UPDATE OF v' : ''}
     `, [identity.model_id]);
-    const owner = r.rows.find(row => row.id === identity.id);
-    if (!owner) return null;
-    // AIF_MISSING_COLOR_GALLERY_FAMILY_V27_20261125
-    // A korabban beimportalt, hianyzo szinnevu meret is megkaphatja a helyes
-    // csaladi kepet, de KIZAROLAG azonos modell/szinkod/beszallitoi kod
-    // eseten, ha a neves testvervaltozatok mindenkeppen egyetertenek.
-    // Ez az olvasasi feloldas nem ir adatbazist, nem cserel meg letezo kepet.
-    const linkedRows = r.rows.map(row => row.id === owner.id
+    const linkedRows = r.rows.map(row => row.id === identity.id
       ? { ...row, supplier_product_code: row.supplier_product_code || supplierProductCode }
       : row);
-    const galleryColorIdentity = (value) => String(value || '').trim().normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ');
-    const resolvedRows = linkedRows.map(row => {
-      const code = galleryColorIdentity(row.color_code);
-      const product = galleryColorIdentity(row.supplier_product_code);
-      const existingName = galleryColorIdentity(row.color_name);
-      if (!code || !product || (existingName && existingName !== code)) return row;
-      const siblingsWithName = linkedRows.filter(peer =>
-        peer.status !== 'archived' &&
-        galleryColorIdentity(peer.color_code) === code &&
-        galleryColorIdentity(peer.supplier_product_code) === product &&
-        galleryColorIdentity(peer.color_name) &&
-        galleryColorIdentity(peer.color_name) !== code);
-      const names = new Map();
-      for (const peer of siblingsWithName) {
-        names.set(galleryColorIdentity(peer.color_name), String(peer.color_name).trim());
-      }
-      return names.size === 1 ? { ...row, color_name: [...names.values()][0] } : row;
-    });
-    const effectiveOwner = resolvedRows.find(row => row.id === identity.id);
-    const familyKey = aifGalleryFamilyKey(effectiveOwner);
-    const siblings = familyKey && owner.status !== 'archived'
-      ? resolvedRows.filter(row => row.status !== 'archived' && aifGalleryFamilyKey(row) === familyKey)
-      : [effectiveOwner];
-    const sources = new Map();
-    for (const row of siblings) {
-      const gallery = aifImageGallery(row.images, row.image_url);
-      if (!gallery.length) continue;
-      const key = JSON.stringify(gallery);
-      if (!sources.has(key)) sources.set(key, { gallery, variants: [] });
-      sources.get(key).variants.push({ id: row.id, size: row.size });
+    return aifGalleryFamiliesById(linkedRows).get(identity.id) || null;
+  }
+
+  // AIF_WAREHOUSE_SHARED_THUMBNAILS_20261220
+  // Legfeljebb egy olvasás oldalanként. A forrásméret másik lapon is lehet.
+  // Csak a válasz bélyegképe változik, nincs mentés vagy Shopify-feladat.
+  async function aifWarehouseThumbnails(items) {
+    const ids = [...new Set(items.map(item => item.variant_id).filter(Boolean))];
+    if (!ids.length) return;
+    let result;
+    try {
+      result = await aifBoundedCatalogSelect(pool, `
+        ${aifGalleryRowsSql}
+        WHERE v.status IS DISTINCT FROM 'archived'
+          AND v.model_id IN (
+            SELECT target.model_id
+            FROM aif_product_variants target
+            WHERE target.id = ANY($1::uuid[])
+              AND (NULLIF(btrim(target.image_url), '') IS NULL
+                OR (target.images->>0 IS NOT NULL AND target.images->>0 <> target.image_url))
+          )`, [ids]);
+    } catch (error) {
+      // Lassú képlekérdezésnél a raktár az eredeti képekkel is használható.
+      if (error?.code !== '57014') throw error;
+      console.warn('AIF warehouse thumbnail query timed out', { count: ids.length });
+      return;
     }
-    return { owner: effectiveOwner, siblings, sources, familyKey };
+    const families = aifGalleryFamiliesById(result.rows);
+    for (const item of items) {
+      const family = families.get(item.variant_id);
+      if (!family) continue;
+      const first = aifGalleryFamilyPresentation(family).images[0];
+      // Az importált tartalékkép csak elérhető galéria hiányában marad.
+      item.image_url = first || String(item.image_url || '').trim() || null;
+    }
   }
 
   function aifGalleryConflictError(family) {
@@ -19187,6 +19229,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         [code, aliasTargetId]
       );
 
+      await aifWarehouseThumbnails(r.rows);
       return res.json({
         ok: true,
         code,
@@ -19408,6 +19451,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       );
       const total = Number(result.rows[0]?._warehouse_total_count || 0);
       const items = result.rows.map(({ _warehouse_total_count, ...row }) => row);
+      await aifWarehouseThumbnails(items);
       return res.json({
         ok: true,
         items,
@@ -20312,6 +20356,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const rows = fastPage
       ? r.rows.map(({ _warehouse_total_count, ...row }) => row)
       : r.rows;
+    await aifWarehouseThumbnails(rows);
 
     res.json({
       items: rows,
