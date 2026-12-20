@@ -49,6 +49,7 @@ import {
   apiAifSetReceptionPayment,
   apiAifUpdateImportRow,
 } from "../lib/aif/api";
+import { parsePrpRon } from "../lib/aif/prp";
 
 function receptionQuickDate(offset: number) {
   const parts = new Intl.DateTimeFormat('en-GB', {timeZone:'Europe/Bucharest',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
@@ -2992,13 +2993,11 @@ export default function AllInReceptions(_props: Props) {
   }
 
   function updateRowDraft(rowId: string, key: string, value: unknown) {
-    setRowDrafts((prev) => ({
-      ...prev,
-      [rowId]: {
-        ...(prev[rowId] || {}),
-        [key]: value,
-      },
-    }));
+    setRowDrafts((prev) => {
+      const next = { ...(prev[rowId] || {}), [key]: value };
+      if (key === "prpRon") delete next.prpIssue;
+      return { ...prev, [rowId]: next };
+    });
   }
 
   function updateRowSellPrice(rowId: string, value: string) {
@@ -3018,8 +3017,35 @@ export default function AllInReceptions(_props: Props) {
     }));
   }
 
+  function receptionPrpInput(row: any, draft: Record<string, unknown>, editable: boolean) {
+    const price = parsePrpRon(draft.prpRon);
+    if (!editable || row.status === "committed") {
+      return price == null ? null : (
+        <p className="mt-0.5 text-right text-[10px] tabular-nums text-white/65" title="Az importban megadott ajánlott bruttó ár">
+          PRP bevételezéskor · {money(price, "RON")}
+        </p>
+      );
+    }
+    return (
+      <label className="mt-1 flex items-center gap-1 text-[10px] text-white/70" title="Ajánlott bruttó ár RON-ban. Üresen a meglévő raktári PRP megmarad.">
+        PRP
+        <input
+          className="h-7 min-w-0 flex-1 rounded-md border border-white/15 bg-black/10 px-1 text-right text-[11px] tabular-nums focus:border-[#67d4d1] aria-[invalid=true]:border-amber-300"
+          inputMode="decimal"
+          aria-invalid={price === undefined || Boolean(draft.prpIssue)}
+          value={String(draft.prpRon ?? "")}
+          placeholder="–"
+          onChange={(e) => updateRowDraft(row.id, "prpRon", e.target.value)}
+        />
+        RON
+      </label>
+    );
+  }
+
   function rowPayload(row: any) {
     const draft = rowDrafts[row.id] || row.normalized || {};
+    const prpRon = parsePrpRon(draft.prpRon);
+    if (prpRon === undefined || draft.prpIssue) throw new Error(`Hibás PRP (${row.row_no || row.rowNo || draft.titleRo || row.id}). Adj meg pozitív RON-összeget legfeljebb két tizedessel, vagy hagyd üresen.`);
     const sellPrice = (draft as any).sellPrice ?? (draft as any).sellPriceGrossRon ?? "";
     const parsedRate = Number(String(salesTvaSettings.salesTvaRate || DEFAULT_SALES_TVA_SETTINGS.salesTvaRate || 0).replace(",", "."));
     const rate = Number.isFinite(parsedRate) ? parsedRate : Number(DEFAULT_SALES_TVA_SETTINGS.salesTvaRate || 21);
@@ -3027,6 +3053,7 @@ export default function AllInReceptions(_props: Props) {
     const resolvedColorCode = receptionRowColorCode(row, draft);
     return {
       ...draft,
+      prpRon,
       colorName: (draft as any).colorName || (draft as any).color_name || resolvedColorName || "",
       colorCode: (draft as any).colorCode || (draft as any).color_code || resolvedColorCode || "",
       snCod: (draft as any).snCod ?? (draft as any).sn_cod ?? "",
@@ -3078,9 +3105,8 @@ export default function AllInReceptions(_props: Props) {
       const editable = visibleRows.filter((row) => rowCanEdit(row));
       const savedIds = new Set(editable.map(row => String(row.id)));
       const hiddenDrafts = Object.fromEntries(Object.entries(rowDrafts).filter(([id]) => !savedIds.has(id)));
-      for (const row of editable) {
-        await apiAifUpdateImportRow(row.id, rowPayload(row));
-      }
+      const updates = editable.map((row) => ({ id: row.id, payload: rowPayload(row) }));
+      for (const { id, payload } of updates) await apiAifUpdateImportRow(id, payload);
       await reloadDetail(detail.item.id);
       setRowDrafts(prev => ({...prev, ...hiddenDrafts}));
       await load();
@@ -3273,11 +3299,12 @@ export default function AllInReceptions(_props: Props) {
     try {
       // Csak a kijelölt, még nyitott sorokat mentjük; a korábban véglegesített
       // sorok árait és történetét egy újabb kattintás nem írhatja felül.
-      for (const id of ids) {
+      const updates = ids.map((id) => {
         const row = detail.rows.find((entry: any) => String(entry.id) === id);
         if (!row) throw new Error('Egy kijelölt sor már nem található.');
-        await apiAifUpdateImportRow(id, rowPayload(row));
-      }
+        return { id, payload: rowPayload(row) };
+      });
+      for (const { id, payload } of updates) await apiAifUpdateImportRow(id, payload);
       const review = await apiAifPreviewReceptionPrices(receptionId, ids);
       if (review.items.length) {
         setPriceReview({ ...review, receptionId, rowIds: ids });
@@ -4068,6 +4095,7 @@ export default function AllInReceptions(_props: Props) {
                                 />
                                 <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[8px] uppercase tracking-[0.03em] text-[#d9fffd]/[0.60]">RON</span>
                               </div>
+                              {receptionPrpInput(r, draft, editable)}
                               {receptionPriceDiffers(r, draft, salesTvaSettings) ? <p className="mt-0.5 text-right text-[9px] tabular-nums text-amber-100/85" title="A lezárt receptióban mentett, változatlan eredeti ár">Receptiókor: {money(rowSellGrossPriceRon(r, draft, salesTvaSettings, true))}</p> : null}
                             </div>
 
@@ -4186,6 +4214,7 @@ export default function AllInReceptions(_props: Props) {
                                 <label className="grid gap-1 text-[9px] uppercase tracking-[0.05em] text-white/46">Darabár<div className="relative"><input className={`${rowCompactInput} bg-[#2a8d8b]/10 pr-10 text-right text-[12px]`} value={receptionLiveUnitPriceRon(r) === null ? String(draft.sellPrice ?? "") : money(receptionLiveUnitPriceRon(r))} disabled={!editable || r.status === "committed"} onChange={(e) => updateRowSellPrice(r.id, e.target.value)} title={r.status === "committed" ? "Aktuális raktári eladási ár" : "Receptiósor eladási ára"} /><span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[8px] text-[#cffffd]/50">RON</span></div>{receptionPriceDiffers(r, draft, salesTvaSettings) ? <span className="text-[9px] normal-case tracking-normal text-amber-100/85">Receptiókor: {money(rowSellGrossPriceRon(r, draft, salesTvaSettings, true))}</span> : null}</label>
                                 <div className="grid gap-1 text-[9px] uppercase tracking-[0.05em] text-white/46"><span>Összesen</span><div className="flex h-8 items-center justify-end rounded-lg border border-[#7bd7d4]/[0.26] bg-[#236169] px-2 text-[12px] normal-case tabular-nums tracking-normal text-[#f1ffff]">{money(sellLineTotalRon, "RON")}</div></div>
                               </div>
+                              {receptionPrpInput(r, draft, editable)}
                             </div>
                           </div>
                           <div className="mt-3 flex justify-end gap-1.5 border-t border-white/[0.06] pt-3">

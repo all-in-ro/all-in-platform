@@ -1,3 +1,4 @@
+import { parsePrpRon } from "./prp";
 import type { AifParsedRow, AifSupplier } from "./api";
 
 let aifXlsxModulePromise: Promise<typeof import("xlsx")> | null = null;
@@ -21,6 +22,7 @@ export type AifColumnField =
   | "qty"
   | "buyPrice"
   | "sellPrice"
+  | "prpRon"
   | "barcode"
   | "category"
   | "subCategory"
@@ -81,6 +83,7 @@ const FIELD_LABELS: Record<AifColumnField, string> = {
   qty: "Darab",
   buyPrice: "Vételár",
   sellPrice: "Eladási ár",
+  prpRon: "PRP · ajánlott ár (RON)",
   barcode: "Vonalkód",
   category: "Kategória",
   subCategory: "Alkategória",
@@ -109,6 +112,7 @@ export const AIF_COLUMN_FIELD_OPTIONS: Array<{ value: AifColumnField; label: str
   { value: "qty", label: FIELD_LABELS.qty },
   { value: "buyPrice", label: FIELD_LABELS.buyPrice },
   { value: "sellPrice", label: FIELD_LABELS.sellPrice },
+  { value: "prpRon", label: FIELD_LABELS.prpRon },
   { value: "category", label: FIELD_LABELS.category },
   { value: "subCategory", label: FIELD_LABELS.subCategory },
   { value: "gender", label: FIELD_LABELS.gender },
@@ -209,7 +213,7 @@ const RULES: FieldRule[] = [
   { field: "size", label: FIELD_LABELS.size, aliases: ["size", "marime", "mărime", "méret", "meret", "taille", "numar", "nr"], sampleScore: (v) => sampleScore(v, isSizeLike) },
   { field: "qty", label: FIELD_LABELS.qty, aliases: ["qty", "quantity", "cantitate", "stoc", "stock", "buc", "bucati", "pcs", "db", "menge", "cant"], sampleScore: (v) => sampleScore(v, isIntegerLike) },
   { field: "buyPrice", label: FIELD_LABELS.buyPrice, aliases: ["buy price", "pret achizitie", "preț achiziție", "pretachiz", "pret achiz", "pret furnizor", "cost", "net price", "purchase price", "whs ron", "whs euro", "whs usd", "whs ft", "whs"], sampleScore: (v) => sampleScore(v, isMoneyLike) },
-  { field: "sellPrice", label: FIELD_LABELS.sellPrice, aliases: ["sell price", "pret vanzare", "preț vânzare", "pretvanz", "price", "pret", "rrp", "retail price", "prp"], sampleScore: (v) => sampleScore(v, isMoneyLike) },
+  { field: "sellPrice", label: FIELD_LABELS.sellPrice, aliases: ["sell price", "pret de vinzare", "pret de vanzare", "pret vanzare", "preț vânzare", "pretvanz", "price", "pret", "retail price"], sampleScore: (v) => sampleScore(v, isMoneyLike) },
   { field: "category", label: FIELD_LABELS.category, aliases: ["category", "categorie", "kategoria", "kategória", "product type", "tip produs", "clasificare"] },
   { field: "subCategory", label: FIELD_LABELS.subCategory, aliases: ["subcategory", "sub category", "subcategorie", "subcategorie produs", "subkategoria", "subcategorie", "rodescr", "ro descr", "ro_descr"] },
   { field: "gender", label: FIELD_LABELS.gender, aliases: ["gender", "gen", "sex", "departament", "department", "category gender"] },
@@ -223,6 +227,15 @@ const RULES: FieldRule[] = [
   { field: "webshop", label: FIELD_LABELS.webshop, aliases: ["webshop", "web shop", "online", "shopify", "site"] },
   { field: "active", label: FIELD_LABELS.active, aliases: ["active", "activ", "active_pda", "status"] },
 ];
+
+// Never use substring scoring for PRP. The general "pret" and "price" rules
+// would otherwise turn retail recommendations into actual selling prices.
+export function isAifPrpHeader(value: unknown): boolean {
+  const key = norm(value);
+  return /(?:^|_)(?:p_?r_?p|r_?r_?p|msrp)(?:_|$)/.test(key)
+    || /(?:^|_)pret(?:_de_v[ia]nzare)?_recomandat(?:_|$)/.test(key)
+    || /(?:^|_)(?:recommended_retail_price|manufacturer_suggested_retail_price|ajanlott_(?:fogyasztoi_)?ar)(?:_|$)/.test(key);
+}
 
 function aliasScore(header: string, rule: FieldRule): number {
   const h = norm(header);
@@ -247,6 +260,10 @@ function bestFieldForColumn(header: string, values: string[]): AifColumnAnalysis
     samples: values.map(clean).filter(Boolean).slice(0, 5),
     warnings: [],
   };
+
+  if (isAifPrpHeader(header)) {
+    return { ...best, field: "prpRon", label: FIELD_LABELS.prpRon, confidence: 100 };
+  }
 
   for (const rule of RULES) {
     const aScore = aliasScore(header, rule);
@@ -290,7 +307,7 @@ function headerCandidateScore(row: unknown[]): number {
   const values = row.map(clean).filter(Boolean);
   if (!values.length) return 0;
   const aliasHits = values.reduce((acc, value) => {
-    const hit = RULES.some((rule) => aliasScore(value, rule) >= 82);
+    const hit = isAifPrpHeader(value) || RULES.some((rule) => aliasScore(value, rule) >= 82);
     return acc + (hit ? 1 : 0);
   }, 0);
   const texty = values.filter((value) => /[a-zA-ZÀ-ž]/.test(value)).length;
@@ -328,7 +345,7 @@ function makeUniqueHeaders(headers: string[]): string[] {
   });
 }
 
-function matrixToRows(matrix: unknown[][], headerRowIndex: number): RawRow[] {
+function matrixToRows(matrix: unknown[][], headerRowIndex: number, rowNumbers: number[]): RawRow[] {
   const headers = makeUniqueHeaders((matrix[headerRowIndex] || []).map((x, i) => headerName(x, i)));
   const rows: RawRow[] = [];
   for (let i = headerRowIndex + 1; i < matrix.length; i++) {
@@ -340,7 +357,7 @@ function matrixToRows(matrix: unknown[][], headerRowIndex: number): RawRow[] {
       if (clean(value)) nonEmpty++;
       row[header] = value;
     });
-    if (nonEmpty) rows.push({ ...row, __rowNo: i + 1 });
+    if (nonEmpty) rows.push({ ...row, __rowNo: rowNumbers[i] });
   }
   return rows;
 }
@@ -378,6 +395,28 @@ function guessCategory(value: string): string | null {
   if (c.includes("outlet")) return "outlet";
   if (c.includes("imbrac") || c.includes("ruha") || c.includes("shirt") || c.includes("tricou") || c.includes("pantal") || c.includes("hanorac") || c.includes("jacheta") || c.includes("rochie")) return "imbracaminte";
   return c;
+}
+
+function incompatiblePrpUnit(value: string) {
+  return /(?:^|_)(?:eur|euro|usd|gbp|huf|ft|pln|czk|chf|bgn)(?:_|$)/.test(norm(value)) || /[€$£%]/.test(value);
+}
+
+function mappedPrp(row: RawRow, columns: AifColumnAnalysis[]) {
+  let price: number | null = null;
+  for (const col of columns) {
+    if (col.field !== "prpRon") continue;
+    const raw = row[col.header];
+    const value = parsePrpRon(raw);
+    if (value === null) continue;
+    // Keep bad inputs visible and editable; never import a foreign amount as RON.
+    if (value === undefined) return { prpRon: clean(raw) };
+    if (incompatiblePrpUnit(col.header))
+      return { prpRon: clean(raw), prpIssue: "A PRP-t RON-ban add meg, vagy hagyd üresen." };
+    if (price !== null && value !== price)
+      return { prpRon: null, prpIssue: "Eltérő PRP-k szerepelnek a sorban. Válassz egy ajánlott árat." };
+    price = value;
+  }
+  return { prpRon: price };
 }
 
 function buildNormalized(row: RawRow, columns: AifColumnAnalysis[], supplier?: AifSupplier | null) {
@@ -425,6 +464,7 @@ function buildNormalized(row: RawRow, columns: AifColumnAnalysis[], supplier?: A
     barcode,
     buyPrice: buy,
     sellPrice: sell,
+    ...mappedPrp(row, columns),
     imageUrl: valueByField(row, columns, "imageUrl"),
     supplierProductCode: productCode,
     supplierVariantCode: variantCode,
@@ -439,6 +479,8 @@ function buildNormalized(row: RawRow, columns: AifColumnAnalysis[], supplier?: A
 
 function rowErrors(normalized: Record<string, unknown>): string[] {
   const errors: string[] = [];
+  if (normalized.prpIssue) errors.push(String(normalized.prpIssue));
+  else if (parsePrpRon(normalized.prpRon) === undefined) errors.push("Hibás PRP. Adj meg pozitív RON-összeget legfeljebb két tizedessel, vagy hagyd üresen.");
   if (!clean(normalized.titleRo)) errors.push("Hiányzik a terméknév.");
   if (!clean(normalized.size)) errors.push("Hiányzik a méret.");
   const q = qty(normalized.qty);
@@ -469,7 +511,7 @@ export async function readAifWorkbookWithAnalysis(file: File, supplier?: AifSupp
     file.arrayBuffer(),
     loadAifXlsxModule(),
   ]);
-  const workbook = XLSX.read(buffer, { type: "array" });
+  const workbook = XLSX.read(buffer, { type: "array", cellNF: true });
   const sheetName = workbook.SheetNames[0];
   if (!sheetName) {
     return {
@@ -479,10 +521,31 @@ export async function readAifWorkbookWithAnalysis(file: File, supplier?: AifSupp
   }
 
   const sheet = workbook.Sheets[sheetName];
-  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: "", raw: false, blankrows: false });
+  // Preserve formatted barcodes and exact Excel row numbers, including after
+  // blank lines. Read only the PRP from its numeric cell before display rounding.
+  const range = XLSX.utils.decode_range(sheet["!ref"] || "A1");
+  const letters = Array.from({ length: range.e.c - range.s.c + 1 }, (_, i) => XLSX.utils.encode_col(range.s.c + i));
+  const records = XLSX.utils.sheet_to_json<RawRow>(sheet, { header: "A", defval: "", raw: false, blankrows: false });
+  const rowNumbers = records.map((record, i) => Number(record.__rowNum__ ?? i) + 1);
+  const matrix = records.map((record) => letters.map((letter) => record[letter] ?? ""));
   const headerIndex = findHeaderRow(matrix);
   const headers = makeUniqueHeaders((matrix[headerIndex] || []).map((x, i) => headerName(x, i)));
-  const rawRows = matrixToRows(matrix, headerIndex);
+  headers.forEach((header, col) => {
+    if (!isAifPrpHeader(header)) return;
+    for (let i = headerIndex + 1; i < matrix.length; i++) {
+      const cell = sheet[letters[col] + rowNumbers[i]];
+      // The raw number behind a date, percentage or foreign currency would
+      // otherwise look like a valid RON amount. Keep its non-price label.
+      if (cell?.t === "n") {
+        const format = String(cell.z || "");
+        if (XLSX.SSF.is_date(format)) matrix[i][col] = `Dátum (${cell.w || cell.v})`;
+        else if (incompatiblePrpUnit(cell.w || "")) matrix[i][col] = cell.w;
+        else matrix[i][col] = cell.v;
+      }
+      if (cell?.t === "e") matrix[i][col] = cell.w || "#HIBA";
+    }
+  });
+  const rawRows = matrixToRows(matrix, headerIndex, rowNumbers);
   const columns = analyzeColumns(headers, rawRows);
   const warnings: string[] = [];
 
@@ -499,7 +562,7 @@ export async function readAifWorkbookWithAnalysis(file: File, supplier?: AifSupp
 
   const analysis: AifWorkbookAnalysis = {
     sheetName,
-    headerRow: headerIndex + 1,
+    headerRow: rowNumbers[headerIndex] || headerIndex + 1,
     dataRowCount: rawRows.length,
     overallConfidence,
     detectedProfile,

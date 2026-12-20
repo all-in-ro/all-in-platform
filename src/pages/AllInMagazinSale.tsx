@@ -1,3 +1,4 @@
+import { warehousePrp, WarehousePrpLine } from "../components/AllInWarehousePrp";
 import { priceShopCart } from "../../api/lib/aifSalePricing.js";
 import { useSmsCoupon } from "../components/aif/sms/SmsCouponBox";
 import AllInSellerTransfers from "./AllInSellerTransfers";
@@ -67,7 +68,7 @@ type Props = {
   onLogout?: () => void | Promise<void>;
 };
 
-type CartLine = AifShopSaleCatalogItem & {
+type CartLine = Omit<AifShopSaleCatalogItem, "prpRon"> & {
   quantity: number;
   discountPercent: number;
 };
@@ -833,7 +834,7 @@ export default function AllInMagazinSale({
     }
   }
 
-  function addToCart(item: AifShopSaleCatalogItem) {
+  function addToCart({ prpRon: _displayOnly, ...item }: AifShopSaleCatalogItem) {
     const available = numberValue(item.availableQty);
     const openingSaleBridge = item.openingInventorySaleBridge === true;
     if (available <= 0 && !openingSaleBridge) {
@@ -1365,6 +1366,7 @@ export default function AllInMagazinSale({
                         </span>
                       </span>
                       <span className="mt-2 block text-lg text-[#d7fffd]">{formatMoney(numberValue(item.sellPrice))}</span>
+                      {numberValue(item.sellPrice) > 0 && <WarehousePrpLine value={warehousePrp(item)} />}
                     </span>
                   </button>
                 ))}

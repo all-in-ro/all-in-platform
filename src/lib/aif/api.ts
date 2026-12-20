@@ -3661,6 +3661,7 @@ export type AifShopSaleCatalogItem = {
   size?: string | null;
   imageUrl?: string | null;
   sellPrice: number;
+  prpRon?: number | null;
   qty: number;
   reservedQty: number;
   availableQty: number;

@@ -1,3 +1,4 @@
+import { warehousePrp, WarehousePrpLine } from "../components/AllInWarehousePrp";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -857,9 +858,10 @@ function SellerProductPriceStock({
   const lowStock = item.lowStock ?? free <= 2;
   return (
     <div className="flex min-w-0 flex-col items-end justify-center gap-1.5">
-      <div className="flex flex-nowrap items-center justify-end gap-2">
-        <span className="inline-flex min-h-[43px] shrink-0 items-center justify-center whitespace-nowrap rounded-xl border border-[#9be9e5]/32 bg-[#24545b] px-3 text-[17px] tabular-nums tracking-tight text-[#e6fffd]">
+      <div className="flex flex-nowrap items-stretch justify-end gap-2">
+        <span className="inline-flex min-h-[43px] shrink-0 flex-col items-center justify-center whitespace-nowrap rounded-xl border border-[#9be9e5]/32 bg-[#24545b] px-3 py-1 text-[17px] leading-tight tabular-nums tracking-tight text-[#e6fffd]">
           {formatMoney(item.sellPrice)}
+          {numberValue(item.sellPrice) > 0 && <WarehousePrpLine value={warehousePrp(item)} />}
         </span>
         <span className={`inline-flex min-h-[43px] shrink-0 items-center justify-center whitespace-nowrap rounded-xl border px-3 text-[17px] tabular-nums tracking-tight ${free === 0 && reserved > 0 ? "border-amber-200/45 bg-amber-500/18 text-amber-50" : lowStock ? "border-red-300/65 bg-[#E21C2A] text-white" : "border-[#9be9e5]/45 bg-[#2a8d8b]/28 text-[#e6fffd]"}`}>
           {free} db <span className="ml-1.5 text-[11px] opacity-80">szabad</span>

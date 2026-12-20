@@ -78,7 +78,9 @@ import {
   aifRowErrors as baseAifRowErrors,
   applyAifColumnMapping,
   readAifWorkbookWithAnalysis,
+  isAifPrpHeader,
 } from "../lib/aif/xls";
+import { parsePrpRon } from "../lib/aif/prp";
 const AllInLegacyImport = React.lazy(() => import("./AllInLegacyImport"));
 
 type Props = { onLogout?: () => void };
@@ -299,7 +301,8 @@ type EditableImportField =
   | "size"
   | "qty"
   | "buyPrice"
-  | "sellPrice";
+  | "sellPrice"
+  | "prpRon";
 
 type AifBrandOption = { id: string; code?: string; name?: string; is_active?: boolean };
 type AifCategoryOption = { id: string; code?: string; parent_id?: string | null; parentId?: string | null; name_ro?: string; name_hu?: string | null; name?: string; aliases?: string[] | null; sort_order?: number | string | null; is_active?: boolean };
@@ -539,6 +542,7 @@ function withSnCodWorkbookAnalysis(analysis: AifWorkbookAnalysis): AifWorkbookAn
   return {
     ...analysis,
     columns: (analysis.columns || []).map((col) => {
+      if (isAifPrpHeader(col.header)) return col;
       if (isIgnoredImportHeader(col.header)) return { ...col, field: IGNORE_FIELD, label: "Kihagyás", confidence: Math.max(Number(col.confidence || 0), 100), warnings: [] };
       if (isTitleHeader(col.header)) return { ...col, field: TITLE_RO_FIELD, label: "Terméknév", confidence: Math.max(Number(col.confidence || 0), 100), warnings: [] };
       if (isCustomsTariffHeader(col.header)) return { ...col, field: CUSTOMS_TARIFF_FIELD, label: "Vámtarifa kód", confidence: Math.max(Number(col.confidence || 0), 100), warnings: [] };
@@ -722,7 +726,10 @@ function compactAifImportRowForSave(row: AifParsedRow): AifParsedRow {
     "purchaseOrderId", "purchase_order_id", "purchaseOrderNumber", "purchase_order_number",
     "purchaseOrderLineId", "purchase_order_line_id", "orderedQty", "ordered_qty", "remainingQty", "remaining_qty"
   ];
-  const nextNormalized: Record<string, unknown> = {};
+  // Explicit null also prevents an intentionally ignored PRP column from being re-read.
+  const prpRon = parsePrpRon(normalized.prpRon);
+  if (prpRon === undefined || normalized.prpIssue) throw new Error(`Hibás PRP a(z) ${row.rowNo}. sorban.`);
+  const nextNormalized: Record<string, unknown> = { prpRon };
   for (const key of keepKeys) {
     const value = (normalized as Record<string, unknown>)[key];
     if (value === undefined || value === null || (value === "" && !["aifSourceColorCode","aifSourceColorName"].includes(key))) continue;
@@ -787,7 +794,7 @@ const previewInput = "h-[28px] min-w-0 rounded-md border border-white/18 bg-[#30
 const previewTopGrid = "grid grid-cols-2 gap-1 sm:grid-cols-4 lg:grid-cols-[42px_minmax(0,0.9fr)_minmax(0,0.95fr)_minmax(0,0.9fr)_minmax(0,2.8fr)_minmax(0,1.05fr)] lg:items-end";
 const previewTopHeaderGrid = "hidden";
 const previewMiddleGrid = "mt-[2px] grid grid-cols-2 gap-1 sm:grid-cols-4 lg:grid-cols-[42px_minmax(0,1.65fr)_minmax(0,1.85fr)_minmax(0,0.65fr)_minmax(0,1fr)_minmax(0,0.65fr)_minmax(0,0.65fr)] lg:items-end";
-const previewBottomGrid = "mt-[2px] grid grid-cols-2 gap-1 sm:grid-cols-4 lg:grid-cols-[42px_minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,3fr)_minmax(0,0.6fr)_minmax(0,0.75fr)_minmax(0,0.9fr)_minmax(0,1fr)_minmax(0,1.05fr)] lg:items-end";
+const previewBottomGrid = "mt-[2px] grid grid-cols-2 gap-1 sm:grid-cols-4 lg:grid-cols-[42px_minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,2.1fr)_minmax(0,0.6fr)_minmax(0,0.75fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,1fr)_minmax(0,1.05fr)] lg:items-end";
 const modalBackdrop = "fixed inset-0 z-[120] flex items-start justify-center overflow-y-auto bg-slate-950/78 px-3 py-4 backdrop-blur-sm sm:items-center sm:px-4 sm:py-6";
 const modalCard = "my-auto max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto overscroll-contain rounded-[26px] border border-[#9be9e5]/22 bg-gradient-to-br from-[#39475b] via-[#344154] to-[#303b4d] p-4 text-white shadow-[0_34px_110px_rgba(0,0,0,0.58)] sm:max-h-[calc(100dvh-3rem)]";
 const wizardStepBase = "rounded-2xl border px-3 py-3 transition shadow-sm";
@@ -2080,6 +2087,23 @@ function importBarcodeIdentity(row: AifParsedRow) {
   };
 }
 
+function importPrpConflict(rows: AifParsedRow[]): string {
+  const prices = new Map<string, { value: number; rowNo: number }>();
+  for (const [index, row] of rows.entries()) {
+    const barcode = cleanIncomingBarcode(row.normalized?.barcode || (row as any).barcode);
+    const value = parsePrpRon(row.normalized?.prpRon);
+    if (!barcode || value == null) continue;
+    const key = incomingBarcodeLookupKey(barcode);
+    const rowNo = row.rowNo || index + 1;
+    const previous = prices.get(key);
+    if (previous && previous.value !== value) {
+      return `A(z) ${barcode} vonalkódhoz eltérő PRP tartozik a(z) ${previous.rowNo}. és a(z) ${rowNo}. sorban. Egyeztesd az ajánlott árakat, vagy hagyd üresen az egyik mezőt.`;
+    }
+    prices.set(key, { value, rowNo });
+  }
+  return "";
+}
+
 function findImportBarcodeConflicts(inputRows: AifParsedRow[]): AifImportBarcodeConflict[] {
   const byBarcode = new Map<string, Map<string, Array<{ rowNo: number | string; label: string; identity: string }>>>();
   inputRows.forEach((row, index) => {
@@ -2288,6 +2312,7 @@ function AllInIncomingReception(_props: Props) {
   const [manualQty, setManualQty] = useState("");
   const [manualBuyPrice, setManualBuyPrice] = useState("");
   const [manualSellPrice, setManualSellPrice] = useState("");
+  const [manualPrpRon, setManualPrpRon] = useState("");
   const [manualRowsOpen, setManualRowsOpen] = useState(true);
   const [incomingStep, setIncomingStep] = useState<IncomingWorkflowStep>("reception");
   const [incomingInputMode, setIncomingInputMode] = useState<IncomingInputMode>("");
@@ -2971,6 +2996,8 @@ function AllInIncomingReception(_props: Props) {
   const rowProblems = useMemo(() => rows.filter((r) => aifRowErrors(r, sizeTypes, brandSizeCodes).length > 0).length, [rows, sizeTypes, brandSizeCodes]);
   const approvedRowList = useMemo(() => rows.filter((row, index) => approvedRows[rowKey(row, index)]), [rows, approvedRows]);
   const approvedProblems = useMemo(() => approvedRowList.filter((r) => aifRowErrors(r, sizeTypes, brandSizeCodes).length > 0).length, [approvedRowList, sizeTypes, brandSizeCodes]);
+  const approvedPrpConflict = useMemo(() => importPrpConflict(approvedRowList), [approvedRowList]);
+  const prpCount = useMemo(() => rows.filter((row) => !row.normalized?.prpIssue && parsePrpRon(row.normalized?.prpRon) != null).length, [rows]);
   const approvedBarcodeConflicts = useMemo(() => findImportBarcodeConflicts(approvedRowList), [approvedRowList]);
   const approvedCount = approvedRowList.length;
   const excludedCount = Math.max(0, rows.length - approvedCount);
@@ -3068,7 +3095,7 @@ function AllInIncomingReception(_props: Props) {
   ].filter(Boolean);
   const requiredInput = (missing: boolean) => `${input} w-full ${missing ? "border-red-300/90 bg-[#c90d22]/22 text-white placeholder:text-red-100/60 shadow-[0_0_0_1px_rgba(201,13,34,0.22)] focus:border-red-200 focus:ring-1 focus:ring-red-200/35" : ""}`;
   const disabledExchangeRateInput = "h-11 w-full cursor-not-allowed rounded-[13px] border border-white/12 bg-gradient-to-b from-[#2b3647]/70 to-[#283344]/70 px-3 text-sm text-white/38 caret-transparent outline-none opacity-75 shadow-[inset_0_1px_0_rgba(255,255,255,0.02)] placeholder:text-transparent focus:border-white/12 focus:ring-0 font-normal";
-  const canSaveApprovedRows = Boolean(brandColorModesReady && !brandColorModeSaving && supplierId && locationId && approvedCount > 0 && approvedProblems === 0 && approvedBarcodeConflicts.length === 0 && receptionReady);
+  const canSaveApprovedRows = Boolean(brandColorModesReady && !brandColorModeSaving && supplierId && locationId && approvedCount > 0 && approvedProblems === 0 && !approvedPrpConflict && approvedBarcodeConflicts.length === 0 && receptionReady);
   const columnWarnings = useMemo(() => {
     if (!workbench) return 0;
     return workbench.columns.reduce((sum, c) => sum + c.warnings.length + (c.field !== "ignore" && c.confidence < 60 ? 1 : 0), 0) + workbench.warnings.length;
@@ -3093,6 +3120,7 @@ function AllInIncomingReception(_props: Props) {
         else if (field === "buyPrice" || field === "sellPrice") normalized[field] = value === "" ? null : toNumber(value);
         else if (field === "size") normalized[field] = normalizeAifSizeValue(value);
         else normalized[field] = value;
+        if (field === "prpRon") delete normalized.prpIssue;
         if (field === "gender") normalized._manualGender = Boolean(value);
         if (field === "colorName" || field === "colorCode") {
           normalized.aifColorInputCaptured=true;
@@ -3394,6 +3422,7 @@ function AllInIncomingReception(_props: Props) {
     setManualSize(normalizeAifSizeValue(item.size));
     setManualQty((current) => current.trim() || "1");
     setManualBuyPrice(item.buy_price === null || item.buy_price === undefined ? "" : String(item.buy_price));
+    setManualPrpRon("");
     setManualSellPrice(item.sell_price === null || item.sell_price === undefined ? "" : String(item.sell_price));
   }
 
@@ -3587,6 +3616,7 @@ function AllInIncomingReception(_props: Props) {
     setManualSize("");
     setManualQty("");
     setManualBuyPrice("");
+    setManualPrpRon("");
     setManualSellPrice("");
   }
 
@@ -3753,6 +3783,11 @@ function AllInIncomingReception(_props: Props) {
     const qty = manualQty.trim() ? toNumber(manualQty) : null;
     const buyPrice = manualBuyPrice.trim() ? toNumber(manualBuyPrice) : null;
     const sellPrice = manualSellPrice.trim() ? toNumber(manualSellPrice) : null;
+    const prpRon = parsePrpRon(manualPrpRon);
+    if (prpRon === undefined) {
+      setMessage("Hibás PRP. Adj meg pozitív RON-összeget legfeljebb két tizedessel, vagy hagyd üresen.");
+      return;
+    }
     const normalizedManualSize = normalizeAifSizeValue(manualSize);
 
     const manualRow: AifParsedRow = {
@@ -3792,6 +3827,7 @@ function AllInIncomingReception(_props: Props) {
         qty,
         buyPrice,
         sellPrice,
+        prpRon,
         sellPriceCurrencyMode,
         sellPriceCurrency: sellPriceSourceCurrency,
         sellPriceIsRon: sellPriceSourceIsRon,
@@ -3834,6 +3870,7 @@ function AllInIncomingReception(_props: Props) {
         qty,
         buyPrice,
         sellPrice,
+        prpRon,
         sellPriceCurrencyMode,
         sellPriceCurrency: sellPriceSourceCurrency,
         sellPriceIsRon: sellPriceSourceIsRon,
@@ -4282,6 +4319,8 @@ function AllInIncomingReception(_props: Props) {
     try {
       const resolvedRows=selectedRows.map(rowWithSalesMeta);
       if(resolvedRows.some(r=>aifRowErrors(r,sizeTypes,brandSizeCodes).length)) throw new Error("Az aktuális szín- vagy termékadat hibás. Ellenőrizd a kijelölt sorokat.");
+      const prpConflict = importPrpConflict(resolvedRows);
+      if (prpConflict) throw new Error(prpConflict);
       const resolvedConflicts=findImportBarcodeConflicts(resolvedRows);
       if(resolvedConflicts.length) throw new Error(importBarcodeConflictMessage(resolvedConflicts));
       const rowsForSave = resolvedRows.map(compactAifImportRowForSave);
@@ -5828,7 +5867,12 @@ function AllInIncomingReception(_props: Props) {
                   <td className="px-3 py-2.5 text-white/82">{cell(normalizeAifSizeValue(row.supplier_size || row.normalized?.size))}</td>
                   <td className="px-3 py-2.5 text-right text-white/88">{cell(row.qty || row.normalized?.qty)}</td>
                   <td className="px-3 py-2.5 text-right text-white/88">{moneyText(toNumber(row.buy_price || row.normalized?.buyPrice), loadedReception.item?.currency_code || currencyCode)}</td>
-                  <td className="px-3 py-2.5 text-right text-white/88">{moneyText(toNumber(row.sell_price_ron || row.normalized?.sellPriceGrossRon || row.normalized?.sellPrice || row.sell_price), "RON")}</td>
+                  <td className="px-3 py-2.5 text-right text-white/88">
+                    {moneyText(toNumber(row.sell_price_ron || row.normalized?.sellPriceGrossRon || row.normalized?.sellPrice || row.sell_price), "RON")}
+                    {parsePrpRon(row.normalized?.prpRon) != null && (
+                      <div className="mt-0.5 text-xs tabular-nums text-white/65" title="Az importban megadott ajánlott bruttó ár">PRP · {moneyText(parsePrpRon(row.normalized?.prpRon)!, "RON")}</div>
+                    )}
+                  </td>
                 </tr>
               ))}
               {!loadedReceptionRows.length && (
@@ -6801,6 +6845,9 @@ function AllInIncomingReception(_props: Props) {
                 <label className={label}>Eladási ár RON
                   <input className={`${input} w-full`} value={manualSellPrice} onChange={(e) => setManualSellPrice(e.target.value)} placeholder="TVA-s ár" />
                 </label>
+                <label className={label}>PRP · ajánlott bruttó ár (RON)
+                  <input className={`${input} w-full`} inputMode="decimal" value={manualPrpRon} onChange={(e) => setManualPrpRon(e.target.value)} placeholder="Nem kötelező" />
+                </label>
                 <label className={label}>Termék összetétele
                   <input className={`${input} w-full`} value={manualMaterial} onChange={(e) => setManualMaterial(e.target.value)} placeholder="pl. 100% bumbac" />
                 </label>
@@ -7019,6 +7066,13 @@ function AllInIncomingReception(_props: Props) {
               </div>
             }
           />
+          {(prpCount > 0 || workbench?.columns.some((column) => column.field === "prpRon")) && (
+            <p className="mt-3 text-xs text-white/70">
+              <strong className="mr-2 font-semibold text-[#8de6df]">PRP · {prpCount}/{rows.length} sor</strong>
+              Az ajánlott bruttó ár mindig RON-ban értendő. Üres mező esetén a meglévő PRP megmarad.
+            </p>
+          )}
+          {approvedPrpConflict && <p role="alert" className="mt-2 text-sm text-amber-200">{approvedPrpConflict}</p>}
           <div className="mt-3 overflow-hidden rounded-xl border border-white/14">
             <div className={previewTopHeaderGrid}>
               <div>Import</div>
@@ -7173,6 +7227,18 @@ function AllInIncomingReception(_props: Props) {
                           value={valueString(n.sellPrice)}
                           onChange={(e) => updateRowField(globalIndex, "sellPrice", e.target.value)}
                           title={`${valueString(n.sellPrice)} ${sellPriceSourceCurrency} → ${moneyText(sellPriceRonFromSource(n.sellPrice), "RON")}`}
+                        />
+                      </label>
+                      <label className={previewField}>
+                        <span className={compactFieldLabel}>PRP · RON</span>
+                        <input
+                          className={`${previewInput} w-full text-right tabular-nums aria-[invalid=true]:border-amber-300`}
+                          inputMode="decimal"
+                          aria-invalid={Boolean(n.prpIssue) || parsePrpRon(n.prpRon) === undefined}
+                          value={valueString(n.prpRon)}
+                          onChange={(e) => updateRowField(globalIndex, "prpRon", e.target.value)}
+                          placeholder="–"
+                          title={String(n.prpIssue || "Ajánlott bruttó ár RON-ban. Üresen a meglévő PRP megmarad.")}
                         />
                       </label>
                       <div className={previewField}>

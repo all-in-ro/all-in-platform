@@ -1,3 +1,5 @@
+import { parsePrpRon } from "../lib/aif/prp";
+import { sameWarehousePrp, verifyWarehousePrp, warehousePrp, warehousePrpInput, WarehousePrpField, WarehousePrpLine } from "../components/AllInWarehousePrp";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -150,6 +152,8 @@ type InventoryItem = {
   size?: string | null;
   buy_price?: string | number | null;
   sell_price?: string | number | null;
+  prpRon?: number | string | null;
+  prp_ron?: number | string | null;
   compare_at_price?: string | number | null;
   variant_status?: string | null;
   status?: string | null;
@@ -340,6 +344,7 @@ type EditForm = {
   size: string;
   buyPrice: string;
   sellPrice: string;
+  prpRon: string;
   compareAtPrice: string;
   imageUrl: string;
   variantStatus: string;
@@ -1044,6 +1049,7 @@ function emptyForm(): EditForm {
     size: "",
     buyPrice: "",
     sellPrice: "",
+    prpRon: "",
     compareAtPrice: "",
     imageUrl: "",
     variantStatus: "active",
@@ -1092,6 +1098,7 @@ function formFromItem(item: Partial<InventoryItem> & Record<string, any>): EditF
     size: fieldValue(item.size),
     buyPrice: fieldValue(item.buy_price),
     sellPrice: fieldValue(item.sell_price),
+    prpRon: warehousePrpInput(item),
     compareAtPrice: fieldValue(item.compare_at_price),
     imageUrl: fieldValue(item.image_url),
     variantStatus: fieldValue(cleanVariantStatus),
@@ -1105,7 +1112,7 @@ const mobileEditComparableKeys: Array<keyof EditForm> = [
 ];
 
 function mobileEditFormsEqual(a: EditForm, b: EditForm) {
-  return mobileEditComparableKeys.every((key) => String(a[key] ?? "").trim() === String(b[key] ?? "").trim());
+  return sameWarehousePrp(a.prpRon, b.prpRon) && mobileEditComparableKeys.every((key) => String(a[key] ?? "").trim() === String(b[key] ?? "").trim());
 }
 
 function ProductImage({ src, alt, onPreview, size = "normal" }: { src?: string | null; alt?: string; onPreview?: () => void; size?: "normal" | "large" }) {
@@ -2033,6 +2040,8 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
     [editBarcodeConflict, editBarcodeMatches, edit.barcode],
   );
   const detailHasChanges = useMemo(() => detailOpen && !mobileEditFormsEqual(edit, editBaseline), [detailOpen, edit, editBaseline]);
+  const prpChanged = !sameWarehousePrp(edit.prpRon, editBaseline.prpRon);
+  const prpOnly = prpChanged && mobileEditFormsEqual({ ...edit, prpRon: editBaseline.prpRon }, editBaseline);
 
   useEffect(() => {
     const currentVariantId = String(detail?.item?.id || detail?.item?.variant_id || "").trim();
@@ -2905,6 +2914,11 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
   }
 
   async function saveNewProduct() {
+    const prpRon = parsePrpRon(newProduct.prpRon);
+    if (prpRon === undefined) {
+      document.getElementById("aif-new-product-prp")?.focus();
+      return;
+    }
     if (!newProduct.titleRo.trim()) { setMessage("A terméknév románul kötelező."); return; }
     if (!newProduct.size.trim()) { setMessage("A méret kötelező."); return; }
     const totalQty = newProductTotalQty();
@@ -2949,6 +2963,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
         size: normalizedSize,
         buyPrice: newProduct.buyPrice,
         sellPrice: newProduct.sellPrice,
+        ...(prpRon == null ? {} : { prpRon }),
         compareAtPrice: newProduct.compareAtPrice,
         imageUrl: newProduct.imageUrl,
         status: newProduct.variantStatus || "active",
@@ -3057,11 +3072,17 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
   async function saveDetail() {
     const id = String(detail?.item?.id || detail?.item?.variant_id || "").trim();
     if (!id) return;
-    if (!edit.titleRo.trim()) {
+    const prpRon = parsePrpRon(edit.prpRon);
+    if (prpRon === undefined) {
+      setDetailCloseConfirmOpen(false);
+      window.requestAnimationFrame(() => document.getElementById("aif-product-prp")?.focus());
+      return;
+    }
+    if (!prpOnly && !edit.titleRo.trim()) {
       setMessage("A terméknév kötelező.");
       return;
     }
-    if (effectiveEditBarcodeConflict) {
+    if (!prpOnly && effectiveEditBarcodeConflict) {
       setEditBarcodeConflict(effectiveEditBarcodeConflict);
       setMessage("");
       return;
@@ -3072,7 +3093,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
     const nextModelStatus = String(edit.modelStatus || "active").trim().toLowerCase();
     const nextVariantStatus = String(edit.variantStatus || "active").trim().toLowerCase();
     const explicitlyActivatingVariant = nextVariantStatus === "active" && (previousVariantStatus !== "active" || previousModelStatus !== "active");
-    if (explicitlyActivatingVariant) {
+    if (!prpOnly && explicitlyActivatingVariant) {
       const missing: string[] = [];
       if (!String(edit.imageUrl || "").trim()) missing.push("kép");
       if (!cleanScannedBarcode(edit.barcode)) missing.push("vonalkód");
@@ -3094,7 +3115,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
     let deactivatedSiblingIds: string[] = [];
     try {
       const requestedBarcode = cleanScannedBarcode(edit.barcode);
-      if (requestedBarcode) {
+      if (!prpOnly && requestedBarcode) {
         const barcodeCheck = await apiBarcodeConflictCheck(requestedBarcode, id);
         const conflictInfo = barcodeCheck.conflict
           ? barcodeConflictInfoFromApi({ barcode: barcodeCheck.barcode, conflict: barcodeCheck.conflict })
@@ -3109,7 +3130,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
       const normalizedEditColor = officialColorFromTypes(edit.colorName, colorTypes);
       const normalizedEditSize = officialSizeFromTypes(edit.size, sizeTypes);
       const activatingSharedModel = previousModelStatus !== "active" && nextModelStatus === "active";
-      if (activatingSharedModel) {
+      if (!prpOnly && activatingSharedModel) {
         const currentModelId = firstText(detail?.item?.model_id, detail?.item?.modelId);
         if (currentModelId) {
           const siblingIds: string[] = Array.from(new Set<string>(
@@ -3133,7 +3154,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
         [edit.supplierProductCode, normalizedEditColor || edit.colorCode, normalizedEditSize].filter(Boolean).join("::"),
       );
 
-      await apiVariantUpdate(id, {
+      await apiVariantUpdate(id, prpOnly ? { prpRon } : {
         titleRo: edit.titleRo,
         titleHu: edit.titleHu,
         descriptionRo: edit.descriptionRo,
@@ -3160,6 +3181,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
         size: normalizedEditSize,
         buyPrice: edit.buyPrice,
         sellPrice: edit.sellPrice,
+        ...(prpChanged ? { prpRon } : {}),
         compareAtPrice: edit.compareAtPrice,
         imageUrl: edit.imageUrl,
         status: edit.variantStatus || "active",
@@ -3185,7 +3207,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
       let inheritedSiblingCount = 0;
       let inheritedSiblingFailed = 0;
       const inheritedSiblingIds: string[] = [];
-      if (Object.keys(siblingPatch).length && sameColorSizeSiblings.length) {
+      if (!prpOnly && Object.keys(siblingPatch).length && sameColorSizeSiblings.length) {
         const results = await Promise.allSettled(
           sameColorSizeSiblings.map((item) => apiVariantUpdate(String(item.variant_id), siblingPatch))
         );
@@ -3201,6 +3223,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
       }
 
       const data = await apiVariantDetail(id);
+      if (prpChanged) verifyWarehousePrp(data.item, prpRon);
       const serverItem = (data.item || {}) as Record<string, any>;
       setItems((current) => current.map((item) => {
         const itemId = selectedVariantIdFromItem(item as any);
@@ -3227,6 +3250,18 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
         }
         return item;
       }));
+      if (prpChanged) {
+        const updatePrp = (rows: InventoryItem[]) => rows.map((row) =>
+          selectedVariantIdFromItem(row as any) === id ? { ...row, prpRon } : row
+        );
+        setCatalogSearchItems(updatePrp);
+        if (mobileWarehouseBootstrapCache) {
+          mobileWarehouseBootstrapCache = { ...mobileWarehouseBootstrapCache, items: updatePrp(mobileWarehouseBootstrapCache.items) };
+        }
+        if (mobileWarehouseInactiveCache) {
+          mobileWarehouseInactiveCache = { ...mobileWarehouseInactiveCache, items: updatePrp(mobileWarehouseInactiveCache.items) };
+        }
+      }
       setEditBarcodeConflict(null);
 
       // Mentés kész: a lap azonnal záródik. Nem tartjuk nyitva addig, amíg
@@ -3242,6 +3277,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
           : '';
       setMessage(`Termékadatok mentve.${siblingMessage}`);
     } catch (error: any) {
+      setDetailCloseConfirmOpen(false);
       const conflictInfo = barcodeConflictInfoFromApi(error);
       if (conflictInfo) {
         setEditBarcodeConflict(conflictInfo);
@@ -3851,6 +3887,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
                   <div className="rounded-2xl border border-white/12 bg-[#263246] p-2">
                     <p className="text-white/46">Eladási ár</p>
                     <p className="mt-1 text-base leading-none text-white">{money(item.sell_price)}</p>
+                    <WarehousePrpLine value={warehousePrp(item)} />
                     {markup ? <p className="mt-1 text-[11px] font-semibold text-[#cffffd]">{markup} TVA nélkül</p> : buyPricesVisible ? <p className="mt-1 text-[11px] text-white/42">Nincs haszonkulcs</p> : null}
                   </div>
                 </div>
@@ -4101,6 +4138,10 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
                 <label className={label}>Vételár<input className={input} inputMode="decimal" value={newProduct.buyPrice} onChange={(e) => setNewProduct((x) => ({ ...x, buyPrice: e.target.value }))} /></label>
                 <label className={label}>Eladási ár TVA-val<input className={input} inputMode="decimal" value={newProduct.sellPrice} onChange={(e) => setNewProduct((x) => ({ ...x, sellPrice: e.target.value }))} /></label>
               </div>
+              <WarehousePrpField
+                id="aif-new-product-prp" value={newProduct.prpRon} sellPrice={newProduct.sellPrice}
+                disabled={newProductSaving} onChange={(prpRon) => setNewProduct((x) => ({ ...x, prpRon }))}
+              />
               <div className="grid grid-cols-2 gap-2">
                 <label className={label}>Termékkód<input className={input} value={newProduct.supplierProductCode} onChange={(e) => setNewProduct((x) => ({ ...x, supplierProductCode: e.target.value }))} /></label>
                 <label className={label}>Vonalkód / Shopify SKU<input className={input} value={newProduct.barcode} onChange={(e) => { setNewProductBarcodeConflict(null); setNewProduct((x) => ({ ...x, barcode: e.target.value })); }} /></label>
@@ -4190,6 +4231,10 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
                 <label className={label}>Vételár<input className={input} value={edit.buyPrice} onChange={(e) => setEdit((x) => ({ ...x, buyPrice: e.target.value }))} inputMode="decimal" /></label>
                 <label className={label}>Eladási ár TVA-val<input className={input} value={edit.sellPrice} onChange={(e) => setEdit((x) => ({ ...x, sellPrice: e.target.value }))} inputMode="decimal" /></label>
               </div>
+              <WarehousePrpField
+                id="aif-product-prp" value={edit.prpRon} initial={editBaseline.prpRon} sellPrice={edit.sellPrice}
+                disabled={saving || detailBusy} onChange={(prpRon) => setEdit((x) => ({ ...x, prpRon }))}
+              />
               <label className={label}>Fotó URL<input className={input} value={edit.imageUrl} onChange={(e) => setEdit((x) => ({ ...x, imageUrl: e.target.value }))} /></label>
               <div className="grid grid-cols-2 gap-2">
                 <label className={label}>Termékkód<input className={input} value={edit.supplierProductCode} onChange={(e) => setEdit((x) => ({ ...x, supplierProductCode: e.target.value }))} /></label>
@@ -4218,7 +4263,8 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
                 <button className={softBtn} onClick={() => detail?.item && openStockEditor(detail.item)} type="button"><Boxes size={15} /> Készlet</button>
                 <button className={`${softBtn} border-rose-300/30 bg-rose-500/12 text-rose-50`} onClick={() => detail?.item && setProductDeleteTarget(detail.item)} type="button"><Trash2 size={15} /> Törlés</button>
               </div>
-              <button className={`${primaryBtn} h-12`} onClick={saveDetail} disabled={saving || detailBusy || !detailHasChanges || Boolean(effectiveEditBarcodeConflict)} title={effectiveEditBarcodeConflict ? "Ez az SKU már egy másik termékhez tartozik. Adj meg másik egyedi SKU-t." : undefined} type="button"><Save size={16} /> {saving ? "Mentés..." : "Mentés"}</button>
+              {message && prpChanged ? <p role="alert" className="text-sm text-rose-100">{message}</p> : null}
+              <button className={`${primaryBtn} h-12`} onClick={saveDetail} disabled={saving || detailBusy || !detailHasChanges || (!prpOnly && Boolean(effectiveEditBarcodeConflict))} title={!prpOnly && effectiveEditBarcodeConflict ? "Ez az SKU már egy másik termékhez tartozik. Adj meg másik egyedi SKU-t." : undefined} type="button"><Save size={16} /> {saving ? "Mentés..." : "Mentés"}</button>
             </div>
           </div>
         </>
@@ -4283,7 +4329,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
             <h3 className="mt-1 text-lg text-white">Mit csináljunk a változtatásokkal?</h3>
             <p className="mt-1 text-sm leading-relaxed text-white/58">A termékadatlap módosult. Bezáráskor ne vesszen el csendben semmi.</p>
             <div className="mt-4 grid gap-2">
-              <button className={`${primaryBtn} h-12 w-full`} type="button" onClick={() => void saveDetail()} disabled={saving || Boolean(effectiveEditBarcodeConflict)}><Save size={16} /> Mentés és bezárás</button>
+              <button className={`${primaryBtn} h-12 w-full`} type="button" onClick={() => void saveDetail()} disabled={saving || (!prpOnly && Boolean(effectiveEditBarcodeConflict))}><Save size={16} /> Mentés és bezárás</button>
               <button className={`${softBtn} h-12 w-full border-rose-300/25 bg-rose-500/12 text-rose-50`} type="button" onClick={discardDetailChangesAndClose}>Módosítások eldobása</button>
               <button className={`${softBtn} h-11 w-full`} type="button" onClick={() => setDetailCloseConfirmOpen(false)}>Mégse</button>
             </div>

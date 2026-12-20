@@ -1,3 +1,6 @@
+import AllInPrpImport from "../components/AllInPrpImport";
+import { parsePrpRon } from "../lib/aif/prp";
+import { sameWarehousePrp, verifyWarehousePrp, warehousePrp, warehousePrpInput, WarehousePrpField, WarehousePrpLine } from "../components/AllInWarehousePrp";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { reportAifWarehouseResult } from "../lib/aif/securityAudit";
@@ -350,6 +353,8 @@ type InventoryItem = {
   size?: string | null;
   buy_price?: string | number | null;
   sell_price?: string | number | null;
+  prpRon?: number | string | null;
+  prp_ron?: number | string | null;
   compare_at_price?: string | number | null;
   variant_status?: string | null;
   total_qty?: number | string | null;
@@ -2312,6 +2317,7 @@ type EditForm = {
   size: string;
   buyPrice: string;
   sellPrice: string;
+  prpRon: string;
   compareAtPrice: string;
   imageUrl: string;
   images: string[];
@@ -7733,6 +7739,7 @@ function emptyForm(): EditForm {
     size: "",
     buyPrice: "",
     sellPrice: "",
+    prpRon: "",
     compareAtPrice: "",
     imageUrl: "",
     images: [],
@@ -7782,6 +7789,7 @@ function formFromDetail(d: DetailResponse): EditForm {
     size: x.size || "",
     buyPrice: x.buy_price == null ? "" : String(x.buy_price),
     sellPrice: x.sell_price == null ? "" : String(x.sell_price),
+    prpRon: warehousePrpInput(x),
     compareAtPrice: x.compare_at_price == null ? "" : String(x.compare_at_price),
     imageUrl: warehousePhotoUrls(x.images, x.image_url)[0] || "",
     images: warehousePhotoUrls(x.images, x.image_url),
@@ -7824,7 +7832,7 @@ function cleanEditComparableValue(value: unknown) {
 }
 
 function editFormsEqual(a: EditForm, b: EditForm) {
-  return editFormComparableKeys.every((key) => cleanEditComparableValue(a[key]) === cleanEditComparableValue(b[key]));
+  return sameWarehousePrp(a.prpRon, b.prpRon) && editFormComparableKeys.every((key) => cleanEditComparableValue(a[key]) === cleanEditComparableValue(b[key]));
 }
 
 // A szezon a MODELL tulajdonsága, nem a konkrét S/M/L/XL variánsé.
@@ -8066,7 +8074,7 @@ function WarehouseShopifyHealthBanner({ onOpenCenter }: { onOpenCenter: () => vo
   );
 }
 
-export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) {
+export default function AllInWarehouse({ auditScope = "", role }: { auditScope?: string; role?: string } = {}) {
   const [items, setItems] = useState<InventoryItem[]>([]);
   const [catalogSearchItems, setCatalogSearchItems] = useState<InventoryItem[]>([]);
   // Az inaktív munkalista külön állapotban él. Nem a rövid életű katalogus-keresési
@@ -10410,7 +10418,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
     return <span className="inline-block select-none rounded-md bg-white/10 px-2 py-0.5 text-white/65 blur-[3px]" title="Vételár homályosítva">{text}</span>;
   }
 
-  function SellPriceWithMarkup({ sellPrice, buyPrice, openUp = false }: { sellPrice: unknown; buyPrice: unknown; openUp?: boolean }) {
+  function SellPriceWithMarkup({ sellPrice, buyPrice, prpRon, openUp = false }: { sellPrice: unknown; buyPrice: unknown; prpRon: number | null; openUp?: boolean }) {
     const tooltipRef = useRef<HTMLDivElement | null>(null);
     const [tooltipOpen, setTooltipOpen] = useState(false);
     const [tooltipStyle, setTooltipStyle] = useState<React.CSSProperties>({});
@@ -10489,6 +10497,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
         tabIndex={canShowTooltip ? 0 : undefined}
       >
         <div>{money(sellPrice)}</div>
+        <WarehousePrpLine value={prpRon} />
         {percentText && <div className="mt-0.5 text-[10px] font-semibold text-[#cffffd]" title="Haszonkulcs TVA nélkül">{percentText}</div>}
         {tooltip}
       </div>
@@ -10709,6 +10718,8 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
   }, [detail?.item?.id, detailBrandColorMapping?.id, detailMappedColorName, edit.brandCode, edit.colorCode]);
 
   const detailHasChanges = useMemo(() => Boolean(detail?.item?.id) && !editFormsEqual(edit, editBaseline), [detail?.item?.id, edit, editBaseline]);
+  const prpChanged = !sameWarehousePrp(edit.prpRon, editBaseline.prpRon);
+  const prpOnly = prpChanged && editFormsEqual({ ...edit, prpRon: editBaseline.prpRon }, editBaseline);
   // Képfeltöltéskor az automatikus mentés az űrlap kiinduló állapotát is
   // frissíti. Sikeres mentés után tehát nincs kézi mentendő változás.
   // Sikertelen galériamentésnél viszont maradjon elérhető az újrapróbálás.
@@ -10754,6 +10765,10 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
     // Változatlan adatlapon a Mentés gomb inaktív. Ha a galéria mentése
     // meghiúsult, a helyreállítás külön mentendő változásnak számít.
     if (saving || galleryMutationRef.current || !detail?.item?.id || !detailCanSave) return;
+    if ((prpOnly && !galleryRecovery.length) || parsePrpRon(edit.prpRon) === undefined) {
+      await saveDetail({ closeAfterSave: true });
+      return;
+    }
     const variantId = String(detail.item.id);
     const expectedPhotos = warehousePhotoUrls(editGalleryRef.current, edit.imageUrl);
     const originalPhotos = warehousePhotoUrls(editBaseline.images, editBaseline.imageUrl);
@@ -15276,6 +15291,26 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
     setLocations(meta.locations || []);
   }
 
+  function applyImportedPrp(rows: { variantId: string; prpRon: number }[]) {
+    const prices = new Map(rows.map(({ variantId, prpRon }) => [variantId, prpRon]));
+    const updateRows = (current: InventoryItem[]) => current.map((item) => {
+      const prpRon = prices.get(selectedVariantIdFromItem(item));
+      return prpRon === undefined ? item : { ...item, prpRon };
+    });
+    for (const id of prices.keys()) detailCacheRef.current.delete(id);
+    setItems(updateRows);
+    setCatalogSearchItems(updateRows);
+    setInactiveProductsItems(updateRows);
+    setIncomingFocusItems(updateRows);
+    if (warehouseBootstrapCache) {
+      warehouseBootstrapCache = { ...warehouseBootstrapCache, items: updateRows(warehouseBootstrapCache.items) };
+    }
+    if (warehouseInactiveProductsCache) {
+      warehouseInactiveProductsCache = { ...warehouseInactiveProductsCache, items: updateRows(warehouseInactiveProductsCache.items) };
+    }
+    void load();
+  }
+
   async function load(options: { preferCache?: boolean } = {}) {
     const sequence = ++loadSequenceRef.current;
     loadAbortRef.current?.abort();
@@ -15606,7 +15641,11 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
       setDetail(freshDetail);
       // Ha a felhasználó már elkezdett gépelni, a háttérből megérkező válasz
       // nem írhatja felül a munkáját. Csak érintetlen űrlapot frissítünk automatikusan.
-      setEdit((current) => editFormsEqual(current, initialForm) ? freshForm : current);
+      setEdit((current) => {
+        const prpRon = sameWarehousePrp(current.prpRon, initialForm.prpRon) ? freshForm.prpRon : current.prpRon;
+        const untouched = editFormsEqual({ ...current, prpRon: initialForm.prpRon }, initialForm);
+        return { ...(untouched ? freshForm : current), prpRon };
+      });
       setEditBaseline({ ...freshForm });
     } catch (e: any) {
       if (requestSequence !== detailLoadSequenceRef.current) return;
@@ -15916,6 +15955,11 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
   }
 
   async function saveNewProduct() {
+    const prpRon = parsePrpRon(newProduct.prpRon);
+    if (prpRon === undefined) {
+      document.getElementById("aif-new-product-prp")?.focus();
+      return;
+    }
     if (!newProduct.titleRo.trim()) {
       setMessage("A terméknév románul kötelező.");
       document.getElementById("new-product-required-title")?.focus();
@@ -15984,6 +16028,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
         size: normalizeSize(newProduct.size),
         buyPrice: newProduct.buyPrice,
         sellPrice: newProduct.sellPrice,
+        ...(prpRon == null ? {} : { prpRon }),
         compareAtPrice: newProduct.compareAtPrice,
         imageUrl: newProduct.images[0] || null,
         images: newProduct.images,
@@ -16032,12 +16077,18 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
     setDetailSaveError("");
     const shouldCloseAfter = Boolean(options.closeAfter || options.closeAfterSave);
     if (!detail?.item?.id) return false;
+    const prpRon = parsePrpRon(edit.prpRon);
+    if (prpRon === undefined) {
+      setDetailCloseConfirmOpen(false);
+      window.requestAnimationFrame(() => document.getElementById("aif-product-prp")?.focus());
+      return false;
+    }
     if (!detailHasChanges) {
       if (shouldCloseAfter) closeDetailImmediately();
       return true;
     }
     const detailId = String(detail.item.id || detail.item.variant_id || "");
-    if (effectiveEditBarcodeConflict) {
+    if (!prpOnly && effectiveEditBarcodeConflict) {
       setEditBarcodeConflict(effectiveEditBarcodeConflict);
       setDetailCloseConfirmOpen(false);
       setDetailSaveError(`A ${effectiveEditBarcodeConflict.barcode} vonalkód már másik termékhez tartozik.`);
@@ -16054,7 +16105,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
     let seasonModelId = warehouseModelId(detail.item);
     // Az árváltozást a backend naplózza a Termék History-ba.
     // Nem írjuk még egyszer localStorage-ba / attributes-be, mert attól ugyanaz az egy módosítás több sorban jelent meg.
-    const wasActivationWorkView = stockFilter === "watch" || incomingFocus?.mode === "activation";
+    const wasActivationWorkView = !prpOnly && (stockFilter === "watch" || incomingFocus?.mode === "activation");
     const previousModelStatus = String(editBaseline.modelStatus || "").trim().toLowerCase();
     const previousVariantStatus = String(editBaseline.variantStatus || "").trim().toLowerCase();
     const nextModelStatus = String(edit.modelStatus || "").trim().toLowerCase();
@@ -16072,7 +16123,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
       model_status: nextModelStatus,
       variant_status: nextVariantStatus,
     };
-    const activationMissing = explicitlyActivatingVariant ? activationRequiredMissingFields(activationCandidate) : [];
+    const activationMissing = !prpOnly && explicitlyActivatingVariant ? activationRequiredMissingFields(activationCandidate) : [];
     if (activationMissing.length) {
       setMessage("");
       setActivationBlockMissing(activationMissing);
@@ -16088,7 +16139,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
     let deactivatedSiblingIds: string[] = [];
     try {
       const requestedBarcode = cleanScannedBarcode(edit.barcode);
-      if (requestedBarcode) {
+      if (!prpOnly && requestedBarcode) {
         const barcodeCheck = await apiBarcodeConflictCheck(requestedBarcode, detailId);
         const conflictInfo = barcodeCheck.conflict
           ? barcodeConflictInfoFromApi({ barcode: barcodeCheck.barcode, conflict: barcodeCheck.conflict })
@@ -16116,7 +16167,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
       // A Modell állapot közös minden méretre és színre. Amikor egy régi draft modellt
       // először aktiválunk, a testvérvariánsokat előbb Inaktívra tesszük. Így a közös
       // modell aktiválása nem rántja át automatikusan az S/M/XL sorokat a Raktárba.
-      if (activatingSharedModel) {
+      if (!prpOnly && activatingSharedModel) {
         const currentModelId = firstWarehouseText(detail.item.model_id, detail.item.modelId);
         if (currentModelId) {
           const siblingIds = Array.from(new Set(
@@ -16134,7 +16185,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
         }
       }
 
-      const variantUpdatePayload: Record<string, unknown> = {
+      const variantUpdatePayload: Record<string, unknown> = prpOnly ? { prpRon } : {
         titleRo: edit.titleRo,
         titleHu: edit.titleHu,
         descriptionRo: edit.descriptionRo,
@@ -16165,6 +16216,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
         size: normalizedEditSize,
         buyPrice: edit.buyPrice,
         sellPrice: edit.sellPrice,
+        ...(prpChanged ? { prpRon } : {}),
         compareAtPrice: edit.compareAtPrice,
         // A galeria kizarolag az izolalt PUT vegponton mentodik. Az altalanos
         // termek-PATCH meg akkor sem kuld kepeket, ha a React itt egy korabbi
@@ -16206,7 +16258,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
       let inheritedSiblingCount = 0;
       let inheritedSiblingFailed = 0;
       const inheritedSiblingIds: string[] = [];
-      if (Object.keys(siblingPatch).length && sameColorSizeSiblings.length) {
+      if (!prpOnly && Object.keys(siblingPatch).length && sameColorSizeSiblings.length) {
         const results = await Promise.allSettled(
           sameColorSizeSiblings.map((item) => apiVariantUpdate(String(item.variant_id), siblingPatch))
         );
@@ -16222,6 +16274,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
       }
 
       const d = await apiVariantDetail(detail.item.id);
+      if (prpChanged) verifyWarehousePrp(d.item, prpRon);
       if (productCodeChanged && supplierProductCodeFromDetail(d) !== edit.supplierProductCode.trim()) {
         throw Object.assign(new Error(`A termékkód nem mentődött: ${edit.supplierProductCode}.`), { code: "product_code_save_mismatch" });
       }
@@ -16301,6 +16354,9 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
         };
       }
       setIncomingFocusItems(updateSavedRows);
+      if (prpChanged && warehouseBootstrapCache) {
+        warehouseBootstrapCache = { ...warehouseBootstrapCache, items: updateSavedRows(warehouseBootstrapCache.items) };
+      }
 
       if (priceHistoryEntry && historyTarget && String(historyTarget.variant_id || (historyTarget as any).id || "") === detailId) {
         try {
@@ -16313,7 +16369,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
       // Egy sor kizárólag akkor hagyhatja el az aktiválandó listát, ha ezt a konkrét
       // variánst Aktívra állítottuk. A backendből visszaérkező régi/default „active”
       // érték többé nem aktiválhat testvérméreteket a felhasználó helyett.
-      const resolvedActivation = nextModelStatus === "active" && nextVariantStatus === "active";
+      const resolvedActivation = !prpOnly && nextModelStatus === "active" && nextVariantStatus === "active";
       let detailClosedDuringSave = false;
       let preferNextAfterClose = false;
       if (incomingFocus?.batchId && incomingFocus.mode === "activation" && resolvedActivation) {
@@ -16896,6 +16952,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
               <button className={headerBtnSoft} onClick={() => void focusLatestCommittedImportBatch()} disabled={busy || recentImportFocusBusy} type="button" title="A legutóbb készletre vett import konkrét terméksorait mutatja">
                 <PackageCheck size={15} /> {recentImportFocusBusy ? "Import betöltése..." : "Utolsó import"}
               </button>
+              {role === "admin" && <AllInPrpImport onSaved={applyImportedPrp} />}
               <button className={headerBtnSoft} onClick={() => void openPriceChangeArchive()} type="button" title="Árváltozási bizonylatok és hivatalos PDF">
                 <Receipt size={15} /> Árváltozások
               </button>
@@ -17868,7 +17925,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
                           </div>
                         </td>
                         <td className="px-2 py-2.5 text-center align-middle tabular-nums whitespace-nowrap"><MaskedBuyPrice value={it.buy_price} /></td>
-                        <td className="px-2 py-2.5 text-center align-middle tabular-nums whitespace-nowrap"><SellPriceWithMarkup sellPrice={it.sell_price} buyPrice={it.buy_price} openUp={index >= Math.max(0, productPageItems.length - 3)} /></td>
+                        <td className="px-2 py-2.5 text-center align-middle tabular-nums whitespace-nowrap"><SellPriceWithMarkup sellPrice={it.sell_price} prpRon={warehousePrp(it)} buyPrice={it.buy_price} openUp={index >= Math.max(0, productPageItems.length - 3)} /></td>
                         <td className="px-2 py-2.5 text-center align-middle"><span className="inline-flex w-full justify-center"><MissingDataIndicator item={it} openUp={index >= Math.max(0, productPageItems.length - 2)} /></span></td>
                         <td className="px-2 py-2.5 text-center align-middle">
                           <div className="flex flex-col items-center justify-center gap-1.5">
@@ -17952,6 +18009,10 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
                                 <ShoppingCart size={10} /> Rendelés alatt
                               </OpenPurchaseOrderBadge>
                             ) : null}
+                          </div>
+                          <div className="ml-auto text-right text-sm tabular-nums text-white">
+                            {it.sell_price != null ? money(it.sell_price) + " lei" : "–"}
+                            <WarehousePrpLine value={warehousePrp(it)} />
                           </div>
                           <MissingDataIndicator item={it} />
                         </div>
@@ -19965,7 +20026,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
 
                   <section className="rounded-xl border border-white/[0.10] bg-white/[0.05] p-4">
                     <div className="mb-3 flex items-center gap-2 text-sm"><Boxes size={16} /> Variáns és árak</div>
-                    <div className="grid gap-3 md:grid-cols-3">
+                    <div className="grid items-end gap-3 md:grid-cols-3 [&>label]:min-w-0 [&>label>input]:w-full [&>label>input]:min-w-0">
                       <label className={label}>Termékkód<input className={input} value={newProduct.supplierProductCode} onChange={(e) => setNewProduct((x) => ({ ...x, supplierProductCode: e.target.value }))} placeholder="pl. 3026999-001" /></label>
                       <label className={label}>Vámtarifa kód<input className={input} value={newProduct.customsTariffCode} onChange={(e) => setNewProduct((x) => ({ ...x, customsTariffCode: e.target.value }))} placeholder="pl. 61099020" /></label>
                       <label className={label}>Variáns kód<input className={input} value={newProduct.supplierVariantCode} onChange={(e) => setNewProduct((x) => ({ ...x, supplierVariantCode: e.target.value }))} /></label>
@@ -19982,6 +20043,10 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
                       <label className={label}>Vételár<input className={input} value={newProduct.buyPrice} onChange={(e) => setNewProduct((x) => ({ ...x, buyPrice: e.target.value }))} inputMode="decimal" /></label>
                       <label className={label}>Eladási ár<input className={input} value={newProduct.sellPrice} onChange={(e) => setNewProduct((x) => ({ ...x, sellPrice: e.target.value }))} inputMode="decimal" /></label>
                       <label className={label}>Akció előtti ár<input className={input} value={newProduct.compareAtPrice} onChange={(e) => setNewProduct((x) => ({ ...x, compareAtPrice: e.target.value }))} inputMode="decimal" /></label>
+                      <WarehousePrpField
+                        id="aif-new-product-prp" value={newProduct.prpRon} sellPrice={newProduct.sellPrice}
+                        disabled={newProductSaving} onChange={(prpRon) => setNewProduct((x) => ({ ...x, prpRon }))}
+                      />
                       <label className={`${label} md:col-span-2`}>Shopify cím<input className={input} value={newProduct.shopifyTitle} onChange={(e) => setNewProduct((x) => ({ ...x, shopifyTitle: e.target.value }))} /></label>
                       <WarehouseSingleSelect
                         labelText="Variáns állapot"
@@ -20924,7 +20989,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
                 className="inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-[#2a8d8b]/55 bg-[#2a8d8b] px-4 text-sm text-white shadow-[0_10px_22px_rgba(42,141,139,0.22)] transition hover:bg-[#319c99] disabled:cursor-not-allowed disabled:opacity-60"
                 type="button"
                 disabled={saving}
-                title={effectiveEditBarcodeConflict ? "Ez az SKU már egy másik termékhez tartozik. Előbb adj meg másik egyedi SKU-t." : undefined}
+                title={!prpOnly && effectiveEditBarcodeConflict ? "Ez az SKU már egy másik termékhez tartozik. Előbb adj meg másik egyedi SKU-t." : undefined}
                 onClick={() => { void saveDetailAndClose(); }}
               >
                 <Save size={15} /> {saving ? "Mentés..." : "Igen"}
@@ -21067,7 +21132,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
 
                   <section className="rounded-xl border border-white/[0.10] bg-white/[0.05] p-4">
                     <div className="mb-3 flex items-center gap-2 text-sm"><Boxes size={16} /> Variáns és árak</div>
-                    <div className="grid gap-3 md:grid-cols-3">
+                    <div className="grid items-end gap-3 md:grid-cols-3 [&>label]:min-w-0 [&>label>input]:w-full [&>label>input]:min-w-0">
                       <label className={label}>Termékkód<input id="aif-detail-product-code" className={input} value={edit.supplierProductCode} onChange={(e) => setEdit((x) => ({ ...x, supplierProductCode: e.target.value }))} placeholder="pl. 1329582-402" /></label>
                       <label className={label}>
                         <span className="flex items-center gap-1.5">
@@ -21168,6 +21233,10 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
                         </div>
                       </label>
                       <label className={label}>Eladási ár<input className={input} value={edit.sellPrice} onChange={(e) => setEdit((x) => ({ ...x, sellPrice: e.target.value }))} /></label>
+                      <WarehousePrpField
+                        id="aif-product-prp" value={edit.prpRon} initial={editBaseline.prpRon} sellPrice={edit.sellPrice}
+                        disabled={saving || detailBusy} onChange={(prpRon) => setEdit((x) => ({ ...x, prpRon }))}
+                      />
                       <WarehouseSingleSelect
                         labelText="Variáns állapot (csak ez a méret/szín)"
                         value={edit.variantStatus}
@@ -21262,7 +21331,7 @@ export default function AllInWarehouse({auditScope=""}:{auditScope?:string}={}) 
                   className={`${detailSaveButtonClass} disabled:cursor-not-allowed disabled:opacity-40`}
                   onClick={() => void saveDetailAndClose()}
                   disabled={saving || galleryMutationRef.current || !detailCanSave}
-                  title={effectiveEditBarcodeConflict
+                  title={!prpOnly && effectiveEditBarcodeConflict
                     ? "Ez az SKU már egy másik termékhez tartozik. Adj meg másik egyedi SKU-t."
                     : !detailCanSave ? "Nincs mentendő módosítás." : "Módosítások mentése, képek ellenőrzése és adatlap bezárása"}
                   type="button"
