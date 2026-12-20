@@ -1,6 +1,6 @@
 import AllInPrpImport from "../components/AllInPrpImport";
 import { parsePrpRon } from "../lib/aif/prp";
-import { sameWarehousePrp, verifyWarehousePrp, warehousePrp, warehousePrpInput, WarehousePrpField, WarehousePrpLine } from "../components/AllInWarehousePrp";
+import { type WarehousePrpFill, warehousePrpFillMessage, sameWarehousePrp, verifyWarehousePrp, warehousePrp, warehousePrpInput, WarehousePrpField, WarehousePrpLine } from "../components/AllInWarehousePrp";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { reportAifWarehouseResult } from "../lib/aif/securityAudit";
@@ -7185,7 +7185,7 @@ async function apiVariantHistory(id: string) {
 }
 
 async function apiVariantUpdate(id: string, payload: Record<string, unknown>) {
-  return fetchJSON<{ ok: true; productCode?: string | null }>(`/api/aif/variants/${encodeURIComponent(id)}`, {
+  return fetchJSON<{ ok: true; productCode?: string | null; prpFilled?: WarehousePrpFill[] }>(`/api/aif/variants/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -7261,7 +7261,7 @@ async function apiBarcodeConflictCheck(barcode: string, excludeVariantId = "", s
 }
 
 async function apiCreateManualProduct(payload: Record<string, unknown>) {
-  return fetchJSON<{ ok: true; variantId: string; modelId?: string | null; qty?: number; stockRows?: Array<Record<string, unknown>>; stock?: StockItem[] }>("/api/aif/manual-products", {
+  return fetchJSON<{ ok: true; variantId: string; modelId?: string | null; qty?: number; stockRows?: Array<Record<string, unknown>>; stock?: StockItem[]; prpFilled?: WarehousePrpFill[] }>("/api/aif/manual-products", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -15291,7 +15291,13 @@ export default function AllInWarehouse({ auditScope = "", role }: { auditScope?:
     setLocations(meta.locations || []);
   }
 
-  function applyImportedPrp(rows: { variantId: string; prpRon: number }[]) {
+  function applyImportedPrp(rows: WarehousePrpFill[]) {
+    applyWarehousePrp(rows);
+    void load();
+  }
+
+  function applyWarehousePrp(rows?: WarehousePrpFill[]) {
+    if (!rows?.length) return;
     const prices = new Map(rows.map(({ variantId, prpRon }) => [variantId, prpRon]));
     const updateRows = (current: InventoryItem[]) => current.map((item) => {
       const prpRon = prices.get(selectedVariantIdFromItem(item));
@@ -15308,7 +15314,6 @@ export default function AllInWarehouse({ auditScope = "", role }: { auditScope?:
     if (warehouseInactiveProductsCache) {
       warehouseInactiveProductsCache = { ...warehouseInactiveProductsCache, items: updateRows(warehouseInactiveProductsCache.items) };
     }
-    void load();
   }
 
   async function load(options: { preferCache?: boolean } = {}) {
@@ -16044,6 +16049,7 @@ export default function AllInWarehouse({ auditScope = "", role }: { auditScope?:
       };
 
       const created = await apiCreateManualProduct(payload);
+      applyWarehousePrp(created.prpFilled);
       const createdVariantId = String(created.variantId || "").trim();
       const createdSearchText = String(newProduct.barcode || newProduct.snCod || newProduct.supplierProductCode || newProduct.titleRo || "").trim();
       const createdScannedCode = cleanScannedBarcode(newProduct.barcode || newProduct.snCod || "");
@@ -16057,9 +16063,9 @@ export default function AllInWarehouse({ auditScope = "", role }: { auditScope?:
         resetListFiltersForProductFocus(createdSearchText, createdScannedCode && normalizeSearch(createdScannedCode) === normalizeSearch(createdSearchText) ? createdScannedCode : "");
         queueProductRowJump(createdVariantId);
       }
-      setMessage(createdVariantId
+      setMessage((createdVariantId
         ? `Új termék rögzítve ${totalQty} db készlettel. A terméksorra ugrottam, nem nyitottam külön adatlapot.`
-        : `Új termék rögzítve ${totalQty} db készlettel.`);
+        : `Új termék rögzítve ${totalQty} db készlettel.`) + warehousePrpFillMessage(created.prpFilled));
     } catch (e: any) {
       const conflictInfo = barcodeConflictInfoFromApi(e);
       if (conflictInfo) {
@@ -16224,6 +16230,8 @@ export default function AllInWarehouse({ auditScope = "", role }: { auditScope?:
         status: edit.variantStatus,
       };
       const updateResult = await apiVariantUpdate(detail.item.id, variantUpdatePayload);
+      applyWarehousePrp(updateResult.prpFilled);
+      const prpMessage = warehousePrpFillMessage(updateResult.prpFilled);
       if (productCodeChanged && updateResult.productCode !== undefined &&
           String(updateResult.productCode || "").trim() !== edit.supplierProductCode.trim()) {
         throw Object.assign(new Error(`A termékkód nem mentődött: ${edit.supplierProductCode}.`), { code: "product_code_save_mismatch" });
@@ -16404,15 +16412,15 @@ export default function AllInWarehouse({ auditScope = "", role }: { auditScope?:
         window.requestAnimationFrame(() => restoreDetailReturnPosition({ preferNext: preferNextAfterClose }));
       }
       if (wasActivationWorkView && resolvedActivation) {
-        setMessage(deactivatedSiblingIds.length
+        setMessage((deactivatedSiblingIds.length
           ? `Ez a konkrét variáns aktív lett. A modell további ${deactivatedSiblingIds.length} méret-/színvariánsa az aktiválandó listán maradt, amíg azokat külön Aktívra nem teszed.`
-          : "Ez a konkrét variáns aktív lett, ezért levettem az aktiválandó listáról. A többi méret és szín állapota nem változott.");
+          : "Ez a konkrét variáns aktív lett, ezért levettem az aktiválandó listáról. A többi méret és szín állapota nem változott.") + prpMessage);
         setHighlightProductId((current) => current === detailId ? "" : current);
         setPendingProductJumpId((current) => current === detailId ? "" : current);
       } else if (wasActivationWorkView && nextModelStatus === "active" && nextVariantStatus !== "active") {
-        setMessage(deactivatedSiblingIds.length
+        setMessage((deactivatedSiblingIds.length
           ? `A közös modell aktív, de ez a variáns továbbra is Inaktív. A további ${deactivatedSiblingIds.length} variáns szintén az aktiválandó listán maradt.`
-          : "A modell aktív, de ez a konkrét variáns még Inaktív, ezért az aktiválandó listán maradt.");
+          : "A modell aktív, de ez a konkrét variáns még Inaktív, ezért az aktiválandó listán maradt.") + prpMessage);
       } else {
         const siblingMessage = inheritedSiblingCount
           ? ` Azonos színű további ${inheritedSiblingCount} méretváltozat átvette a képet/leírást.${inheritedSiblingFailed ? ` ${inheritedSiblingFailed} méret frissítése nem sikerült.` : ''}`
@@ -16421,7 +16429,7 @@ export default function AllInWarehouse({ auditScope = "", role }: { auditScope?:
             : '';
         setMessage((priceHistoryEntry
           ? (shouldCloseAfter ? "A változtatások mentve, az árváltozás bekerült a Termék History-ba." : "A termékadatok mentve, az árváltozás bekerült a Termék History-ba.")
-          : (shouldCloseAfter ? "A változtatások mentve." : "A termékadatok mentése megtörtént.")) + siblingMessage
+          : (shouldCloseAfter ? "A változtatások mentve." : "A termékadatok mentése megtörtént.")) + prpMessage + siblingMessage
           + (seasonWasChanged && seasonModelId ? " A szezon a termék összes méretén és színén frissült." : "")
           + (galleryChangedForSiblings ? " A Shopify-hoz kapcsolt termékek képei külön várólistán, a háttérben frissülnek." : "")
         );

@@ -4,9 +4,12 @@ import type { CellObject } from "xlsx";
 import { parsePrpRon } from "../lib/aif/prp";
 
 type Variant = { id: string; barcode: string; title: string; color: string; size: string; prpRon: number | null };
-type Entry = { row: number; barcode: string; size: string; next?: number; reason?: string; variant?: Variant };
+type Entry = { row: number | null; barcode: string; size: string; next?: number; reason?: string; variant?: Variant };
 type Change = { id: string; barcode: string; previous: number | null; next: number };
-type Preview = { entries: Entry[]; blank: number; changes: Change[]; unchanged: number };
+type Preview = {
+  entries: Entry[]; blank: number; unchanged: number; uncertain: boolean;
+  changes: Change[]; sources: Change[]; fills: Change[];
+};
 type Props = { onSaved: (rows: { variantId: string; prpRon: number }[]) => void };
 
 const money = new Intl.NumberFormat("hu-HU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -24,7 +27,7 @@ function readCode(cell?: CellObject): string {
   return /^\d+$/.test(text) && Number(text) === cell.v ? text : String(cell.v);
 }
 
-async function post<T>(action: "preview" | "commit", body: object): Promise<T> {
+async function post<T>(action: "preview" | "sizes" | "commit", body: object): Promise<T> {
   const res = await fetch("/api/aif/prp-import/" + action, {
     method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
@@ -80,8 +83,9 @@ async function preview(file: File): Promise<Preview> {
     groups.get(barcode)!.push(entry);
   }
 
-  // The workbook stays local. Only exact barcode lookups leave the browser before confirmation.
+  // The workbook stays local. Both barcode and additional-size lookups are read-only.
   const barcodes: string[] = [];
+  let identicalDuplicates = 0;
   for (const [barcode, group] of groups) {
     const first = group[0];
     const sizes = new Set(group.map(row => sizeKey(row.size)).filter(Boolean));
@@ -89,6 +93,7 @@ async function preview(file: File): Promise<Preview> {
       for (const row of group) row.reason ||= "Ütköző adatok azonos vonalkódnál";
       continue;
     }
+    if (group.every(row => sizeKey(row.size) === sizeKey(first.size))) identicalDuplicates += group.length - 1;
     first.size ||= group.find(row => row.size)?.size || "";
     for (const row of group.slice(1)) row.reason = "Ismétlődő sor";
     barcodes.push(barcode);
@@ -99,7 +104,7 @@ async function preview(file: File): Promise<Preview> {
     for (const v of items) matches.set(v.barcode, matches.has(v.barcode) ? null : v);
   }
 
-  const changes: Change[] = [];
+  const changes: Change[] = [], sources: Change[] = [], fills: Change[] = [];
   let unchanged = 0;
   for (const row of entries) {
     if (row.reason || row.next === undefined) continue;
@@ -109,11 +114,35 @@ async function preview(file: File): Promise<Preview> {
       continue;
     }
     row.variant = variant;
-    if (row.size && sizeKey(row.size) !== sizeKey(variant.size)) row.reason = "Eltérő méret · Excel " + row.size;
-    else if (row.next === variant.prpRon) { row.reason = "Változatlan"; unchanged++; }
-    else changes.push({ id: variant.id, barcode: variant.barcode, previous: variant.prpRon, next: row.next });
+    if (row.size && sizeKey(row.size) !== sizeKey(variant.size)) {
+      row.reason = "Eltérő méret · Excel " + row.size;
+      continue;
+    }
+    const source = { id: variant.id, barcode: variant.barcode, previous: variant.prpRon, next: row.next };
+    sources.push(source);
+    if (row.next === variant.prpRon) { row.reason = "Változatlan"; unchanged++; }
+    else changes.push(source);
   }
-  return { entries, blank, changes, unchanged };
+  // A single unresolved Excel row can mean a different intended price for another size.
+  const uncertain = entries.length !== sources.length + identicalDuplicates;
+  if (sources.length && !uncertain) {
+    const result = await post<{ fills: (Change & { variant: Variant })[] }>("sizes", { sources });
+    const invalid = "A további méretek nem ellenőrizhetők. Kérj új előnézetet.";
+    if (!Array.isArray(result.fills)) throw new Error(invalid);
+    const ids = new Set(sources.map(c => c.id));
+    const codes = new Set(sources.map(c => c.barcode));
+    const prices = new Set(sources.map(c => c.next));
+    for (const { id, barcode, previous, next, variant } of result.fills) {
+      if (!id || !validCode(barcode) || ids.has(id) || codes.has(barcode) || !prices.has(next)
+          || previous !== null || variant?.prpRon !== null || variant.id !== id || variant.barcode !== barcode) {
+        throw new Error(invalid);
+      }
+      ids.add(id); codes.add(barcode);
+      fills.push({ id, barcode, previous, next });
+      entries.push({ row: null, barcode, size: variant.size, next, variant });
+    }
+  }
+  return { entries, blank, changes, unchanged, uncertain, sources: uncertain ? [] : sources, fills };
 }
 
 export default function AllInPrpImport({ onSaved }: Props) {
@@ -124,10 +153,12 @@ export default function AllInPrpImport({ onSaved }: Props) {
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(0);
   const [page, setPage] = useState(0);
-  const [skippedOnly, setSkippedOnly] = useState(false);
+  const [filter, setFilter] = useState<"all" | "skipped" | "fills">("all");
+  const count = state ? state.changes.length + state.fills.length : 0;
+  const canSave = count > 0 && filter === "all" && !busy && !saved && !error;
 
   function reset() {
-    setState(undefined); setPage(0); setSkippedOnly(false); setError(""); setSaved(0);
+    setState(undefined); setPage(0); setFilter("all"); setError(""); setSaved(0);
   }
 
   async function load(file: File) {
@@ -138,22 +169,23 @@ export default function AllInPrpImport({ onSaved }: Props) {
   }
 
   async function save() {
-    const changes = state?.changes;
-    if (!changes?.length || busy || saved || error) return;
+    if (!state || !canSave) return;
+    const { changes, sources, fills } = state;
     setBusy("PRP-k mentése…");
     try {
-      const result = await post<{ updated: number }>("commit", { changes });
-      if (result.updated !== changes.length) throw new Error("Ellenőrizd az eredményt egy új előnézettel.");
+      const result = await post<{ updated: number }>("commit", { changes, sources, fills });
+      if (result.updated !== count) throw new Error("Ellenőrizd az eredményt egy új előnézettel.");
       setSaved(result.updated);
     } catch (e) {
       setError(e instanceof Error ? e.message : "A mentés nem ellenőrizhető. Kérj új előnézetet.");
       return;
     } finally { setBusy(""); }
-    onSaved(changes.map(c => ({ variantId: c.id, prpRon: c.next })));
+    onSaved([...changes, ...fills].map(c => ({ variantId: c.id, prpRon: c.next })));
   }
 
-  const skipped = state ? state.entries.length - state.changes.length - state.unchanged : 0;
-  const rows = state?.entries.filter(row => !skippedOnly || (row.reason && row.reason !== "Változatlan")) || [];
+  const skipped = state ? state.entries.length - count - state.unchanged : 0;
+  const rows = state?.entries.filter(row => filter === "all" || (filter === "fills"
+    ? row.row === null : row.reason && row.reason !== "Változatlan")) || [];
   const pages = Math.ceil(rows.length / pageSize);
 
   return <>
@@ -180,13 +212,15 @@ export default function AllInPrpImport({ onSaved }: Props) {
         {saved > 0 && <div role="status" className="flex items-center gap-2 text-teal-200"><CheckCircle2 size={18}/> {saved} ajánlott ár frissítve.</div>}
         {state && !saved && <>
           <div className="flex flex-wrap items-center gap-3 text-xs">
-            <b className="text-teal-200">{state.changes.length} frissíthető</b>
+            <b className="text-teal-200">{state.changes.length} frissíthető Excel-sor</b>
             <span>{state.unchanged} változatlan</span><span>{state.blank} üres PRP</span>
-            <button type="button" disabled={!skipped} aria-pressed={skippedOnly} className={button}
-              onClick={() => { setSkippedOnly(!skippedOnly); setPage(0); }}>
-              {skippedOnly ? "Összes sor" : skipped + " kihagyva" + (skipped ? " · okok" : "")}
-            </button>
+            {state.fills.length > 0 && <button type="button" disabled={!!busy} aria-pressed={filter === "fills"} className={button}
+              onClick={() => { setFilter("fills"); setPage(0); }}>+ {state.fills.length} további méret</button>}
+            <button type="button" disabled={!skipped || !!busy} aria-pressed={filter === "skipped"} className={button}
+              onClick={() => { setFilter("skipped"); setPage(0); }}>{skipped} kihagyva{skipped ? " · okok" : ""}</button>
           </div>
+          {state.uncertain && <p className="text-xs text-amber-100">Hibás vagy nem egyértelmű sor miatt csak az egyértelmű Excel-találatok menthetők. Más méretet nem töltünk ki.</p>}
+          {state.fills.length > 0 && <p className="text-xs text-teal-100">Mentéskor azonos modell, termékkód és szín mellett {state.fills.length} további méret üres PRP-jét is kitöltjük. Ezeket a „Raktár” jelöli.</p>}
           {!rows.length ? <p>Nincs kitöltött PRP. Töltsd ki a PRP oszlopot, majd válaszd ki újra a fájlt.</p> :
           <div className="overflow-auto rounded-xl border border-white/10">
             <table className="w-full text-left text-xs">
@@ -194,13 +228,13 @@ export default function AllInPrpImport({ onSaved }: Props) {
                 {["Sor", "Vonalkód", "Termék · szín · méret", "Régi PRP", "Új PRP", "Eredmény"].map(h => <th className="p-2.5" key={h}>{h}</th>)}
               </tr></thead>
               <tbody>{rows.slice(page * pageSize, (page + 1) * pageSize).map(({ row, barcode, variant, next, reason }) =>
-                <tr key={row} className="border-t border-white/10 odd:bg-white/[0.025]">
-                  <td className="p-2.5 text-slate-300">{row}</td>
+                <tr key={row ?? barcode} className={row === null ? "border-t border-white/10 bg-teal-400/10" : "border-t border-white/10 odd:bg-white/[0.025]"}>
+                  <td className="p-2.5 text-slate-300">{row ?? "Raktár"}</td>
                   <td className="p-2.5 font-mono">{validCode(barcode) ? barcode : "—"}</td>
                   <td className="max-w-[260px] break-words p-2.5">{variant ? [variant.title, variant.color, variant.size].filter(Boolean).join(" · ") : "—"}</td>
                   <td className="whitespace-nowrap p-2.5 tabular-nums text-slate-300">{variant?.prpRon == null ? "—" : money.format(variant.prpRon)}</td>
                   <td className="whitespace-nowrap p-2.5 font-semibold tabular-nums">{next ? money.format(next) : "—"}</td>
-                  <td className={reason ? "p-2.5 text-amber-100" : "p-2.5 text-teal-200"}>{reason || "Frissíthető"}</td>
+                  <td className={reason ? "p-2.5 text-amber-100" : "p-2.5 text-teal-200"}>{reason || (row === null ? "További méret" : "Frissíthető")}</td>
                 </tr>)}</tbody>
             </table>
           </div>}
@@ -210,8 +244,10 @@ export default function AllInPrpImport({ onSaved }: Props) {
               <span>{page + 1} / {pages}</span>
               <button type="button" className={button} disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>Következő</button>
             </>}
-            <button type="button" className="ml-auto rounded-xl border border-teal-100/20 bg-teal-700 px-4 py-2 font-semibold hover:bg-teal-600 disabled:opacity-40"
-              onClick={() => void save()} disabled={!state.changes.length || !!busy || !!error}>{state.changes.length} PRP mentése</button>
+            {filter === "all" ?
+              <button type="button" className="ml-auto rounded-xl border border-teal-100/20 bg-teal-700 px-4 py-2 font-semibold hover:bg-teal-600 disabled:opacity-40"
+                onClick={() => void save()} disabled={!canSave}>{count} PRP mentése</button> :
+              <button type="button" className={button + " ml-auto"} onClick={() => { setFilter("all"); setPage(0); }}>Összes sor</button>}
           </div>
         </>}
       </div>

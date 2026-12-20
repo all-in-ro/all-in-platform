@@ -1,6 +1,12 @@
 import { RotateCcw, Tag, X } from "lucide-react";
 import { parsePrpRon } from "../lib/aif/prp";
 
+export type WarehousePrpFill = { variantId: string; prpRon: number };
+
+export function warehousePrpFillMessage(rows?: WarehousePrpFill[]) {
+  return rows?.length ? ` A PRP-t további ${rows.length} méretnél is kitöltöttük.` : "";
+}
+
 const displayPrice = new Intl.NumberFormat("ro-RO", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 /** PRP is informational. Never fall back to another price or a previous receipt. */
@@ -61,7 +67,8 @@ export function WarehousePrpField({ id, value, initial = "", onChange, sellPrice
         </label>
         <p id={id + "-hint"} className={`mt-1.5 text-[11px] leading-snug ${invalid ? "text-rose-200" : clearing ? "text-amber-100" : "text-white/70"}`}>
           {invalid ? "Pozitív összeget adj meg, legfeljebb két tizedessel." : clearing
-            ? "Mentéskor törlődik az ajánlott ár." : "Az eladási ár ettől nem változik."}
+            ? "Mentéskor csak ennél a méretnél törlődik a PRP."
+            : "Azonos termék és szín esetén a többi méret üres PRP-jét is kitöltjük, ha az ár egyértelmű. Az eladási ár nem változik."}
         </p>
       </div>
       <div className="relative min-w-0">

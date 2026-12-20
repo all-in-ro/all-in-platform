@@ -1,5 +1,5 @@
 import { parsePrpRon } from "../lib/aif/prp";
-import { sameWarehousePrp, verifyWarehousePrp, warehousePrp, warehousePrpInput, WarehousePrpField, WarehousePrpLine } from "../components/AllInWarehousePrp";
+import { type WarehousePrpFill, warehousePrpFillMessage, sameWarehousePrp, verifyWarehousePrp, warehousePrp, warehousePrpInput, WarehousePrpField, WarehousePrpLine } from "../components/AllInWarehousePrp";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -1924,7 +1924,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
   }
 
   async function apiVariantUpdate(id: string, payload: Record<string, unknown>) {
-    return fetchAifJSON<{ ok: true }>(`/variants/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) });
+    return fetchAifJSON<{ ok: true; prpFilled?: WarehousePrpFill[] }>(`/variants/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) });
   }
 
   async function apiBarcodeConflictCheck(barcode: string, excludeVariantId = "", signal?: AbortSignal) {
@@ -1938,7 +1938,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
   }
 
   async function apiCreateManualProduct(payload: Record<string, unknown>) {
-    return fetchAifJSON<{ ok: true; variantId: string; modelId?: string | null; qty?: number }>(`/manual-products`, { method: "POST", body: JSON.stringify(payload) });
+    return fetchAifJSON<{ ok: true; variantId: string; modelId?: string | null; qty?: number; prpFilled?: WarehousePrpFill[] }>(`/manual-products`, { method: "POST", body: JSON.stringify(payload) });
   }
 
   async function apiVariantDelete(id: string) {
@@ -2977,18 +2977,36 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
         stockRows: stockRowsPayload,
       };
       const created = await apiCreateManualProduct(payload);
+      applyWarehousePrp(created.prpFilled);
       notifyStockMovesChanged({ variantId: created.variantId, source: "warehouse_mobile_manual_product_create" });
       closeNewProductSheet();
       await load({ preferCache: false });
       setSearch(String(newProduct.barcode || newProduct.supplierProductCode || newProduct.titleRo || "").trim());
       setVisibleCount(40);
-      setMessage(`Új termék rögzítve ${totalQty} db készlettel.`);
+      setMessage(`Új termék rögzítve ${totalQty} db készlettel.` + warehousePrpFillMessage(created.prpFilled));
     } catch (error: any) {
       const conflict = barcodeConflictInfoFromApi(error);
       if (conflict) setNewProductBarcodeConflict(conflict);
       else setMessage(error?.message || "Nem sikerült létrehozni az új terméket.");
     } finally {
       setNewProductSaving(false);
+    }
+  }
+
+  function applyWarehousePrp(rows?: { variantId: string; prpRon: number | null }[]) {
+    if (!rows?.length) return;
+    const prices = new Map(rows.map(({ variantId, prpRon }) => [variantId, prpRon]));
+    const updatePrp = (current: InventoryItem[]) => current.map((item) => {
+      const prpRon = prices.get(selectedVariantIdFromItem(item));
+      return prpRon === undefined ? item : { ...item, prpRon };
+    });
+    setItems(updatePrp);
+    setCatalogSearchItems(updatePrp);
+    if (mobileWarehouseBootstrapCache) {
+      mobileWarehouseBootstrapCache = { ...mobileWarehouseBootstrapCache, items: updatePrp(mobileWarehouseBootstrapCache.items) };
+    }
+    if (mobileWarehouseInactiveCache) {
+      mobileWarehouseInactiveCache = { ...mobileWarehouseInactiveCache, items: updatePrp(mobileWarehouseInactiveCache.items) };
     }
   }
 
@@ -3154,7 +3172,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
         [edit.supplierProductCode, normalizedEditColor || edit.colorCode, normalizedEditSize].filter(Boolean).join("::"),
       );
 
-      await apiVariantUpdate(id, prpOnly ? { prpRon } : {
+      const updateResult = await apiVariantUpdate(id, prpOnly ? { prpRon } : {
         titleRo: edit.titleRo,
         titleHu: edit.titleHu,
         descriptionRo: edit.descriptionRo,
@@ -3187,6 +3205,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
         status: edit.variantStatus || "active",
       });
 
+      applyWarehousePrp(updateResult.prpFilled);
       const siblingSource: InventoryItem = {
         ...(detail?.item as InventoryItem),
         variant_id: id,
@@ -3250,18 +3269,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
         }
         return item;
       }));
-      if (prpChanged) {
-        const updatePrp = (rows: InventoryItem[]) => rows.map((row) =>
-          selectedVariantIdFromItem(row as any) === id ? { ...row, prpRon } : row
-        );
-        setCatalogSearchItems(updatePrp);
-        if (mobileWarehouseBootstrapCache) {
-          mobileWarehouseBootstrapCache = { ...mobileWarehouseBootstrapCache, items: updatePrp(mobileWarehouseBootstrapCache.items) };
-        }
-        if (mobileWarehouseInactiveCache) {
-          mobileWarehouseInactiveCache = { ...mobileWarehouseInactiveCache, items: updatePrp(mobileWarehouseInactiveCache.items) };
-        }
-      }
+      if (prpChanged) applyWarehousePrp([{ variantId: id, prpRon }]);
       setEditBarcodeConflict(null);
 
       // Mentés kész: a lap azonnal záródik. Nem tartjuk nyitva addig, amíg
@@ -3275,7 +3283,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
         : inheritedSiblingFailed
           ? ` ${inheritedSiblingFailed} azonos színű méret frissítése nem sikerült.`
           : '';
-      setMessage(`Termékadatok mentve.${siblingMessage}`);
+      setMessage(`Termékadatok mentve.${warehousePrpFillMessage(updateResult.prpFilled)}${siblingMessage}`);
     } catch (error: any) {
       setDetailCloseConfirmOpen(false);
       const conflictInfo = barcodeConflictInfoFromApi(error);
