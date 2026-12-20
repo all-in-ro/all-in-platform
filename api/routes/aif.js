@@ -1,4 +1,4 @@
-aimport { priceShopCart, splitShopSaleLine } from "../lib/aifSalePricing.js";
+import { priceShopCart, splitShopSaleLine } from "../lib/aifSalePricing.js";
 import { registerImageRefreshRoutes } from "../lib/aifShopifyImageRefresh.js";
 import { registerAifHourlySales } from "../lib/aifHourlySales.js";
 import { receptionDateKey, validateReceptionChronology } from "../lib/aifReceptionChronology.js";
