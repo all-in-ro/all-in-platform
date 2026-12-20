@@ -1,4 +1,6 @@
 import { priceShopCart, splitShopSaleLine } from "../lib/aifSalePricing.js";
+import { ensureAifPrpSchema, parsePrpRon, readPrpRon, PRP_ERROR } from "../lib/aifPrp.js";
+import { registerPrpImport } from "./aif/prpImport.js";
 import { registerImageRefreshRoutes } from "../lib/aifShopifyImageRefresh.js";
 import { registerAifHourlySales } from "../lib/aifHourlySales.js";
 import { receptionDateKey, validateReceptionChronology } from "../lib/aifReceptionChronology.js";
@@ -1850,6 +1852,20 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       res.status(500).json({ error: "A készletérték / árváltozás nyilvántartás inicializálása nem sikerült.", code: error?.code || null });
     }
   });
+
+  router.use([
+    "/warehouse-products", "/inventory", "/selection", "/selected-variants", "/variants",
+    "/manual-products", "/import-batches", "/import-rows", "/receptions",
+  ], async (_req, res, next) => {
+    try {
+      await ensureAifPrpSchema(pool);
+      next();
+    } catch (error) {
+      console.error("AIF PRP schema initialization failed", error);
+      res.status(503).json({ error: "Az ajánlott ár mezője nem érhető el.", code: "prp_schema_unavailable" });
+    }
+  });
+  registerPrpImport({ router, pool, requireAdminOrSecret, ensureAifPrpSchema, parsePrpRon });
 
   const text = (v) => String(v ?? "").trim();
   const emptyToNull = (v) => {
@@ -3911,7 +3927,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
          c.name_ro AS category_name_ro, c.name_hu AS category_name_hu, c.code AS category_code,
          subc.id::text AS subcategory_id, subc.name_ro AS subcategory_name_ro, subc.name_hu AS subcategory_name_hu, subc.code AS subcategory_code,
          v.color_code, v.color_name, v.color_hex, v.size,
-         v.buy_price, v.sell_price, v.compare_at_price, v.image_url,
+         v.buy_price, v.sell_price, v.prp_ron::float8 AS "prpRon", v.compare_at_price, v.image_url,
          COALESCE(st.total_qty,0) AS total_qty,
          COALESCE(st.total_reserved_qty,0) AS total_reserved_qty,
          COALESCE(st.available_qty,0) AS available_qty,
@@ -4264,6 +4280,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       customs_tariff_code: customsTariffCodeFromSource(src, raw),
       buyPrice: toMoney(src.buyPrice ?? src.buy_price ?? rawBuyPrice),
       sellPrice: toMoney(src.sellPrice ?? src.sell_price ?? rawSellPrice),
+      prpRon: readPrpRon(src, raw),
       sellPriceCurrency: emptyToNull(src.sellPriceCurrency || src.sell_price_currency || src.salePriceCurrency || src.sale_price_currency || "RON"),
       sellPriceIsRon: src.sellPriceIsRon !== undefined || src.sell_price_is_ron !== undefined || src.salePriceIsRon !== undefined
         ? Boolean(src.sellPriceIsRon ?? src.sell_price_is_ron ?? src.salePriceIsRon)
@@ -4286,6 +4303,11 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     correctImportedClassification(normalized, raw);
     applyProductCodeSplit(normalized, raw);
     const errors = [];
+    if (normalized.prpRon === undefined || src.prpIssue) {
+      // Retain a diagnostic in the draft even when the import retries error rows.
+      normalized.prpIssue = PRP_ERROR;
+      errors.push(PRP_ERROR);
+    }
     if (!normalized.titleRo) errors.push("product name/title missing");
     if (!normalized.size) errors.push("size missing");
     if (normalized.qty === null || normalized.qty <= 0) errors.push("qty must be > 0");
@@ -11258,7 +11280,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            COALESCE(v.color_hex, NULLIF(rw.normalized->>'colorHex','')) AS color_hex,
            COALESCE(NULLIF(v.size,''), rw.supplier_size, NULLIF(rw.normalized->>'size',''), NULLIF(rw.raw->>'MARIME','')) AS size,
            COALESCE(v.buy_price, rw.buy_price_ron, rw.buy_price) AS buy_price,
-           COALESCE(v.sell_price, rw.sell_price_ron, rw.sell_price) AS sell_price,
+           COALESCE(v.sell_price, rw.sell_price_ron, rw.sell_price) AS sell_price, v.prp_ron::float8 AS "prpRon",
            v.compare_at_price AS compare_at_price,
            CASE
              WHEN st.total_qty IS NULL OR st.total_qty=0 THEN COALESCE(rw.qty,0)
@@ -11345,7 +11367,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            COALESCE(v.color_hex, NULLIF(rw.normalized->>'colorHex','')) AS color_hex,
            COALESCE(NULLIF(v.size,''), rw.supplier_size, NULLIF(rw.normalized->>'size',''), NULLIF(rw.raw->>'MARIME',''), NULLIF((sm.raw->'raw')->>'MARIME','')) AS size,
            COALESCE(v.buy_price, rw.buy_price_ron, rw.buy_price) AS buy_price,
-           COALESCE(v.sell_price, rw.sell_price_ron, rw.sell_price) AS sell_price,
+           COALESCE(v.sell_price, rw.sell_price_ron, rw.sell_price) AS sell_price, v.prp_ron::float8 AS "prpRon",
            v.compare_at_price AS compare_at_price,
            COALESCE(st.total_qty, 0) AS total_qty,
            COALESCE(st.total_reserved_qty, 0) AS total_reserved_qty,
@@ -11505,6 +11527,10 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       let rowNo = fallbackRowNo;
       for (const input of rowsInput) {
         const nr = normalizeRowInput(input, rowNo++);
+        if (nr.normalized.prpIssue) {
+          await client.query("ROLLBACK");
+          return res.status(400).json({ error: PRP_ERROR, rowNo: nr.rowNo, code: "invalid_prp" });
+        }
         await enrichNormalizedRow(client, nr);
         if (batch.rows[0].purchase_order_id) {
           const matchedLine = await matchAifPurchaseOrderLineForIncomingRow(client, {
@@ -12045,6 +12071,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         await client.query(`SAVEPOINT ${savepointName}`);
 
         const normalized = { ...(row.normalized || {}) };
+        const prpRon = readPrpRon(normalized, row.raw);
+        if (normalized.prpIssue || prpRon === undefined) throw new Error(PRP_ERROR);
+        normalized.prpRon = prpRon;
         if (normalized.attributes && typeof normalized.attributes==='object' && !Array.isArray(normalized.attributes)) {
           normalized.attributes = { ...normalized.attributes };
           for (const key of ['receptionCurrentTitle','receptionCurrentBarcode','receptionIdentitySource','receptionPreviousNames','receptionPreviousBarcodes','mergedIntoVariantId','mergedByReceptionRow']) {
@@ -12209,11 +12238,12 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         }
 
         await client.query(`UPDATE aif_product_variants
-          SET attributes=COALESCE(attributes,'{}'::jsonb) || jsonb_build_object(
+          SET prp_ron=COALESCE($5::numeric, prp_ron),
+              attributes=COALESCE(attributes,'{}'::jsonb) || jsonb_build_object(
             'receptionCurrentTitle', $2::text,
             'receptionCurrentBarcode', COALESCE(NULLIF($3,''),barcode),
             'receptionIdentitySource', $4::text
-          ) WHERE id=$1`, [variantId, text(normalized.titleRo), text(normalized.barcode), String(row.id)]);
+          ) WHERE id=$1`, [variantId, text(normalized.titleRo), text(normalized.barcode), String(row.id), prpRon]);
 
         await addStock(client, {
           locationId: batch.target_location_id,
@@ -13145,7 +13175,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         // új eladásiár-döntés és nem állíthatja vissza a variáns régi árát.
         const stored = row.normalized && typeof row.normalized === 'object' ? row.normalized : {};
         const historicalKeys = [
-          'buyPrice','buy_price','buyPriceRon','sellPrice','sell_price','sellPriceRon',
+          'prpRon','prp_ron','prpIssue','buyPrice','buy_price','buyPriceRon','sellPrice','sell_price','sellPriceRon',
           'sellPriceGrossRon','sell_price_gross_ron','compareAtPrice','compare_at_price',
           'sellPriceCurrency','sell_price_currency','sellPriceCurrencyMode','sell_price_currency_mode',
           'sellPriceIsRon','sell_price_is_ron','sellPriceIncludesTva','sell_price_includes_tva',
@@ -13161,7 +13191,14 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         nextNormalized.sellPrice = row.sell_price ?? stored.sellPrice ?? null;
       }
 
+      if (!isCommitted && Object.hasOwn(body.normalized || {}, "prpRon") && !body.normalized.prpIssue) {
+        delete nextNormalized.prpIssue;
+      }
       const nr = normalizeRowInput({ normalized: nextNormalized, raw: row.raw, rowNo: row.row_no }, row.row_no || 1);
+      if (!isCommitted && nr.normalized.prpIssue) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: PRP_ERROR, rowNo: nr.rowNo, code: "invalid_prp" });
+      }
       await enrichNormalizedRow(client, nr, {skipColor:isCommitted && !colorEdited,skipClassification:isCommitted});
       if(isCommitted && !colorEdited) {
         for(const key of ['colorName','colorCode','supplierColorCode','colorHex','color_name','color_code','supplier_color_code','brandColorCodeId','colorTypeCode','aifColorInputCaptured','aifSourceColorCode','aifSourceColorName','aifColorImportMode','aifColorIdentitySource','_aifColorCodeFromName','aifColorConflict','aifColorSourceUnverified']) {
@@ -13215,7 +13252,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       if (isCommitted) {
         const stored = row.normalized && typeof row.normalized === 'object' ? row.normalized : {};
         const priceMetaKeys = [
-          'buyPrice','buy_price','buyPriceRon','sellPrice','sell_price','sellPriceRon',
+          'prpRon','prp_ron','prpIssue','buyPrice','buy_price','buyPriceRon','sellPrice','sell_price','sellPriceRon',
           'sellPriceGrossRon','sell_price_gross_ron','compareAtPrice','compare_at_price',
           'sellPriceCurrency','sell_price_currency','sellPriceCurrencyMode','sell_price_currency_mode',
           'sellPriceIsRon','sell_price_is_ron','sellPriceIncludesTva','sell_price_includes_tva',
@@ -16347,6 +16384,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const body = req.body || {};
     const src = body.normalized && typeof body.normalized === "object" ? body.normalized : body;
     const raw = body.raw && typeof body.raw === "object" ? body.raw : body;
+    const prpRon = readPrpRon(src, raw);
+    if (prpRon === undefined) return res.status(400).json({ code:"invalid_prp", error:PRP_ERROR });
     const rawBrand = rawValueByHeaders(raw, ["BRAND", "MARCA", "MARCĂ", "MÁRKA", "MARKA", "BRAND NAME"]);
     const rawCategory = rawValueByHeaders(raw, ["CATEGORIE", "CATEGORY", "CATEGORIA", "CATEGORIE PRODUS", "PRODUCT CATEGORY"]);
     const rawProductType = rawValueByHeaders(raw, ["RODESCR", "RO DESCR", "RO_DESCR", "TIP PRODUS", "PRODUCT TYPE", "TYPE"]);
@@ -16541,6 +16580,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
 
       const modelId = await upsertModel(client, { supplierCode: supplier?.code || row.normalized.brandCode || "manual", normalized: row.normalized });
       const variantId = await upsertVariant(client, { modelId, normalized: row.normalized });
+      if (prpRon != null) {
+        await client.query("UPDATE aif_product_variants SET prp_ron=$2 WHERE id=$1", [variantId, prpRon]);
+      }
       if (manualGallery.length) {
         // Uj, kezzel felvitt termek mas fotoja NE cserelje le csendben
         // a mar ismert, azonos modell/szin mereteinek galeriait.
@@ -17881,7 +17923,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       const variant = await pool.query(
         `SELECT
            v.id, v.model_id, v.internal_sku, v.barcode, v.sn_cod, v.color_code, v.color_name, v.color_hex,
-           v.size, v.buy_price, v.sell_price, v.compare_at_price, v.weight_grams, v.image_url,
+           v.size, v.buy_price, v.sell_price, v.prp_ron::float8 AS "prpRon", v.compare_at_price, v.weight_grams, v.image_url,
            v.images, v.attributes,
            ${customsTariffSql('v')} AS customs_tariff_code,
            ${customsTariffSql('v')} AS "customsTariffCode",
@@ -18004,6 +18046,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
   router.patch("/variants/:id", requireAdminOrSecret, async (req, res) => {
     const id = text(req.params.id);
     const body = req.body || {};
+    const hasPrp = Object.hasOwn(body, "prpRon") || Object.hasOwn(body, "prp_ron");
+    const prpRon = hasPrp ? readPrpRon(body) : undefined;
+    if (hasPrp && prpRon === undefined) return res.status(400).json({ code:"invalid_prp", error:PRP_ERROR });
     if (!id) return res.status(400).json({ error: "variant id required" });
     const galleryProvided = body.images !== undefined || body.imageUrls !== undefined || body.image_urls !== undefined;
     const primaryProvided = body.imageUrl !== undefined || body.image_url !== undefined;
@@ -18050,7 +18095,19 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         return res.status(404).json({ error: "variant not found" });
       }
 
+      if (hasPrp && current.rowCount !== 1) {
+        await client.query("ROLLBACK");
+        return res.status(409).json({ code:"ambiguous_prp_variant", error:"Több változat egyezik az azonosítóval." });
+      }
       const variantId = current.rows[0].id;
+      if (hasPrp && Object.keys(body).every(key => key === "prpRon" || key === "prp_ron")) {
+        // Changing the recommendation alone must not trigger activation, gallery,
+        // sale-price ledger, Shopify price changes or stock movements.
+        await client.query(`UPDATE aif_product_variants SET prp_ron=$2, updated_at=now()
+          WHERE id=$1 AND prp_ron IS DISTINCT FROM $2::numeric`, [variantId, prpRon]);
+        await client.query("COMMIT");
+        return res.json({ ok: true, prpRon, updatedGalleryVariantIds: [] });
+      }
       const modelId = current.rows[0].model_id;
       const previousBuyPrice = current.rows[0].buy_price;
       const previousSellPrice = current.rows[0].sell_price;
@@ -18202,6 +18259,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       }
       if (buyPriceProvided) addVariant("buy_price", nextBuyPrice);
       if (sellPriceProvided) addVariant("sell_price", nextSellPrice);
+      if (hasPrp) addVariant("prp_ron", prpRon);
       if (compareAtPriceProvided) addVariant("compare_at_price", nextCompareAtPrice);
       if (body.weightGrams !== undefined || body.weight_grams !== undefined) addVariant("weight_grams", toInt(body.weightGrams ?? body.weight_grams));
       // A régi image_url mező továbbra is mindig a kijelölt fő kép.
@@ -18535,7 +18593,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         if (sharedGalleryPrevious.length) await aifQueueGalleryChanges(client, sharedGalleryPrevious);
       }
       await client.query("COMMIT");
-      res.json({ ok: true, productCode: manualProductCodeProvided ? manualProductCode : undefined,
+      res.json({ ok: true, prpRon, productCode: manualProductCodeProvided ? manualProductCode : undefined,
         updatedGalleryVariantIds: sharedGalleryPrevious.map(row => row.variantId) });
     } catch (e) {
       try { await client.query("ROLLBACK"); } catch {}
@@ -19193,7 +19251,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            v.size,
            v.image_url,
            v.buy_price,
-           v.sell_price,
+           v.sell_price, v.prp_ron::float8 AS "prpRon",
            COALESCE(st.total_qty,0) AS total_qty,
            COALESCE(st.total_reserved_qty,0) AS total_reserved_qty,
            COALESCE(st.available_qty,0) AS available_qty,
@@ -19386,7 +19444,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            v.color_hex,
            v.size,
            v.buy_price,
-           v.sell_price,
+           v.sell_price, v.prp_ron::float8 AS "prpRon",
            v.compare_at_price,
            v.image_url,
            COALESCE(st.total_qty,0) AS total_qty,
@@ -20292,7 +20350,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
          COALESCE(v.color_hex, NULLIF(lid.normalized->>'colorHex','')) AS color_hex,
          COALESCE(NULLIF(v.size,''), lid.supplier_size, NULLIF(lid.normalized->>'size',''), NULLIF(lid.raw->>'MARIME','')) AS size,
          COALESCE(v.buy_price, lid.buy_price_ron, lid.buy_price) AS buy_price,
-         COALESCE(v.sell_price, lid.sell_price_ron, lid.sell_price) AS sell_price,
+         COALESCE(v.sell_price, lid.sell_price_ron, lid.sell_price) AS sell_price, v.prp_ron::float8 AS "prpRon",
          v.compare_at_price,
          COALESCE(v.image_url, NULLIF(lid.normalized->>'imageUrl',''), NULLIF(lid.normalized->>'image_url','')) AS image_url,
          COALESCE(st.total_qty, ci.committed_qty, lid.qty, 0) AS total_qty,
@@ -32722,7 +32780,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
          v.color_name,
          v.color_code,
          v.image_url,
-         v.sell_price,
+         v.sell_price, v.prp_ron::float8 AS prp_ron,
          m.model_code,
          m.gender,
          COALESCE(NULLIF(m.title_ro,''), NULLIF(m.shopify_title,''), m.model_code, v.internal_sku) AS title,
@@ -32793,6 +32851,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         size: row.size || null,
         imageUrl: row.image_url || null,
         sellPrice: aifNumber(row.sell_price),
+        prpRon: row.prp_ron ?? null,
         qty: effectiveQty,
         reservedQty,
         availableQty: Math.max(0, effectiveQty - reservedQty),
@@ -32817,7 +32876,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
          v.color_name,
          v.color_code,
          v.image_url,
-         v.sell_price,
+         v.sell_price, v.prp_ron::float8 AS prp_ron,
          m.model_code,
          m.gender,
          COALESCE(NULLIF(m.title_ro,''), NULLIF(m.shopify_title,''), m.model_code, v.internal_sku) AS title,
@@ -32886,6 +32945,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       size: row.size || null,
       imageUrl: row.image_url || null,
       sellPrice: aifNumber(row.sell_price),
+      prpRon: row.prp_ron ?? null,
       qty: aifNumber(row.system_qty),
       reservedQty: aifNumber(row.reserved_qty),
       availableQty: Math.max(1, aifNumber(row.system_qty) - aifNumber(row.reserved_qty)),
@@ -33038,7 +33098,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
             // beszallitoi sor es modellmezok kellenek mint a regi katalogusban.
             const result = await db.query(`/* aif_scan_exact_product */
               SELECT v.id AS variant_id, v.internal_sku, v.barcode,
-                     v.size, v.color_name, v.color_code, v.image_url, v.sell_price,
+                     v.size, v.color_name, v.color_code, v.image_url, v.sell_price, v.prp_ron::float8 AS prp_ron,
                      m.model_code, m.gender,
                      COALESCE(NULLIF(m.title_ro,''),NULLIF(m.shopify_title,''),m.model_code,v.internal_sku) AS title,
                      b.name AS brand_name, c.name_ro AS category_name,
@@ -33107,6 +33167,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
                   size: row.size || null,
                   imageUrl: row.image_url || null,
                   sellPrice: aifNumber(row.sell_price),
+                  prpRon: row.prp_ron ?? null,
                   qty, reservedQty, availableQty,
                   ...(opening ? { openingInventory: true, openingInventoryId: String(session.id), openingInventoryCode: session.code } : {}),
                   ...(bridge ? { openingInventorySaleBridge: true } : {}),
@@ -33138,6 +33199,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
   router.get("/shop-sales/catalog", requireAuthed, async (req, res) => {
     try {
       await ensureAifShopSalesSchema();
+      await ensureAifPrpSchema(pool);
       await ensureAifBarcodeAliasSchema();
       const location = await aifResolveInventoryReadLocation(req, pool, req.query.location);
       const search = text(req.query.q || req.query.search);
@@ -33226,7 +33288,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
            v.color_name,
            v.color_code,
            v.image_url,
-           v.sell_price,
+           v.sell_price, v.prp_ron::float8 AS prp_ron,
            m.model_code,
            m.gender,
            COALESCE(NULLIF(m.title_ro,''), NULLIF(m.shopify_title,''), m.model_code, v.internal_sku) AS title,
@@ -33276,6 +33338,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         size: row.size || null,
         imageUrl: row.image_url || null,
         sellPrice: aifNumber(row.sell_price),
+        prpRon: row.prp_ron ?? null,
         qty: aifNumber(row.qty),
         reservedQty: aifNumber(row.reserved_qty),
         availableQty: aifNumber(row.available_qty),
@@ -33365,6 +33428,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
   router.get("/shop-operations/stock", requireAuthed, async (req, res) => {
     try {
       await ensureAifShopSalesSchema();
+      await ensureAifPrpSchema(pool);
       await ensureAifBarcodeAliasSchema();
       await ensureAifRetailBookSchema(pool);
       const location = await aifResolveInventoryReadLocation(req, pool, req.query.location);
@@ -33440,7 +33504,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
              v.color_name,
              v.color_code,
              v.image_url,
-             v.sell_price,
+             v.sell_price, v.prp_ron::float8 AS prp_ron,
              m.model_code,
              m.gender,
              COALESCE(NULLIF(m.title_ro,''), NULLIF(m.shopify_title,''), m.model_code, v.internal_sku) AS title,
@@ -33492,6 +33556,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         size: row.size || null,
         imageUrl: row.image_url || null,
         sellPrice: aifNumber(row.sell_price),
+        prpRon: row.prp_ron ?? null,
         qty: aifNumber(row.qty),
         reservedQty: aifNumber(row.reserved_qty),
         availableQty: aifNumber(row.available_qty),
