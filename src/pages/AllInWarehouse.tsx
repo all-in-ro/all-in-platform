@@ -1,3 +1,4 @@
+import { orderWarehouseProducts, compareWarehouseSizeLabels, type WarehouseSortMode as SortMode } from "../lib/aif/warehouseOrder";
 import AllInPrpImport from "../components/AllInPrpImport";
 import { parsePrpRon } from "../lib/aif/prp";
 import { type WarehousePrpFill, warehousePrpFillMessage, sameWarehousePrp, verifyWarehousePrp, warehousePrp, warehousePrpInput, WarehousePrpField, WarehousePrpLine } from "../components/AllInWarehousePrp";
@@ -1197,7 +1198,6 @@ type StockFilter = "all" | "available" | "out" | "reserved" | "missing" | "inact
 type ImageFilter = "all" | "with" | "missing";
 type ShopifyFilter = "all" | "mapped" | "recent_mapped" | "exported" | "unmapped" | "error";
 type WarehouseSeasonFilter = "all" | "spring_autumn" | "summer" | "winter" | "nonseasonal";
-type SortMode = "name" | "brand" | "stock_desc" | "stock_asc" | "value_desc" | "missing" | "incoming_desc" | "incoming_asc" | "shopify_connected_desc";
 
 type WarehouseMultiSelectOption = { value: string; label: string; hint?: string };
 
@@ -2877,10 +2877,6 @@ function dateTimeMs(value: unknown) {
 
 function latestWarehouseIncomingMs(item: Partial<InventoryItem> | Record<string, unknown>) {
   return Math.max(dateTimeMs((item as any).last_incoming_at), dateTimeMs((item as any).last_stock_movement_at));
-}
-
-function firstWarehouseIncomingMs(item: Partial<InventoryItem> | Record<string, unknown>) {
-  return dateTimeMs((item as any).first_incoming_at) || latestWarehouseIncomingMs(item);
 }
 
 function shopifyConnectionMs(item: Partial<InventoryItem> | Record<string, unknown>) {
@@ -5145,21 +5141,6 @@ function warehouseProductFamilyCode(it: Partial<InventoryItem> | Record<string, 
   return withoutColorSuffix(cleanModelCode) || firstWarehouseText(source.title_ro, source.shopify_title, source.internal_sku);
 }
 
-function warehouseVariantColorSortKey(it: Partial<InventoryItem> | Record<string, any> | null | undefined) {
-  const source = (it || {}) as Record<string, any>;
-  return firstWarehouseText(source.color_code, source.colorCode, source.supplier_color_code, source.supplierColorCode, source.color_name, source.colorName);
-}
-
-function warehouseVariantSizeSortRank(value: unknown) {
-  const key = String(value || "").trim().toUpperCase().replace(/\s+/g, "");
-  const known = [
-    "XXXS", "XXS", "XS", "S", "S/M", "M", "M/L", "L", "L/XL", "XL", "XXL", "2XL", "XXXL", "3XL", "4XL", "5XL",
-    "OSFM", "ONESIZE", "ONE-SIZE", "TU",
-  ];
-  const index = known.indexOf(key);
-  return index >= 0 ? index : 1000;
-}
-
 function warehouseSameColorSizeSibling(a: Partial<InventoryItem> | Record<string, any>, b: Partial<InventoryItem> | Record<string, any>) {
   const aId = selectedVariantIdFromItem(a as any);
   const bId = selectedVariantIdFromItem(b as any);
@@ -5194,64 +5175,6 @@ function warehouseSameColorSizeSibling(a: Partial<InventoryItem> | Record<string
   const aSize = normalizeSearch((a as any).size);
   const bSize = normalizeSearch((b as any).size);
   return Boolean(aSize && bSize && aSize !== bSize);
-}
-
-function compareWarehouseVariantPresentation(a: InventoryItem, b: InventoryItem) {
-  const compareText = (left: unknown, right: unknown) => String(left || "").localeCompare(String(right || ""), "hu", {
-    numeric: true,
-    sensitivity: "base",
-  });
-
-  const byTitle = compareText(a.title_ro || a.shopify_title, b.title_ro || b.shopify_title);
-  if (byTitle !== 0) return byTitle;
-
-  // A raktár vizuális rendjének elsődleges termékazonosítója az AKTUÁLIS termékkód.
-  // Ugyanazon termékkód variánsai így biztosan egymás mellett maradnak.
-  const byProductCode = compareText(itemProductCode(a), itemProductCode(b));
-  if (byProductCode !== 0) return byProductCode;
-
-  const byFamily = compareText(warehouseProductFamilyCode(a), warehouseProductFamilyCode(b));
-  if (byFamily !== 0) return byFamily;
-
-  // Azonos termékkódon belül előbb egy szín összes mérete jön, majd a következő szín.
-  // A méretsorrend nem ABC: XXXS, XXS, XS, S, M, L, XL, XXL... illetve a numerikus
-  // méreteknél valódi számsorrend (36, 37, 38, 39...), nem szöveges rendezés.
-  const byColorCode = compareText(warehouseVariantColorSortKey(a), warehouseVariantColorSortKey(b));
-  if (byColorCode !== 0) return byColorCode;
-
-  const bySize = compareWarehouseSizeLabels(a.size, b.size);
-  if (bySize !== 0) return bySize;
-
-  return compareText(a.variant_id, b.variant_id);
-}
-
-function compareWarehouseVariantsInsideSameProductCode(a: InventoryItem, b: InventoryItem) {
-  const aCode = normalizeSearch(itemProductCode(a));
-  const bCode = normalizeSearch(itemProductCode(b));
-  if (!aCode || aCode !== bCode) return 0;
-
-  const compareText = (left: unknown, right: unknown) => String(left || "").localeCompare(String(right || ""), "hu", {
-    numeric: true,
-    sensitivity: "base",
-  });
-
-  // Ugyanazon AKTUÁLIS termékkódon belül először a TÉNYLEGES / MEGJELENÍTETT színt
-  // tartjuk egyben, és csak azon belül rendezzük a méreteket. Így a helyes sorrend:
-  // piros S, M, L, XL..., majd kék S, M, L, XL... és NEM piros S, kék S, piros M...
-  // A nyers beszállítói színkódot (pl. NEGRU vs 890) nem használjuk elsődleges
-  // csoportosításra, mert ugyanazt a valós színt több történeti kód is jelölheti.
-  const aColor = displayColorName((a as any).color_name, (a as any).color_code);
-  const bColor = displayColorName((b as any).color_name, (b as any).color_code);
-  const byColor = compareText(normalizeSearch(aColor), normalizeSearch(bColor));
-  if (byColor !== 0) return byColor;
-
-  // Egy színcsoporton belül emberi méretsorrend: XXXS, XXS, XS, S, M, L, XL,
-  // XXL... illetve numerikus méreteknél 36, 37, 38, 39... .
-  const bySize = compareWarehouseSizeLabels(a.size, b.size);
-  if (bySize !== 0) return bySize;
-
-  // Csak teljes egyezésnél legyen technikai stabilizáló kulcs.
-  return compareText(a.variant_id, b.variant_id);
 }
 
 function visibleWarehouseBarcode(it: Partial<InventoryItem> | Record<string, any> | null | undefined) {
@@ -6581,66 +6504,6 @@ function officialSizeFromTypes(value: unknown, sizes: SizeType[]) {
 function sizeTypeLabel(s?: SizeType | null) {
   if (!s) return "-";
   return s.name_hu || s.name || s.code || "-";
-}
-
-const WAREHOUSE_ALPHA_SIZE_ORDER = [
-  "XXXS", "3XS", "XXS", "2XS", "XS", "XS/S", "S", "S/M", "M", "M/L", "L", "L/XL",
-  "XL", "XL/XXL", "XXL", "2XL", "XXXL", "3XL", "4XL", "5XL", "ST", "MT", "LT", "XLT",
-];
-const WAREHOUSE_ALPHA_SIZE_RANK = new Map(WAREHOUSE_ALPHA_SIZE_ORDER.map((value, index) => [value, index]));
-const WAREHOUSE_ONE_SIZE_KEYS = new Set(["OSFM", "OSFA", "OSFW", "ONE SIZE", "ONESIZE", "ONE-SIZE", "OS", "UNI", "UNIVERSAL", "TU"]);
-
-function warehouseSizeSortDescriptor(value: unknown) {
-  const display = String(value ?? "").trim().replace(/,/g, ".");
-  const upper = display.toUpperCase().replace(/\s+/g, " ").trim();
-  const compact = upper.replace(/\s+/g, "");
-
-  const alphaRank = WAREHOUSE_ALPHA_SIZE_RANK.get(compact);
-  if (alphaRank !== undefined) return { group: 0, primary: alphaRank, secondary: 0, display };
-
-  // Kombinált ruhaméretek, pl. S/40, M/42, XL/46 maradjanak a betűméretek mellett.
-  const alphaNumeric = compact.match(/^([A-Z0-9]+)\/(\d+(?:\.\d+)?)$/);
-  if (alphaNumeric) {
-    const rank = WAREHOUSE_ALPHA_SIZE_RANK.get(alphaNumeric[1]);
-    if (rank !== undefined) return { group: 0, primary: rank, secondary: Number(alphaNumeric[2]) || 0, display };
-  }
-
-  if (WAREHOUSE_ONE_SIZE_KEYS.has(upper) || WAREHOUSE_ONE_SIZE_KEYS.has(compact)) {
-    return { group: 1, primary: 0, secondary: 0, display };
-  }
-
-  // EU 36.5 ugyanúgy a numerikus sorba kerüljön, mint a 36.5.
-  const numericSource = upper.replace(/^EU\s*/, "");
-  const simpleNumber = numericSource.match(/^(\d+(?:\.\d+)?)$/);
-  if (simpleNumber) return { group: 2, primary: Number(simpleNumber[1]), secondary: 0, display };
-
-  // Emberi törtek: 28 1/2, 31 1/3, 36 2/3.
-  const mixedFraction = numericSource.match(/^(\d+)\s+(\d+)\/(\d+)$/);
-  if (mixedFraction) {
-    const denominator = Number(mixedFraction[3]) || 1;
-    const numeric = Number(mixedFraction[1]) + Number(mixedFraction[2]) / denominator;
-    return { group: 2, primary: numeric, secondary: 0.1, display };
-  }
-
-  // Tartományok / páros méretek: 32-34, 38/40, 122/128.
-  const range = numericSource.match(/^(\d+(?:\.\d+)?)\s*[-/]\s*(\d+(?:\.\d+)?)$/);
-  if (range) return { group: 3, primary: Number(range[1]), secondary: Number(range[2]), display };
-
-  // Ha valami számmal indul, legalább a kezdő szám szerint kerüljön a helyére,
-  // de a 4XL ide már nem jut el, mert fent a ruhaméretek között kezeljük.
-  const numericPrefix = numericSource.match(/^(\d+(?:\.\d+)?)/);
-  if (numericPrefix) return { group: 4, primary: Number(numericPrefix[1]), secondary: 0, display };
-
-  return { group: 5, primary: 0, secondary: 0, display };
-}
-
-function compareWarehouseSizeLabels(leftValue: unknown, rightValue: unknown) {
-  const left = warehouseSizeSortDescriptor(leftValue);
-  const right = warehouseSizeSortDescriptor(rightValue);
-  if (left.group !== right.group) return left.group - right.group;
-  if (left.primary !== right.primary) return left.primary - right.primary;
-  if (left.secondary !== right.secondary) return left.secondary - right.secondary;
-  return left.display.localeCompare(right.display, "hu", { numeric: true, sensitivity: "base" });
 }
 
 function compareWarehouseSizeTypes(left: SizeType, right: SizeType) {
@@ -11150,62 +11013,13 @@ export default function AllInWarehouse({ auditScope = "", role }: { auditScope?:
     if (stockFilter === "missing") out = out.filter(hasMissingData);
     if (stockFilter === "inactive") out = out.filter(needsWarehouseActivation);
     if (stockFilter === "watch") out = out.filter((x) => n(x.total_qty) > 0 && needsWarehouseActivation(x));
-    out.sort((a, b) => {
-      // Bármilyen globális rendezés legyen kiválasztva (bejövő dátum, készlet, érték stb.),
-      // ugyanazon aktuális termékkód variánsainak belső sorrendje mindig stabil maradjon:
-      // előbb egy normalizált szín teljes méretsora (XS, S, M, L, XL, XXL...), majd a
-      // következő szín teljes méretsora. Így nem keveredik össze a piros S, kék S,
-      // piros M, kék M mintázat, és a legacy technikai színkód sem töri szét a csoportot.
-      const insideSameProductCode = compareWarehouseVariantsInsideSameProductCode(a, b);
-      if (insideSameProductCode !== 0) return insideSameProductCode;
-
-      const effectiveSortMode = shopifyFilter === "recent_mapped" ? "shopify_connected_desc" : sortMode;
-      if (effectiveSortMode === "incoming_desc") {
-        if (incomingFocus?.mode === "activation") {
-          const byActivation = Number(needsWarehouseActivation(b)) - Number(needsWarehouseActivation(a));
-          if (byActivation !== 0) return byActivation;
-        }
-        const byIncoming = latestWarehouseIncomingMs(b) - latestWarehouseIncomingMs(a);
-        if (byIncoming !== 0) return byIncoming;
-        return compareWarehouseVariantPresentation(a, b);
-      }
-      if (effectiveSortMode === "incoming_asc") {
-        const aIncoming = firstWarehouseIncomingMs(a);
-        const bIncoming = firstWarehouseIncomingMs(b);
-        if (!aIncoming && bIncoming) return 1;
-        if (aIncoming && !bIncoming) return -1;
-        if (aIncoming !== bIncoming) return aIncoming - bIncoming;
-        return compareWarehouseVariantPresentation(a, b);
-      }
-      if (effectiveSortMode === "shopify_connected_desc") {
-        const byConnection = shopifyConnectionMs(b) - shopifyConnectionMs(a);
-        if (byConnection !== 0) return byConnection;
-        return compareWarehouseVariantPresentation(a, b);
-      }
-      if (effectiveSortMode === "brand") {
-        const byBrand = String(a.brand_name || "").localeCompare(String(b.brand_name || ""), "hu", { numeric: true, sensitivity: "base" });
-        if (byBrand !== 0) return byBrand;
-        return compareWarehouseVariantPresentation(a, b);
-      }
-      if (effectiveSortMode === "stock_desc") {
-        const byStock = n(b.total_qty) - n(a.total_qty);
-        return byStock !== 0 ? byStock : compareWarehouseVariantPresentation(a, b);
-      }
-      if (effectiveSortMode === "stock_asc") {
-        const byStock = n(a.total_qty) - n(b.total_qty);
-        return byStock !== 0 ? byStock : compareWarehouseVariantPresentation(a, b);
-      }
-      if (effectiveSortMode === "value_desc") {
-        const byValue = n(b.total_qty) * n(b.buy_price) - n(a.total_qty) * n(a.buy_price);
-        return byValue !== 0 ? byValue : compareWarehouseVariantPresentation(a, b);
-      }
-      if (effectiveSortMode === "missing") {
-        const byMissing = Number(hasMissingData(b)) - Number(hasMissingData(a));
-        return byMissing !== 0 ? byMissing : compareWarehouseVariantPresentation(a, b);
-      }
-      return compareWarehouseVariantPresentation(a, b);
+    return orderWarehouseProducts<InventoryItem>(out, {
+      mode: shopifyFilter === "recent_mapped" ? "shopify_connected_desc" : sortMode,
+      productCode: itemProductCode,
+      colorLabel: resolvedColorLabelForItem,
+      connectionMs: shopifyConnectionMs,
+      needsAttention: hasMissingData,
     });
-    return out;
   }, [inventoryDisplayItems, incomingFocus?.batchId, incomingFocus?.mode, incomingFocusVariantIdsKey, search, snCodFilter, scannedBarcodeSearch, supplier, brand, category, subCategory, categorySelectOptions, subCategories, seasonFilter, genderFilters, genderTypes, sizeFilters, selectedSizeMatchKeys, color, colorTypes, colorGroups, brandColorCodes, brands, location, invoiceFilter, selectedInvoiceFilterOption, invoiceDisplayTitleByVariantId, stockFilter, imageFilter, shopifyFilter, sortMode, stockMap]);
 
   useEffect(() => {

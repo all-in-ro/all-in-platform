@@ -1,3 +1,4 @@
+import { orderWarehouseProducts, compareWarehouseSizeLabels, type WarehouseSortMode as SortMode } from "../lib/aif/warehouseOrder";
 import { parsePrpRon } from "../lib/aif/prp";
 import { type WarehousePrpFill, warehousePrpFillMessage, sameWarehousePrp, verifyWarehousePrp, warehousePrp, warehousePrpInput, WarehousePrpField, WarehousePrpLine } from "../components/AllInWarehousePrp";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -161,6 +162,7 @@ type InventoryItem = {
   total_reserved_qty?: number | string | null;
   available_qty?: number | string | null;
   last_stock_movement_at?: string | null;
+  first_incoming_at?: string | null;
   last_incoming_at?: string | null;
   shopify_mapped?: boolean | null;
   shopify_sync_status?: string | null;
@@ -358,7 +360,6 @@ type NewProductForm = EditForm & {
 };
 
 
-type SortMode = "name" | "brand" | "stock_desc" | "stock_asc" | "value_desc" | "incoming_desc" | "incoming_asc" | "shopify_connected_desc" | "missing";
 type StockFilter = "all" | "available" | "out" | "reserved" | "missing" | "inactive" | "watch";
 type ImageFilter = "all" | "with" | "missing";
 type ShopifyFilter = "all" | "mapped" | "recent_mapped" | "exported" | "unmapped" | "error";
@@ -593,10 +594,6 @@ function dateShort(value: unknown) {
   return d.toLocaleDateString("ro-RO");
 }
 
-function latestIncomingMs(item: Partial<InventoryItem>) {
-  return Math.max(dateTimeMs(item.last_incoming_at), dateTimeMs(item.last_stock_movement_at));
-}
-
 function categoryParentId(row?: Partial<MetaItem> | null) {
   return String(row?.parent_id || row?.parentId || "").trim();
 }
@@ -640,45 +637,6 @@ function itemProductCode(item: Partial<InventoryItem> | Record<string, any> | nu
   const model = firstText(source.model_code, source.modelCode);
   if (!model) return "";
   return model.includes(":") ? (model.split(":").pop() || model).trim() : model;
-}
-
-function mobileWarehouseProductFamilyCode(item: Partial<InventoryItem> | Record<string, any> | null | undefined) {
-  const source = (item || {}) as Record<string, any>;
-  const colorCode = firstText(source.color_code, source.colorCode, source.supplier_color_code, source.supplierColorCode);
-  const productCode = firstText(itemProductCode(source));
-  const modelCode = firstText(source.model_code, source.modelCode);
-  const withoutColorSuffix = (value: string) => {
-    const cleanValue = String(value || "").trim();
-    const cleanColor = String(colorCode || "").trim();
-    if (!cleanValue || !cleanColor) return cleanValue;
-    const escaped = cleanColor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return cleanValue.replace(new RegExp(`(?:[-_./:\\s]+)?${escaped}$`, "i"), "").replace(/[-_./:\\s]+$/g, "").trim() || cleanValue;
-  };
-  return withoutColorSuffix(productCode) || withoutColorSuffix(modelCode.includes(":") ? modelCode.split(":").pop() || modelCode : modelCode) || firstText(source.title_ro, source.shopify_title, source.internal_sku);
-}
-
-function mobileWarehouseVariantSizeSortRank(value: unknown) {
-  const key = String(value || "").trim().toUpperCase().replace(/\s+/g, "");
-  const rank = MOBILE_WAREHOUSE_ALPHA_SIZE_RANK.get(key);
-  if (rank !== undefined) return rank;
-  const numeric = mobileWarehouseSizeSortDescriptor(value);
-  return numeric.group * 10000 + numeric.primary * 10 + numeric.secondary;
-}
-
-function compareMobileWarehouseVariantPresentation(a: InventoryItem, b: InventoryItem) {
-  const compareText = (left: unknown, right: unknown) => String(left || "").localeCompare(String(right || ""), "hu", { numeric: true, sensitivity: "base" });
-  const byTitle = compareText(a.title_ro || a.shopify_title, b.title_ro || b.shopify_title);
-  if (byTitle !== 0) return byTitle;
-  const byFamily = compareText(mobileWarehouseProductFamilyCode(a), mobileWarehouseProductFamilyCode(b));
-  if (byFamily !== 0) return byFamily;
-  const byColor = compareText(firstText(a.color_code, a.color_name), firstText(b.color_code, b.color_name));
-  if (byColor !== 0) return byColor;
-  const aSizeRank = mobileWarehouseVariantSizeSortRank(a.size);
-  const bSizeRank = mobileWarehouseVariantSizeSortRank(b.size);
-  if (aSizeRank !== bSizeRank) return aSizeRank - bSizeRank;
-  const bySize = compareMobileWarehouseSizeLabels(a.size, b.size);
-  if (bySize !== 0) return bySize;
-  return compareText(a.variant_id, b.variant_id);
 }
 
 function supplierMatches(item: InventoryItem, selected: string) {
@@ -899,51 +857,8 @@ function sizeTypeLabel(row?: Partial<SizeType> | null) {
   return firstText(row.name_hu, row.name, row.code) || "-";
 }
 
-const MOBILE_WAREHOUSE_ALPHA_SIZE_ORDER = [
-  "XXXS", "3XS", "XXS", "2XS", "XS", "XS/S", "S", "S/M", "M", "M/L", "L", "L/XL",
-  "XL", "XL/XXL", "XXL", "2XL", "XXXL", "3XL", "4XL", "5XL", "ST", "MT", "LT", "XLT",
-];
-const MOBILE_WAREHOUSE_ALPHA_SIZE_RANK = new Map(MOBILE_WAREHOUSE_ALPHA_SIZE_ORDER.map((value, index) => [value, index]));
-const MOBILE_WAREHOUSE_ONE_SIZE_KEYS = new Set(["OSFM", "OSFA", "OSFW", "ONE SIZE", "ONESIZE", "ONE-SIZE", "OS", "UNI", "UNIVERSAL", "TU"]);
-
-function mobileWarehouseSizeSortDescriptor(value: unknown) {
-  const display = String(value ?? "").trim().replace(/,/g, ".");
-  const upper = display.toUpperCase().replace(/\s+/g, " ").trim();
-  const compact = upper.replace(/\s+/g, "");
-  const alphaRank = MOBILE_WAREHOUSE_ALPHA_SIZE_RANK.get(compact);
-  if (alphaRank !== undefined) return { group: 0, primary: alphaRank, secondary: 0, display };
-  const alphaNumeric = compact.match(/^([A-Z0-9]+)\/(\d+(?:\.\d+)?)$/);
-  if (alphaNumeric) {
-    const rank = MOBILE_WAREHOUSE_ALPHA_SIZE_RANK.get(alphaNumeric[1]);
-    if (rank !== undefined) return { group: 0, primary: rank, secondary: Number(alphaNumeric[2]) || 0, display };
-  }
-  if (MOBILE_WAREHOUSE_ONE_SIZE_KEYS.has(upper) || MOBILE_WAREHOUSE_ONE_SIZE_KEYS.has(compact)) return { group: 1, primary: 0, secondary: 0, display };
-  const numericSource = upper.replace(/^EU\s*/, "");
-  const simpleNumber = numericSource.match(/^(\d+(?:\.\d+)?)$/);
-  if (simpleNumber) return { group: 2, primary: Number(simpleNumber[1]), secondary: 0, display };
-  const mixedFraction = numericSource.match(/^(\d+)\s+(\d+)\/(\d+)$/);
-  if (mixedFraction) {
-    const denominator = Number(mixedFraction[3]) || 1;
-    return { group: 2, primary: Number(mixedFraction[1]) + Number(mixedFraction[2]) / denominator, secondary: 0.1, display };
-  }
-  const range = numericSource.match(/^(\d+(?:\.\d+)?)\s*[-/]\s*(\d+(?:\.\d+)?)$/);
-  if (range) return { group: 3, primary: Number(range[1]), secondary: Number(range[2]), display };
-  const numericPrefix = numericSource.match(/^(\d+(?:\.\d+)?)/);
-  if (numericPrefix) return { group: 4, primary: Number(numericPrefix[1]), secondary: 0, display };
-  return { group: 5, primary: 0, secondary: 0, display };
-}
-
-function compareMobileWarehouseSizeLabels(leftValue: unknown, rightValue: unknown) {
-  const left = mobileWarehouseSizeSortDescriptor(leftValue);
-  const right = mobileWarehouseSizeSortDescriptor(rightValue);
-  if (left.group !== right.group) return left.group - right.group;
-  if (left.primary !== right.primary) return left.primary - right.primary;
-  if (left.secondary !== right.secondary) return left.secondary - right.secondary;
-  return left.display.localeCompare(right.display, "hu", { numeric: true, sensitivity: "base" });
-}
-
 function compareMobileWarehouseSizeTypes(left: SizeType, right: SizeType) {
-  return compareMobileWarehouseSizeLabels(sizeTypeLabel(left), sizeTypeLabel(right));
+  return compareWarehouseSizeLabels(sizeTypeLabel(left), sizeTypeLabel(right));
 }
 
 function mobileSelectedSizeMatchKeys(selected: string[], rows: SizeType[]) {
@@ -2467,7 +2382,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
     if (!aifHasConfiguredSizeLink(effectiveMobileSizeRules, category, subCategory)) {
       const extra = aifFallbackSizeLabels(effectiveMobileSizeRules, category, subCategory, observedMobileSizes).filter((value) =>
         !availableMobileSizeTypes.some((size) => aifSizeMatchesType(value, size)))
-        .sort(compareMobileWarehouseSizeLabels)
+        .sort(compareWarehouseSizeLabels)
         .map((value) => ({ value, label: value }));
       official.push(...extra);
     }
@@ -2675,7 +2590,7 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
     const snKey = normalizeSearch(snCodFilter);
     const focusSet = new Set(focusVariantIds.map(String));
     const invoiceVariantSet = new Set((selectedInvoiceRow?.variant_ids || []).map(String));
-    return searchInventoryItems
+    const matches = searchInventoryItems
       .filter((item) => {
         if (focusSet.size && !focusSet.has(String(item.variant_id))) return false;
         if (q) {
@@ -2710,24 +2625,14 @@ export default function AllInWarehouseMobile({ apiBase = "/api" }: Props) {
         if (stockFilter === "inactive" && itemStatus(item) === "active" && modelStatus(item) === "active") return false;
         if (stockFilter === "watch" && !(n(item.total_qty) > 0 && (itemStatus(item) !== "active" || modelStatus(item) !== "active"))) return false;
         return true;
-      })
-      .sort((a, b) => {
-        const effectiveSort = shopifyFilter === "recent_mapped" ? "shopify_connected_desc" : sortMode;
-        if (effectiveSort === "stock_desc") return n(b.total_qty) - n(a.total_qty) || compareMobileWarehouseVariantPresentation(a, b);
-        if (effectiveSort === "stock_asc") return n(a.total_qty) - n(b.total_qty) || compareMobileWarehouseVariantPresentation(a, b);
-        if (effectiveSort === "value_desc") return (n(b.total_qty) * n(b.buy_price) - n(a.total_qty) * n(a.buy_price)) || compareMobileWarehouseVariantPresentation(a, b);
-        if (effectiveSort === "incoming_desc") return (latestIncomingMs(b) - latestIncomingMs(a)) || compareMobileWarehouseVariantPresentation(a, b);
-        if (effectiveSort === "incoming_asc") {
-          const aTime = latestIncomingMs(a), bTime = latestIncomingMs(b);
-          if (!aTime && bTime) return 1;
-          if (aTime && !bTime) return -1;
-          return (aTime - bTime) || compareMobileWarehouseVariantPresentation(a, b);
-        }
-        if (effectiveSort === "shopify_connected_desc") return (shopifyConnectionMs(b) - shopifyConnectionMs(a)) || compareMobileWarehouseVariantPresentation(a, b);
-        if (effectiveSort === "missing") return (Number(needsAttention(b)) - Number(needsAttention(a))) || compareMobileWarehouseVariantPresentation(a, b);
-        if (effectiveSort === "brand") return firstText(a.brand_name, a.brand_code).localeCompare(firstText(b.brand_name, b.brand_code), "hu", { numeric: true, sensitivity: "base" }) || compareMobileWarehouseVariantPresentation(a, b);
-        return compareMobileWarehouseVariantPresentation(a, b);
       });
+    return orderWarehouseProducts<InventoryItem>(matches, {
+      mode: shopifyFilter === "recent_mapped" ? "shopify_connected_desc" : sortMode,
+      productCode: itemProductCode,
+      colorLabel,
+      connectionMs: shopifyConnectionMs,
+      needsAttention,
+    });
   }, [searchInventoryItems, focusVariantIds, search, snCodFilter, supplier, brand, brands, category, categoryOptions, subCategory, subCategories, genderFilters, sizeFilters, selectedSizeMatchKeys, color, colorTypes, colorGroups, brandColorCodes, location, stockMap, invoiceFilter, selectedInvoiceRow, stockFilter, imageFilter, shopifyFilter, sortMode]);
 
   const totals = useMemo(() => {
