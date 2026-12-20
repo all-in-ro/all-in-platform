@@ -515,7 +515,7 @@ function productCategory(row) {
     return "Apparel & Accessories > Clothing > Clothing Tops > T-Shirts";
   }
 
-  if (productTypeKey === "pantaloni") {
+  if (productTypeKey === "pantaloni" || productTypeKey === "pantaloni softshell") {
     return "Apparel & Accessories > Clothing > Pants";
   }
 
@@ -609,12 +609,8 @@ function productCategory(row) {
     row.product_type,
   ].filter(Boolean).join(" "));
 
-  // Strong outerwear classification must win before an accidentally
-  // inherited Dress category from legacy / supplier catalog data.
-  //
-  // Important: generic "veste" alone is NOT enough, because Veste has its
-  // own storefront category. A vest is treated as jacket only when the
-  // product title clearly says Jacket / Down / Softshell / Puffer etc.
+  // Softshell is a material used for trousers, vests and jackets alike.
+  // Only an actual jacket signal qualifies for the outerwear fallback.
   const titleHaystack = normalizeKey([
     row.shopify_title,
     row.title_ro,
@@ -622,10 +618,10 @@ function productCategory(row) {
   ].filter(Boolean).join(" "));
 
   const structuredOuterwear =
-    /jacket|jacheta|jachete|geaca|geci|dzseki|kab[aá]t|palton|outerwear|softshell|puffer|parka/.test(structuredHaystack) ||
+    /jacket|jacheta|jachete|geaca|geci|dzseki|kab[aá]t|palton|outerwear|puffer|parka/.test(structuredHaystack) ||
     (
       /(^|\s)(vest|vesta|veste)(\s|$)/.test(structuredHaystack) &&
-      /jacket|down|softshell|puffer|parka/.test(titleHaystack)
+      /jacket|down|puffer|parka/.test(titleHaystack)
     );
 
   if (structuredOuterwear) {
@@ -643,7 +639,9 @@ function productCategory(row) {
 
   // Explicit Dress classification wins over incidental title words,
   // unless our own structured product data already identified a T-Shirt.
-  if (/dress|ruha|rochie/.test(structuredHaystack)) {
+  // "Ruházat" is the entire clothing department, not a dress ("ruha").
+  const dress = /dress|ruha(?!zat)|rochie/;
+  if (dress.test(structuredHaystack)) {
     return "Apparel & Accessories > Clothing > Dresses";
   }
   if (/sock|zokni|soset|șoset/.test(structuredHaystack)) {
@@ -669,7 +667,7 @@ function productCategory(row) {
   if (/shoe|shoes|cip[oő]|pantof|incalt|incălț|sneaker|sportcip/.test(haystack)) {
     return "Apparel & Accessories > Shoes";
   }
-  if (/jacket|jacheta|jachete|dzseki|kab[aá]t|geaca|geci|palton|outerwear|softshell|puffer|parka/.test(haystack)) {
+  if (/jacket|jacheta|jachete|dzseki|kab[aá]t|geaca|geci|palton|outerwear|puffer|parka/.test(haystack)) {
     return "Apparel & Accessories > Clothing > Outerwear > Coats & Jackets";
   }
   if (/\bt-?shirt\b|p[oó]l[oó]|\btricou(?:ri)?\b/.test(haystack)) {
@@ -684,7 +682,7 @@ function productCategory(row) {
   if (/pants|trouser|nadr[aá]g|pantalon/.test(haystack)) {
     return "Apparel & Accessories > Clothing > Pants";
   }
-  if (/dress|ruha|rochie/.test(haystack)) {
+  if (dress.test(haystack)) {
     return "Apparel & Accessories > Clothing > Dresses";
   }
   if (/skirt|szoknya|fusta|fustă/.test(haystack)) {
@@ -5080,6 +5078,7 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
   let mapped = 0;
   let errors = 0;
   const errorItems = [];
+  const prpVariantIds = [];
   const productTasks = new Map();
   for (const item of itemsResult.rows) {
     const sku = normalizeKey(item.sku);
@@ -5266,6 +5265,7 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
         categoryName: existingTask.categoryName || taskData.categoryName,
       } : taskData);
       mapped += 1;
+      if (!metadataOnly) prpVariantIds.push(item.variant_id);
     } catch (error) {
       const message = error?.message || String(error);
       await client.query(
@@ -5555,6 +5555,7 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
     exportId: exportRow.id,
     status: finalStatus,
     mapped,
+    prpVariantIds,
     remoteVariantCount: shopifyVariants.length,
     indexedSkuCount: bySku.size,
     errors: errors + productErrorCount,

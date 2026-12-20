@@ -3,6 +3,7 @@
 // products. Watch the current mapping, not a possibly outdated export snapshot.
 import * as shopify from "./aifShopify.js";
 import { ensureAifPrpSchema } from "./aifPrp.js";
+import { fillPrpSizes } from "./aifPrpSizes.js";
 
 const field = { namespace: "custom", key: "prp_ron" };
 const type = "number_decimal";
@@ -46,7 +47,7 @@ const schema = `CREATE TABLE IF NOT EXISTS aif_shopify_prp_state (
 const candidates = `SELECT v.id AS variant_id, m.shopify_variant_id AS remote_id,
   jsonb_build_object('amount',v.prp_ron::text,'sku',m.sku,'internalSku',v.internal_sku,
     'barcode',v.barcode,'productId',m.shopify_product_id,'inventoryId',m.shopify_inventory_item_id) AS source,
-  q.source AS previous, q.status, q.last_value, q.intent, q.next_attempt_at, q.last_error
+  q.source AS previous, q.status, q.last_value, q.intent, q.next_attempt_at, q.last_error, q.updated_at AS checked_at
   FROM aif_product_variants v
   JOIN aif_product_models p ON p.id=v.model_id
   JOIN aif_shopify_variant_map m ON m.variant_id=v.id
@@ -56,6 +57,7 @@ const candidates = `SELECT v.id AS variant_id, m.shopify_variant_id AS remote_id
     AND (v.prp_ron IS NOT NULL OR q.last_value IS NOT NULL OR q.intent IS NOT NULL)`;
 const due = `SELECT * FROM (${candidates}) s
   WHERE source IS DISTINCT FROM previous OR (status <> 'done' AND next_attempt_at <= now())
+    OR (status='done' AND source->>'amount' IS NOT NULL AND checked_at <= now()-interval '24 hours')
   ORDER BY (source IS DISTINCT FROM previous) DESC, next_attempt_at NULLS FIRST, variant_id
   LIMIT $1`;
 
@@ -158,9 +160,11 @@ export function aifShopifyPrpEnabled(api = shopify) {
 
 // The stock worker runs first. This job only makes a read and at most one
 // mutation per action, with no row locks or transactions across HTTP calls.
-export async function processAifShopifyPrpSyncBatch(pool, {limit = 25} = {}, api = shopify) {
+export async function processAifShopifyPrpSyncBatch(pool, {limit = 25, variantIds, expectedPrp} = {}, api = shopify) {
   const result = { enabled:aifShopifyPrpEnabled(api), processed:0, set:0, cleared:0, equal:0, retry:0, blocked:0 };
   if (!result.enabled) return result;
+  const scoped=variantIds !== undefined;
+  if (scoped && (!Array.isArray(variantIds) || !variantIds.length)) return result;
   const guard = await api.acquireAifShopifyProcessLock(pool);
   if (!guard.locked) return { ...result, lockSkipped:true };
   try {
@@ -171,7 +175,13 @@ export async function processAifShopifyPrpSyncBatch(pool, {limit = 25} = {}, api
       if (!tables.tracking) await pool.query(schema);
       readyPools.add(pool);
     }
-    const { rows } = await pool.query(due, [Math.max(1,Math.min(25,Math.trunc(Number(limit)||25)))]);
+    const count=Math.max(1,Math.min(25,Math.trunc(Number(limit)||25)));
+    // A targeted export/repair never processes unrelated work or historical clears.
+    const { rows } = scoped
+      ? await pool.query(`${candidates} AND v.id=ANY($1::uuid[]) AND v.prp_ron>0
+          AND ($2::numeric IS NULL OR v.prp_ron=$2) AND m.sync_status IN ('mapped','synced')
+          ORDER BY v.id LIMIT $3`,[variantIds,expectedPrp ?? null,count])
+      : await pool.query(due,[count]);
     if (!rows.length) return result;
     result.processed = rows.length;
     const changes = [];
@@ -199,7 +209,15 @@ export async function processAifShopifyPrpSyncBatch(pool, {limit = 25} = {}, api
     const plans = [];
     for (const row of rows) {
       try {
-        const action = plan(row,byId.get(row.remote_id));
+        const remote=byId.get(row.remote_id);
+        const action = plan(row,remote);
+        // Rechecks can restore an absent field. Never clobber an unrelated
+        // Shopify-side price edit just because an old sync was marked done.
+        if (action.action==="set" && remote.prp && (scoped || row.previous?.amount===row.source.amount)) {
+          const value=format(remote.prp.value);
+          validate(expectedPrp==null && (value===row.last_value || value===row.intent),
+            "Más PRP van beállítva a Shopify-ban. Ellenőrzés szükséges.");
+        }
         if (action.action === "equal") done(action);
         else plans.push(action);
       } catch (error) { failed(row,error,"blocked"); }
@@ -207,7 +225,7 @@ export async function processAifShopifyPrpSyncBatch(pool, {limit = 25} = {}, api
     for (const action of ["set","clear"]) {
       const selected = plans.filter(row => row.action === action);
       if (!selected.length) continue;
-      const fresh = await pool.query(`${candidates} AND v.id=ANY($1::uuid[])`, [selected.map(r => r.variant_id)]);
+      const fresh = await pool.query(`${candidates} AND v.id=ANY($1::uuid[]) ${scoped ? "AND m.sync_status IN ('mapped','synced')" : ""}`, [selected.map(r => r.variant_id)]);
       const group = selected.filter(row => fresh.rows.some(f => f.variant_id === row.variant_id &&
         f.remote_id === row.remote_id && JSON.stringify(f.source) === JSON.stringify(row.source)));
       if (!group.length) continue;
@@ -222,4 +240,72 @@ export async function processAifShopifyPrpSyncBatch(pool, {limit = 25} = {}, api
     await persist(pool,changes);
     return result;
   } finally { await guard.release(); }
+}
+
+// Called only for successfully paired product export rows. The caller has a
+// dedicated, idle client. Commit the local plan before any Shopify requests.
+export async function prepareAifExportPrp(client, ids) {
+  if (!ids.length) return 0;
+  await ensureAifPrpSchema(client);
+  await client.query("BEGIN");
+  try {
+    await client.query("SET LOCAL lock_timeout='5s'");
+    const fills=await fillPrpSizes(client,ids,{onlySupplied:true});
+    const {tracking}=await readiness(client);
+    if (tracking) {
+      // A repeated CSV import can remove a remote value even on an unchanged
+      // map. Also let the regular worker pick this up after a lock or restart.
+      await client.query(`UPDATE aif_shopify_prp_state q
+        SET status='retry',next_attempt_at=now(),last_error=NULL
+        FROM aif_product_variants v JOIN aif_shopify_variant_map m ON m.variant_id=v.id
+        WHERE q.variant_id=v.id AND q.remote_id=m.shopify_variant_id AND v.id=ANY($1::uuid[])
+          AND v.status='active' AND v.prp_ron>0 AND q.status='done'`,[ids]);
+    }
+    await client.query("COMMIT");
+    return fills.length;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(()=>{});
+    throw error;
+  }
+}
+
+export async function syncAifPrpIds(pool, ids, expectedPrp=null, api=shopify) {
+  const keys=[...new Set(ids)];
+  const totals={processed:0,set:0,equal:0,blocked:0,retry:0};
+  for(let i=0;i<keys.length;i+=25) {
+    const run=await processAifShopifyPrpSyncBatch(pool,{variantIds:keys.slice(i,i+25),expectedPrp},api);
+    if (!run.enabled || run.lockSkipped || run.waitingForSchema) return {...totals,deferred:true};
+    for (const k of Object.keys(totals)) totals[k]+=run[k];
+  }
+  return totals;
+}
+
+// Read only. No schema initialization, queue status changes or product writes.
+export async function inspectAifShopifyPrp(db,ids,api=shopify) {
+  const {rows}=await db.query(`SELECT v.size,v.barcode,v.prp_ron::text AS amount,
+      v.internal_sku AS "internalSku",m.sku,m.shopify_product_id AS "productId",
+      m.shopify_inventory_item_id AS "inventoryId",m.shopify_variant_id AS remote_id,m.sync_status
+    FROM aif_product_variants v LEFT JOIN aif_shopify_variant_map m ON v.id=m.variant_id
+    WHERE v.id=ANY($1::uuid[]) ORDER BY v.barcode`,[ids]);
+  const keys=[...new Set(rows.map(r=>r.remote_id).filter(Boolean))],byId=new Map();
+  for(let i=0;i<keys.length;i+=25) {
+    const response=await api.shopifyGraphql(readQuery,{ids:keys.slice(i,i+25)});
+    validate(response.data?.shop?.currencyCode==="RON","A Shopify alapdevizája nem RON.");
+    validate(Array.isArray(response.data.nodes),"Hiányos Shopify PRP lekérdezés.");
+    for(const node of response.data.nodes) if(node) byId.set(node.id,node);
+  }
+  return rows.map(source=>{
+    const row={méret:source.size,vonalkód:source.barcode,AllIn_PRP:source.amount,Shopify_PRP:null};
+    const remote=byId.get(source.remote_id);
+    try {
+      validate(source.remote_id,"Nincs Shopify-párosítás");
+      validate(["mapped","synced"].includes(source.sync_status),"Párosítás ellenőrzendő: "+source.sync_status);
+      // This call checks identity, type and currency-normalized amount only.
+      const op=plan({remote_id:source.remote_id,source,last_value:remote?.prp ? format(remote.prp.value) : null},remote);
+      row.Shopify_PRP=remote.prp ? format(remote.prp.value) : null;
+      row.állapot=op.action==="equal" ? (source.amount ? "Egyezik":"Mindkettő üres")
+        : !source.amount ? "Az AllInben üres" : !remote.prp ? "A Shopify-ban hiányzik":"Eltérő PRP";
+    } catch (error) {row.állapot=error.message;}
+    return row;
+  });
 }
