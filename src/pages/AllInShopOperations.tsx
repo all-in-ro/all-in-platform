@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
@@ -88,6 +88,7 @@ import {
   type AifLocationDetail,
 } from "../lib/aif/api";
 
+import { AllInExchangeBadge, AllInExchangeDetails, AllInReturnBadge, AllInTransactionToggle, AllInTransactionIcon, exchangeDifferenceLabel } from "../components/AllInShopTransactions";
 import AllInSettlementAttribution, { SettlementActors } from "../components/AllInSettlementAttribution";
 import AllInDatePicker from "../components/AllInDatePicker";
 
@@ -1581,94 +1582,90 @@ function CustomerQuickViewModal({
 }
 
 
-function DailyExchangeDetails({ locationCode, exchangeId }: { locationCode: string; exchangeId: string }) {
-  const [detail, setDetail] = useState<AifShopSaleDetailResponse | null>(null);
-  const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
-  useEffect(() => {
-    let active = true;
-    setDetail(null);
-    setError("");
-    apiAifShopSaleDetail({ location: locationCode, id: exchangeId, recordType: "exchange" })
-      .then(result => {
-        if (!active) return;
-        if (!result.exchange) throw new Error("A csere részletei nem érhetők el.");
-        setDetail(result);
-      })
-      .catch(caught => { if (active) setError(caught instanceof Error ? caught.message : "A csere részletei nem tölthetők be."); });
-    return () => { active = false; };
-  }, [locationCode, exchangeId, retry]);
+function renderExchangeImage(src: string | null | undefined, title: string) {
+  return <ProductImage src={src} title={title} compact />;
+}
 
-  if (error) return <div role="alert" className="rounded-xl bg-rose-500/10 p-3 text-sm text-rose-100">
-    {error} <button type="button" className="ml-3 rounded-lg border border-white/15 px-3 py-1 text-white" onClick={() => setRetry(value => value + 1)}>Újrapróbálás</button>
-  </div>;
-  if (!detail?.exchange) return <p role="status" className="p-3 text-sm text-white/60">Csere részleteinek betöltése…</p>;
-  const exchange = detail.exchange;
-  const returned = detail.returnedLines || (detail.returnedLine ? [{ ...detail.returnedLine, quantity: exchange.returnedQty, lineTotal: exchange.returnCredit }] : []);
-  const difference = numberValue(exchange.difference);
-  const productList = (title: string, lines: typeof detail.lines) => (
-    <section className="min-w-0 rounded-2xl border border-white/10 bg-black/10 p-3">
-      <h4 className="mb-2 flex items-center gap-2 text-sm text-[#bdf8f5]"><ArrowRightLeft size={15} />{title}</h4>
-      {lines.length ? lines.map((line, index) => (
-        <div key={`${line.id}-${index}`} className="flex gap-3 border-t border-white/[0.08] py-3 first:border-t-0">
-          <ProductImage src={line.imageUrl} title={line.productTitle || "Termék"} compact />
-          <div className="min-w-0 flex-1">
-            <p className="break-words text-sm text-white">{line.productTitle || "Ismeretlen termék"}</p>
-            <p className="mt-1 text-xs text-white/55">{[line.colorName, line.size, line.barcode || line.productCode].filter(Boolean).join(" • ")}</p>
-            <div className="mt-2 flex flex-wrap justify-between gap-2 text-xs text-white/70">
-              <span>{line.quantity} db × {formatMoney(line.unitPrice)}</span>
-              <span className="text-sm tabular-nums text-white">{formatMoney(line.lineTotal)}</span>
-            </div>
-            {numberValue(line.listPrice) > numberValue(line.unitPrice) + 0.005 ? <p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-white/85">
-              <span>Listaár {formatMoney(line.listPrice)} / db</span>
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#93efe8]/70 bg-[#108D8B] px-2 py-1 font-semibold text-white">
-                Kedvezmény <span className="rounded bg-white px-1.5 text-sm font-bold tabular-nums text-[#075957]">
-                  {(numberValue(line.discountPercent) || (1 - numberValue(line.unitPrice) / numberValue(line.listPrice)) * 100).toLocaleString("ro-RO", { maximumFractionDigits: 2 })}%
-                </span>
-                {formatMoney(numberValue(line.listPrice) * numberValue(line.quantity) - numberValue(line.lineTotal))}
-              </span>
-            </p> : null}
+function DailyExchangeRow({ item, locationCode, rowNumber, expanded, onToggle }: {
+  item: AifShopDailyProductItem;
+  locationCode: string;
+  rowNumber?: number;
+  expanded: boolean;
+  onToggle?: () => void;
+}) {
+  const panelId = useId();
+  const returnOnly = !!item.exchangeReturnOnly;
+  const label = returnOnly ? "Visszáru" : "Csere";
+  const difference = numberValue(item.exchangeDifference);
+  const extraReturns = numberValue(item.returnedLineCount) - 1;
+  const multiExchange = numberValue(item.replacementLineCount) > 1;
+  const hasMoney = numberValue(item.settlementAmount) > 0.005;
+  const hasVoucher = numberValue(item.voucherRestored) > 0.005;
+  const settlement = hasMoney ? item.paymentLabel
+    : item.creditReturn ? "Tartozás csökkentése"
+    : hasVoucher ? "Utalványra visszaírva" : "Nincs pénzmozgás";
+  const canExpand = !!item.saleId && !!onToggle;
+
+  return (
+    <article className={`min-w-0 px-3 py-3.5 sm:px-4 ${expanded ? "bg-[#30475a]" : "bg-[#2c3d50]"}`}>
+      <div className="flex flex-wrap items-center gap-3.5">
+        <div className="flex min-w-0 flex-[1_1_290px] items-center gap-2 sm:gap-3.5">
+          {returnOnly ? <AllInReturnBadge /> : <AllInExchangeBadge rowNumber={rowNumber} />}
+          <ProductImage src={item.imageUrl} title={item.title} compact />
+          <div className="min-w-0 [overflow-wrap:anywhere]">
+            <h4 className="text-[15px] font-medium leading-5 text-white">{item.title}</h4>
+            <p className="mt-1 text-xs text-white/75">{[item.brandName, item.subcategoryName, item.colorName, item.size].filter(Boolean).join(" • ")}</p>
+            <p className="mt-1 text-[11px] text-[#ade6f9]">{[item.productCode, item.barcode].filter(Boolean).join(" • ")}</p>
+            {returnOnly && extraReturns > 0 ? <p className="mt-1 text-xs text-amber-100">+ {extraReturns} további visszahozott tétel</p> : null}
+            <p className="mt-1 text-[11px] text-white/65">{[formatTime(item.soldAt), item.saleNumber, item.customerName].filter(Boolean).join(" · ")}</p>
           </div>
         </div>
-      )) : <p className="py-2 text-xs text-white/50">Nincs megjeleníthető terméksor.</p>}
-    </section>
+        <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3">
+          {canExpand ? (
+            <AllInTransactionToggle returnOnly={returnOnly} expanded={expanded} panelId={panelId} onToggle={onToggle} />
+          ) : <span className="text-sm font-medium text-[#bdf8f5]">{label}</span>}
+          <span className="rounded-lg border border-white/20 bg-black/10 px-2.5 py-1.5 text-xs text-white">{returnOnly && extraReturns > 0 ? "Összesen " : ""}{item.qty} db</span>
+        </div>
+        <div className="ml-auto w-full min-w-0 space-y-1.5 rounded-xl border border-white/10 bg-[#243245] px-3 py-2 text-xs tabular-nums sm:w-[260px]">
+          <div className="flex flex-wrap justify-between gap-x-2 text-white/80">
+            <span>{returnOnly ? "Visszahozott érték" : numberValue(item.discountTotal) > 0.005 ? "Elvitt érték akciósan" : "Elvitt termék"}</span>
+            <span className="font-medium text-white">{formatMoney(returnOnly ? item.returnCredit : item.netTotal ?? item.revenue)}</span>
+          </div>
+          {!returnOnly && numberValue(item.discountTotal) > 0.005 ? (
+            <div className="flex flex-wrap justify-between gap-x-2 text-[#98ede2]">
+              <span>Kedvezmény{numberValue(item.discountPercent) > 0 ? ` · ${numberValue(item.discountPercent).toLocaleString("hu-HU", { maximumFractionDigits: 2 })}%` : ""}</span>
+              <span>−{formatMoney(item.discountTotal)}</span>
+            </div>
+          ) : null}
+          {multiExchange ? <p className="text-[11px] text-white/70">A teljes bizonylat különbözete</p> : null}
+          {item.exchangeDifference != null ? (
+            <div className="flex flex-wrap items-center justify-between gap-x-2 border-t border-white/15 pt-1.5 text-[#bdf8f5]">
+              <span>{exchangeDifferenceLabel(difference, returnOnly)}</span>
+              <span className="text-sm font-semibold">{formatMoney(Math.abs(difference))}</span>
+            </div>
+          ) : null}
+          {item.settlementAmount != null ? <p className="text-right text-[11px] text-white/70">{settlement}{hasMoney && hasVoucher ? " + utalvány" : ""}</p> : null}
+        </div>
+      </div>
+      {canExpand && expanded ? (
+        <div id={panelId} role="region" aria-label={`${label} részletei`} className="mt-3 min-w-0">
+          <AllInExchangeDetails renderImage={renderExchangeImage} locationCode={locationCode} exchangeId={String(item.saleId)} returnOnly={returnOnly} />
+        </div>
+      ) : null}
+    </article>
   );
-  return <div className="space-y-3 rounded-2xl border border-[#8ee6e2]/15 bg-[#243245] p-3 sm:p-4">
-    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white/55">
-      <span>{detail.saleNumber} · {formatExactDateTime(detail.soldAt)}</span>
-      {detail.actor ? <span>Rögzítette: {detail.actor}</span> : null}
-    </div>
-    <div className="grid gap-3 xl:grid-cols-2">
-      {productList("Visszahozott termékek", returned)}
-      {productList("Elvitt termékek", detail.lines)}
-    </div>
-    <div className="grid gap-2 sm:grid-cols-3">
-      {[
-        ["Visszahozott érték", exchange.returnCredit],
-        ["Elvitt érték kedvezmény után", exchange.replacementTotal],
-        [difference > 0.005 ? "Különbözet · vevő ráfizetése" : difference < -0.005 ? "Különbözet · vevő javára" : "Értékazonos csere", Math.abs(difference)],
-      ].map(([label, amount]) => <div key={String(label)} className="rounded-xl bg-white/[0.04] px-3 py-2">
-        <p className="text-[11px] text-white/55">{label}</p><p className="mt-1 text-lg tabular-nums text-white">{formatMoney(Number(amount))}</p>
-      </div>)}
-    </div>
-    {detail.lines.length > 0 && Math.abs(difference) < 0.005 && !numberValue(exchange.settlementAmount) &&
-      !numberValue(exchange.voucherRestored) ? <p className="text-sm font-medium text-[#95efe4]">Nincs pénzmozgás.</p> : null}
-    {numberValue(exchange.settlementAmount) > 0.005 ? <p className="text-xs text-[#bdf8f5]">
-      {exchange.settlementDirection === "out" ? "Visszafizetve a vevőnek" : "Vevőtől átvéve"}: {formatMoney(exchange.settlementAmount)} · {detail.paymentLabel}
-    </p> : null}
-    {numberValue(exchange.voucherRestored) > 0.005 ? <p className="text-xs text-[#bdf8f5]">Utalványra visszaírva: {formatMoney(exchange.voucherRestored)}</p> : null}
-    {detail.note ? <p className="text-xs text-white/55">{detail.note}</p> : null}
-  </div>;
 }
 
 function DailySaleDetailModal({
   sale,
+  locationCode,
   detail,
   loading,
   error,
   onClose,
 }: {
   sale: AifShopDailySaleItem;
+  locationCode: string;
   detail: AifShopSaleDetailResponse | null;
   loading: boolean;
   error: string;
@@ -1690,14 +1687,14 @@ function DailySaleDetailModal({
         <header className="flex flex-wrap items-start justify-between gap-3 border-b border-white/12 bg-[#285d60] px-4 py-4 sm:px-5">
           <div className="flex min-w-0 items-start gap-3">
             <span className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-white/22 bg-white/[0.08] text-white">
-              {isExchange ? <ArrowRightLeft size={22} /> : <Receipt size={22} />}
+              {isExchange ? <AllInTransactionIcon returnOnly={!!sale.exchangeReturnOnly} size={28} /> : <Receipt size={22} />}
             </span>
             <div className="min-w-0">
               <p className="text-[9px] uppercase tracking-[0.16em] text-white/55">
-                {isExchange ? "Csere részletei" : source.historyDate ? "Hiteles elvitel · napi állapot" : "Eladás részletei"}
+                {isExchange ? (sale.exchangeReturnOnly ? "Visszáru részletei" : "Csere részletei") : source.historyDate ? "Hiteles elvitel · napi állapot" : "Eladás részletei"}
               </p>
               <h3 className="mt-1 truncate text-xl text-white sm:text-2xl">{source.saleNumber}</h3>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
+              {!isExchange ? <div className="mt-2 flex flex-wrap items-center gap-2">
                 <span className="rounded-full border border-white/18 bg-black/10 px-2.5 py-1 text-[10px] text-white/80">
                   {formatExactDateTime(source.soldAt)}
                 </span>
@@ -1714,7 +1711,7 @@ function DailySaleDetailModal({
                 <span className="rounded-full border border-[#9be9e5]/35 bg-[#237c7a] px-2.5 py-1 text-[10px] text-white">
                   {(detail?.paymentLabel || sale.paymentLabel) === "Készpénz + Kártya" ? <span className="inline-flex items-center gap-1.5"><Banknote size={14} className="text-[#8ee6e2]"/><CreditCard size={14} className="text-[#a9c8ff]"/>Készpénz + Kártya</span> : (detail?.paymentLabel || sale.paymentLabel)}
                 </span>
-              </div>
+              </div> : null}
             </div>
           </div>
           <button
@@ -1727,7 +1724,12 @@ function DailySaleDetailModal({
           </button>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 pb-24 sm:p-5 sm:pb-28">
+        <div className={`min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5 ${isExchange ? "" : "pb-24 sm:pb-28"}`}>
+          {isExchange ? (
+            <AllInExchangeDetails key={sale.id} locationCode={locationCode} exchangeId={sale.id}
+              returnOnly={!!sale.exchangeReturnOnly} renderImage={renderExchangeImage} />
+          ) : (
+          <>
           {historical ? (
             <div className="mb-3 rounded-xl border border-[#9be9e5]/25 bg-[#244f55] px-4 py-3 text-[12px] text-[#d7fffd]">
               {formatDate(source.historyDate || "")} nap végi állapota.
@@ -1786,33 +1788,6 @@ function DailySaleDetailModal({
               ) : null}
             </div>
           </div>
-
-          {isExchange && detail ? (detail.returnedLines || (detail.returnedLine ? [{ ...detail.returnedLine, quantity: detail.exchange?.returnedQty || 0, lineTotal: detail.exchange?.returnCredit || 0 }] : [])).map((line, index) => (
-            <section key={`${line.id}-${index}`} className="mt-4 rounded-[22px] border border-[#9be9e5]/24 bg-[#244f55] p-3">
-              <p className="mb-2 text-[9px] uppercase tracking-[0.14em] text-[#cffffd]/65">Visszahozott termék</p>
-              <div className="grid gap-3 sm:grid-cols-[96px_minmax(0,1fr)_auto] sm:items-center">
-                <ProductImage src={line.imageUrl} title={line.productTitle || "Termék"} large />
-                <div className="min-w-0">
-                  <p className="text-base text-white">{line.productTitle || "Ismeretlen termék"}</p>
-                  <div className="mt-2 flex flex-wrap gap-2 text-[11px] text-white/72">
-                    {line.brandName ? <span>{line.brandName}</span> : null}
-                    {line.size ? <span>Méret: {line.size}</span> : null}
-                    {line.colorName ? <span>Szín: {line.colorName}</span> : null}
-                  </div>
-                </div>
-                <div className="text-right">
-                  {numberValue(line.listPrice) > numberValue(line.unitPrice) + 0.005 && (
-                    <p className="mb-1 rounded-lg bg-[#108D8B] px-2 py-1 text-xs font-semibold text-white">
-                      Kedvezmény {(numberValue(line.discountPercent) || (1 - numberValue(line.unitPrice) / numberValue(line.listPrice)) * 100).toLocaleString("ro-RO", { maximumFractionDigits: 2 })}%
-                    </p>
-                  )}
-                  <p className="text-[10px] text-white/45">Visszahozva</p>
-                  <p className="mt-1 text-xl text-white">{line.quantity} db</p>
-                  <p className="mt-1 text-sm text-[#d7fffd]">{formatMoney(line.lineTotal)}</p>
-                </div>
-              </div>
-            </section>
-          )) : null}
 
           {error ? (
             <div className="mt-4 rounded-2xl border border-rose-200/30 bg-rose-500/14 px-4 py-3 text-sm text-rose-50">
@@ -1882,11 +1857,11 @@ function DailySaleDetailModal({
                           <span className="text-[10px] uppercase tracking-[0.1em] text-[#cffffd]/62">Listaár</span>
                           <span className="text-[13px] text-white/88">{formatMoney(line.listPrice)}</span>
                         </div>
-                        <div className={`mt-2 flex items-center justify-between gap-3 ${isExchange && lineDiscount ? "rounded-lg bg-[#108D8B] px-2 py-1.5 font-semibold text-white" : "border-t border-[#9be9e5]/18 pt-2"}`}>
+                        <div className="mt-2 flex items-center justify-between gap-3 border-t border-[#9be9e5]/18 pt-2">
                           <span className="text-xs">Kedvezmény</span>
                           <span className={`text-[13px] ${lineDiscount ? "text-white" : "text-white/55"}`}>
                             {lineDiscount
-                              ? `${formatMoney(isExchange ? numberValue(line.listPrice) * numberValue(line.quantity) - numberValue(line.lineTotal) : line.discountAmount)}${numberValue(line.discountPercent) > 0.005 ? ` • ${numberValue(line.discountPercent).toLocaleString("ro-RO", { maximumFractionDigits: 1 })}%` : ""}`
+                              ? `${formatMoney(line.discountAmount)}${numberValue(line.discountPercent) > 0.005 ? ` • ${numberValue(line.discountPercent).toLocaleString("ro-RO", { maximumFractionDigits: 1 })}%` : ""}`
                               : "Nincs"}
                           </span>
                         </div>
@@ -1901,6 +1876,8 @@ function DailySaleDetailModal({
               Ehhez a bizonylathoz nincs részletes terméksor.
             </div>
           ) : null}
+          </>
+          )}
         </div>
 
         <footer className="flex shrink-0 items-center justify-end border-t border-white/12 bg-[#293548] px-4 py-3.5 sm:px-5">
@@ -1916,6 +1893,7 @@ function DailySaleDetailModal({
 
 function EmployeeDaySalesModal({
   employee,
+  canViewDetails,
   date,
   data,
   loading,
@@ -1924,6 +1902,7 @@ function EmployeeDaySalesModal({
   onOpenSale,
 }: {
   employee: AifShopShiftDayEmployee;
+  canViewDetails: boolean;
   date: string;
   data: AifShopDailySummaryResponse | null;
   loading: boolean;
@@ -1931,6 +1910,7 @@ function EmployeeDaySalesModal({
   onClose: () => void;
   onOpenSale: (sale: AifShopDailySaleItem) => void;
 }) {
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const summary = data?.summary;
   const lines = (data?.productLines?.length ? data.productLines : data?.products || [])
     .filter((item) => !isDailyCreditRecord(item));
@@ -1990,6 +1970,13 @@ function EmployeeDaySalesModal({
           ) : (
             <div className="mt-4 space-y-2">
               {lines.map((item, index) => {
+                if (item.recordType === "exchange" && data) {
+                  const key = `${data.location.code}:${date}:${employee.name}:${item.saleId}:${item.lineId || item.key}`;
+                  return <div key={key} className="overflow-hidden rounded-2xl border border-white/15">
+                    <DailyExchangeRow item={item} locationCode={data.location.code} expanded={canViewDetails && expandedKey === key}
+                      onToggle={canViewDetails ? () => setExpandedKey(current => current === key ? null : key) : undefined} />
+                  </div>;
+                }
                 const linkedSale = (data?.sales || []).find((sale) => String(sale.id) === String(item.saleId || "") && String(sale.recordType || "sale") === String(item.recordType || "sale"));
                 const listTotal = numberValue(item.listTotal) > 0.005 ? numberValue(item.listTotal) : Math.max(0, numberValue(item.revenue) + numberValue(item.discountTotal));
                 const discountValue = Math.max(0, numberValue(item.discountTotal));
@@ -2329,6 +2316,7 @@ export default function AllInShopOperations({
   const [paymentFixError, setPaymentFixError] = useState("");
   const [paymentFixNotice, setPaymentFixNotice] = useState("");
   const paymentFixRequestRef = useRef(0);
+  const saleDetailRequestRef = useRef(0);
   const [selectedDailySale, setSelectedDailySale] = useState<AifShopDailySaleItem | null>(null);
   const [saleDetail, setSaleDetail] = useState<AifShopSaleDetailResponse | null>(null);
   const [saleDetailLoading, setSaleDetailLoading] = useState(false);
@@ -2999,6 +2987,7 @@ export default function AllInShopOperations({
   }
 
   function closeSaleDetail() {
+    saleDetailRequestRef.current += 1;
     setSelectedDailySale(null);
     setSaleDetail(null);
     setSaleDetailError("");
@@ -3006,9 +2995,15 @@ export default function AllInShopOperations({
   }
 
   async function openSaleDetail(sale: AifShopDailySaleItem) {
+    const requestId = ++saleDetailRequestRef.current;
     setSelectedDailySale(sale);
     setSaleDetail(null);
     setSaleDetailError("");
+    // The expandable row and receipt modal use the same exchange loader.
+    if (sale.recordType === "exchange") {
+      setSaleDetailLoading(false);
+      return;
+    }
     setSaleDetailLoading(true);
     try {
       const detail = await apiAifShopSaleDetail({
@@ -3017,11 +3012,11 @@ export default function AllInShopOperations({
         recordType: sale.recordType || "sale",
         asOfDate: sale.historyDate || null,
       });
-      setSaleDetail(detail);
+      if (requestId === saleDetailRequestRef.current) setSaleDetail(detail);
     } catch (caught) {
-      setSaleDetailError(caught instanceof Error ? caught.message : "Az eladás részletei nem tölthetők be.");
+      if (requestId === saleDetailRequestRef.current) setSaleDetailError(caught instanceof Error ? caught.message : "Az eladás részletei nem tölthetők be.");
     } finally {
-      setSaleDetailLoading(false);
+      if (requestId === saleDetailRequestRef.current) setSaleDetailLoading(false);
     }
   }
 
@@ -3426,10 +3421,8 @@ export default function AllInShopOperations({
     setPaymentFixSaving(false);
     setPaymentFixError("");
     setPaymentFixNotice("");
-    setSelectedDailySale(null);
-    setSaleDetail(null);
-    setSaleDetailError("");
-    setSaleDetailLoading(false);
+    closeSaleDetail();
+    setExpandedExchangeKey(null);
     setEmployeeSalesTarget(null);
     setEmployeeSalesData(null);
     setEmployeeSalesError("");
@@ -3645,6 +3638,9 @@ export default function AllInShopOperations({
   const visibleDailyProductLines = dailyProductLines.filter((item) =>
     outstandingOnly ? isDailyCreditRecord(item) : !isDailyCreditRecord(item)
   );
+  // Standalone returns have a separate icon and do not renumber the sold items.
+  const numberedLineCount = visibleDailyProductLines.filter(item => !item.exchangeReturnOnly).length;
+  let nextLineNumber = numberedLineCount;
   // Count actual customer-payment events, not their product lines. For example,
   // four credit items paid together are ONE previously purchased transaction.
   const previousPurchasePayments = (datedSummaryData?.payments || []).reduce(
@@ -4598,13 +4594,13 @@ export default function AllInShopOperations({
 
               {!summaryLoading || datedSummaryData ? <AllInSettlementAttribution locationCode={locationCode} from={summaryDate} to={summaryDate} employee={actor} refreshKey={datedSummaryData?.generatedAt} /> : null}
 
-              <div className={`mt-3 grid gap-2.5 ${salesPanelOpen ? "xl:grid-cols-[minmax(0,1fr)_minmax(360px,0.48fr)]" : "xl:grid-cols-[minmax(0,1fr)_52px]"}`}>
-                <section className="rounded-[22px] bg-[#344055]/72 p-3 shadow-[0_10px_30px_rgba(15,23,42,0.16)]">
+              <div className={`mt-3 grid grid-cols-1 gap-2.5 ${salesPanelOpen ? "xl:grid-cols-[minmax(0,1fr)_minmax(360px,0.48fr)]" : "xl:grid-cols-[minmax(0,1fr)_52px]"}`}>
+                <section className="min-w-0 rounded-[22px] bg-[#344055]/72 p-3 shadow-[0_10px_30px_rgba(15,23,42,0.16)]">
                   <div className="flex flex-wrap items-end justify-between gap-3 border-b border-white/8 px-1 pb-2.5">
                     <div>
-                      <p className="text-[10px] uppercase tracking-[0.14em] text-[#9be9e5]/62">Mit adtam el / mit fizettek ki?</p>
-                      <h3 className="mt-1 text-[19px] text-white">
-                        {outstandingOnly ? "Hiteles elvitelek / kintlévőség" : "Termékek és későbbi kifizetések"}
+                      <p className="text-[10px] uppercase tracking-[0.14em] text-[#9be9e5]/62">Napi tételek</p>
+                      <h3 className="mt-1 text-base text-white sm:text-[19px]">
+                        {outstandingOnly ? "Hiteles elvitelek / kintlévőség" : "Eladások, visszáruk, cserék és befizetések"}
                       </h3>
                     </div>
                     <div className="flex items-center gap-3">
@@ -4636,7 +4632,14 @@ export default function AllInShopOperations({
                     </div>
                   ) : null}
                   <div className="mt-2 overflow-hidden rounded-2xl bg-[#293548] divide-y divide-white/[0.14]">
-                    {visibleDailyProductLines.map((item, itemIndex) => {
+                    {visibleDailyProductLines.map((item) => {
+                      const rowNumber = item.exchangeReturnOnly ? undefined : nextLineNumber--;
+                      if (item.recordType === "exchange") {
+                        const key = `${locationCode}:${summaryDate}:${actor}:${item.saleId}:${item.lineId || item.key}`;
+                        return <DailyExchangeRow key={key} item={item} locationCode={locationCode} rowNumber={rowNumber}
+                          expanded={expandedExchangeKey === key}
+                          onToggle={() => setExpandedExchangeKey(current => current === key ? null : key)} />;
+                      }
                       const settlement = String(item.recordType || "") === "payment_settlement";
                       const paymentStatus = String(item.paymentStatus || "").toLowerCase();
                       const unpaid = !settlement && (
@@ -4681,8 +4684,6 @@ export default function AllInShopOperations({
                         : normalPriceTotal > 0.005 && discountValue > 0.005
                           ? (discountValue / normalPriceTotal) * 100
                           : 0;
-                      const exchangeKey = `${locationCode}:${summaryDate}:${item.saleId}:${item.lineId || item.key}`;
-                      const exchangeExpanded = expandedExchangeKey === exchangeKey;
                       const PaymentIcon = paymentKey.includes("készpénz")
                         ? Banknote
                         : paymentKey.includes("bankkártya") || paymentKey.includes("kártya")
@@ -4694,7 +4695,7 @@ export default function AllInShopOperations({
                       return (
                         <div
                           key={`${item.recordType || "sale"}-${item.lineId || item.key}-${item.saleId || ""}`}
-                          className={`group relative grid min-h-[108px] grid-cols-[28px_78px_minmax(0,1fr)_260px] items-center gap-3.5 border-t border-white/[0.10] px-4 py-3.5 first:border-t-0 transition ${
+                          className={`group relative grid min-h-[108px] grid-cols-[28px_78px_minmax(0,1fr)] items-center gap-2 border-t border-white/[0.10] px-3 sm:gap-3.5 sm:px-4 md:grid-cols-[28px_78px_minmax(0,1fr)_260px] py-3.5 first:border-t-0 transition ${
                             settlement
                               ? "bg-[#334b5c] shadow-[inset_4px_0_0_#4fb8b2] hover:bg-[#39576a]"
                               : unpaid
@@ -4708,10 +4709,10 @@ export default function AllInShopOperations({
 
                           <div
                             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-black/[0.06] text-[12px] tabular-nums text-white/52"
-                            title={`Sor ${visibleDailyProductLines.length - itemIndex} / ${visibleDailyProductLines.length}`}
-                            aria-label={`Sor ${visibleDailyProductLines.length - itemIndex} / ${visibleDailyProductLines.length}`}
+                            title={`Sor ${rowNumber} / ${numberedLineCount}`}
+                            aria-label={`Sor ${rowNumber} / ${numberedLineCount}`}
                           >
-                            {visibleDailyProductLines.length - itemIndex}
+                            {rowNumber}
                           </div>
 
                           <ProductImage src={item.imageUrl} title={item.title} compact />
@@ -4721,14 +4722,6 @@ export default function AllInShopOperations({
                               <p className="truncate text-[16px] leading-5 text-white" title={item.title}>
                                 {item.title}
                               </p>
-                              {item.recordType === "exchange" ? (
-                                <button type="button" aria-expanded={exchangeExpanded}
-                                  aria-controls={`exchange-${item.lineId || item.key}`}
-                                  onClick={() => setExpandedExchangeKey(exchangeExpanded ? null : exchangeKey)}
-                                  className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#8ee6e2]/20 bg-[#2a8d8b]/20 px-2.5 text-xs text-[#cffffd] transition hover:bg-[#2a8d8b]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#8ee6e2]">
-                                  <ArrowRightLeft size={13} />Csere<ChevronDown size={13} className={exchangeExpanded ? "rotate-180" : ""} />
-                                </button>
-                              ) : null}
                               {settlement ? (
                                 <span className="shrink-0 rounded-md border border-[#b9f5f2]/52 bg-[#2a8d8b] px-2.5 py-1 text-[10px] text-white shadow-[0_3px_10px_rgba(42,141,139,0.22)]">
                                   {item.settlementPartial ? "Tartozás részfizetése" : localDateKey(item.originalSoldAt) === summaryDate ? "Hiteles vásárlás rendezve" : "Korábbi vásárlás rendezve"}
@@ -4876,7 +4869,7 @@ export default function AllInShopOperations({
                             </div>
                           </div>
 
-                          <div className="flex h-full min-w-0 items-center justify-end">
+                          <div className="col-span-full flex h-full min-w-0 items-center justify-end md:col-span-1">
                             <div className="w-full max-w-[260px] text-right">
                               <p className="text-[11px] uppercase tracking-[0.08em] text-white/34">
                                 {item.qty} db
@@ -4922,11 +4915,6 @@ export default function AllInShopOperations({
                               ) : null}
                             </div>
                           </div>
-                          {item.recordType === "exchange" && exchangeExpanded ? (
-                            <div id={`exchange-${item.lineId || item.key}`} className="col-span-full min-w-0" role="region" aria-label="Csere részletei">
-                              <DailyExchangeDetails key={exchangeKey} locationCode={locationCode} exchangeId={String(item.saleId)} />
-                            </div>
-                          ) : null}
                         </div>
                       );
                     })}
@@ -4936,7 +4924,7 @@ export default function AllInShopOperations({
                         <p className="mt-2 text-sm">
                           {outstandingOnly
                             ? "Ezen a napon nincs megjeleníthető hiteles termék."
-                            : "Ezen a napon még nincs megjeleníthető eladási vagy későbbi kifizetési termékesemény."}
+                            : "Ezen a napon még nincs megjeleníthető tétel."}
                         </p>
                       </div>
                     ) : null}
@@ -4981,6 +4969,28 @@ export default function AllInShopOperations({
                   {salesPanelOpen ? (
                     <div className="space-y-1.5 border-t border-white/10 p-2.5">
                       {visibleDailySales.map((sale) => (
+                        sale.recordType === "exchange" ? (
+                          <button key={`exchange-${sale.id}`} type="button" onClick={() => void openSaleDetail(sale)}
+                            className="w-full rounded-xl border border-[#8ee6e2]/25 bg-[#293f51] p-3 text-left hover:bg-[#315260]">
+                            <span className="flex flex-wrap items-center justify-between gap-2 text-xs text-white">
+                              <span className={`flex items-center gap-1.5 font-semibold ${sale.exchangeReturnOnly ? "text-[#FFB568]" : "text-[#bdf8f5]"}`}>
+                                <AllInTransactionIcon returnOnly={!!sale.exchangeReturnOnly} size={19} />{sale.exchangeReturnOnly ? "Visszáru" : "Csere"}
+                              </span>
+                              <span>{sale.saleNumber}</span>
+                            </span>
+                            <span className="mt-1 block text-[11px] text-white/70">{[formatTime(sale.soldAt), sale.customerName].filter(Boolean).join(" · ")}</span>
+                            <span className="mt-2 flex flex-wrap justify-between gap-x-2 text-xs text-white/85">
+                              <span>Visszahozva · {sale.returnedQty} db</span><span>{formatMoney(sale.returnCredit)}</span>
+                            </span>
+                            {!sale.exchangeReturnOnly ? <span className="mt-1 flex flex-wrap justify-between gap-x-2 text-xs text-white/85">
+                              <span>Elvitte · {sale.itemCount} db</span><span>{formatMoney(sale.replacementTotal)}</span>
+                            </span> : null}
+                            <span className="mt-2 flex flex-wrap justify-between gap-x-2 border-t border-white/15 pt-2 text-xs text-[#bdf8f5]">
+                              <span>{exchangeDifferenceLabel(sale.exchangeDifference ?? sale.total, !!sale.exchangeReturnOnly)}</span>
+                              <strong>{formatMoney(Math.abs(sale.exchangeDifference ?? sale.total))}</strong>
+                            </span>
+                          </button>
+                        ) : (
                         <button
                           key={sale.id}
                           type="button"
@@ -5002,6 +5012,7 @@ export default function AllInShopOperations({
                               {sale.historyDate && sale.currentBalanceDue != null ? <span className="rounded-lg border border-white/10 bg-black/10 px-2 py-1">Most: {numberValue(sale.currentBalanceDue) > 0.005 ? formatMoney(sale.currentBalanceDue) : "rendezve"}</span> : null}
                           </div>
                         </button>
+                        )
                       ))}
                       {!summaryLoading && !visibleDailySales.length ? (
                         <div className="rounded-xl border border-dashed border-white/12 px-3 py-8 text-center text-xs text-white/42">
@@ -5059,6 +5070,7 @@ export default function AllInShopOperations({
         {employeeSalesTarget ? (
           <EmployeeDaySalesModal
             employee={employeeSalesTarget}
+            canViewDetails={employeeKey(employeeSalesTarget.name) === employeeKey(actor)}
             date={summaryDate}
             data={employeeSalesData}
             loading={employeeSalesLoading}
@@ -5071,6 +5083,7 @@ export default function AllInShopOperations({
         {selectedDailySale ? (
           <DailySaleDetailModal
             sale={selectedDailySale}
+            locationCode={locationCode}
             detail={saleDetail}
             loading={saleDetailLoading}
             error={saleDetailError}

@@ -6,12 +6,12 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type ComponentType,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import {
+  type LucideIcon,
   ArrowDownRight,
   ArrowLeft,
   ArrowUpRight,
@@ -54,6 +54,7 @@ import {
   type AifAdminShopSaleLineDeleteMode,
 } from "../lib/aif/api";
 import AllInAdminShopWorkflows, { type AllInAdminShopWorkflowMode } from "./AllInAdminShopWorkflows";
+import { AllInExchangeDetails, AllInTransactionToggle, exchangeDifferenceLabel } from "../components/AllInShopTransactions";
 import AllInAdminShiftRepair from "./AllInAdminShiftRepair";
 
 
@@ -909,7 +910,7 @@ function KpiCard({
   label: string;
   value: string;
   hint: string;
-  icon: ComponentType<{ size?: number; className?: string }>;
+  icon: LucideIcon;
   tone?: "normal" | "danger" | "warning" | "success";
   onClick?: () => void;
   actionLabel?: string;
@@ -1129,6 +1130,7 @@ export default function AllInAdminMagazinDashboardMobile({
   const [filterError, setFilterError] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [showAllEmployees, setShowAllEmployees] = useState(false);
+  const [expandedExchangeKey, setExpandedExchangeKey] = useState<string | null>(null);
   const [showAllSales, setShowAllSales] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
   const [deleteSaving, setDeleteSaving] = useState(false);
@@ -1812,6 +1814,14 @@ export default function AllInAdminMagazinDashboardMobile({
             <div className="space-y-2 p-2.5">
               {visibleSales.map((sale) => {
                 const settlement = isPaymentSettlement(sale);
+                const isExchange = !settlement && (sale.recordType === "exchange" || sale.saleType === "exchange");
+                const returnOnly = sale.exchangeReturnOnly === true;
+                const exchangeId = String(sale.exchangeId || sale.saleId || "");
+                const storeCode = sale.storeKey === "primary" ? locationCode : otherLocationCode;
+                const key = `${storeCode}:${exchangeId}:${sale.lineId}`;
+                const panelId = `mobile-exchange-${sale.storeKey}-${sale.lineId}`;
+                const expanded = isExchange && expandedExchangeKey === key;
+                const difference = numberValue(sale.exchangeDifference ?? sale.total);
                 return (
                 <article
                   key={`${sale.storeKey}-${sale.lineId}`}
@@ -1877,16 +1887,21 @@ export default function AllInAdminMagazinDashboardMobile({
                       <span className="min-w-0 flex-1 truncate text-right text-white/62">{sale.saleNumber}</span>
                     </div>
                     <div className="flex min-w-0 items-center justify-between gap-4 border-t border-white/7 px-3 py-2">
-                      <span className="shrink-0 text-white/34">Eladás típusa</span>
-                      <span className={`min-w-0 flex-1 text-right ${sale.saleType === "credit" ? "" : "truncate"}`}>
-                        <span className={`inline-flex rounded-full border px-2 py-1 text-[9px] ${
-                          settlement
-                            ? "border-[#9bc8ff]/42 bg-[#3978b9]/18 text-[#d9ecff]"
-                            : saleTypeBadge(sale.saleType, sale.balanceDue)
-                        }`}>
-                          {settlement ? "Korábbi vásárlás fizetése" : saleTypeDisplayLabel(sale.saleType, sale.balanceDue)}
+                      <span className="shrink-0 text-white/50">{isExchange ? "Esemény" : "Eladás típusa"}</span>
+                      {isExchange ? (
+                        <AllInTransactionToggle returnOnly={returnOnly} expanded={expanded} panelId={panelId}
+                          onToggle={() => setExpandedExchangeKey(expanded ? null : key)} />
+                      ) : (
+                        <span className={`min-w-0 flex-1 text-right ${sale.saleType === "credit" ? "" : "truncate"}`}>
+                          <span className={`inline-flex rounded-full border px-2 py-1 text-[9px] ${
+                            settlement
+                              ? "border-[#9bc8ff]/42 bg-[#3978b9]/18 text-[#d9ecff]"
+                              : saleTypeBadge(sale.saleType, sale.balanceDue)
+                          }`}>
+                            {settlement ? "Korábbi vásárlás fizetése" : saleTypeDisplayLabel(sale.saleType, sale.balanceDue)}
+                          </span>
                         </span>
-                      </span>
+                      )}
                     </div>
                   </div>
 
@@ -1904,14 +1919,16 @@ export default function AllInAdminMagazinDashboardMobile({
 
                   <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/8 pt-3">
                     <div className="flex min-w-0 flex-wrap gap-1.5">
-                      {settlement ? (
+                      {isExchange ? (
+                        <span className="text-xs text-white/80">{exchangeDifferenceLabel(difference, returnOnly)}</span>
+                      ) : settlement ? (
                         <span className="rounded-full border border-[#9bc8ff]/40 bg-[#3978b9]/16 px-2 py-1 text-[9px] text-[#d9ecff]">
                           Fizetési esemény
                         </span>
                       ) : (
                         <span className={`rounded-full border px-2 py-1 text-[9px] ${statusBadge(sale.status)}`}>{saleStatusLabel(sale.status)}</span>
                       )}
-                      {(() => {
+                      {!isExchange && (() => {
                         const method = String(
                           (sale as MobileSale & { paymentMethod?: string | null }).paymentMethod
                             || sale.settlementMethod
@@ -1933,7 +1950,9 @@ export default function AllInAdminMagazinDashboardMobile({
                       <span className="inline-flex min-h-9 shrink-0 items-center rounded-xl border border-[#9bc8ff]/30 bg-[#3978b9]/14 px-3 text-[10px] text-[#d9ecff]">
                         Készletmozgás: 0 db
                       </span>
-                    ) : sale.deletable !== false && sale.recordType !== "exchange" ? (
+                    ) : isExchange ? (
+                      <span className="shrink-0 text-sm font-medium tabular-nums text-[#bdf8f5]">{money(Math.abs(difference))}</span>
+                    ) : sale.deletable !== false ? (
                       <button
                         type="button"
                         onClick={() => setDeleteTarget({ sale })}
@@ -1941,12 +1960,16 @@ export default function AllInAdminMagazinDashboardMobile({
                       >
                         <Trash2 size={13} /> Törlés
                       </button>
-                    ) : (
-                      <span className="inline-flex min-h-9 shrink-0 items-center rounded-xl border border-[#9be9e5]/28 bg-[#2a8d8b]/14 px-3 text-[10px] text-[#d7fffd]">
-                        Csere: {money(sale.exchangeDifference ?? sale.total)}
-                      </span>
-                    )}
+                    ) : null}
                   </div>
+                  {expanded ? (
+                    <div className="mt-3" id={panelId} role="region" aria-label={returnOnly ? "Visszáru részletei" : "Csere részletei"}>
+                      <AllInExchangeDetails key={key} locationCode={storeCode} exchangeId={exchangeId} returnOnly={returnOnly}
+                        renderImage={(src, title) => <SaleImage src={src} alt={title} onOpen={() => {
+                          if (src) setImagePreview({ src, alt: title });
+                        }} />} />
+                    </div>
+                  ) : null}
                 </article>
                 );
               })}

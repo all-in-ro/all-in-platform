@@ -57,9 +57,7 @@ import {
 } from "lucide-react";
 import {
   apiAifAdminDeleteShopSaleLine,
-  apiAifShopSaleDetail,
   apiAifAdminCorrectedShopPaymentLines,
-  type AifShopSaleDetailResponse,
   apiAifShopDailyAuditPdfUrl,
   apiAifDownloadShopDailyAuditExcel,
   apiAifAdminShopOverview,
@@ -78,6 +76,7 @@ import {
 } from "../lib/aif/api";
 import AllInAdminShopWorkflows, { type AllInAdminShopWorkflowMode } from "./AllInAdminShopWorkflows";
 import AllInAdminShiftRepair from "./AllInAdminShiftRepair";
+import { AllInExchangeBadge, AllInExchangeDetails, AllInReturnBadge, AllInTransactionToggle } from "../components/AllInShopTransactions";
 import AllInSettlementAttribution, { SettlementActors } from "../components/AllInSettlementAttribution";
 
 
@@ -930,86 +929,6 @@ function HungarianDatePicker({
   );
 }
 
-
-function AdminExchangeDetails({ locationCode, exchangeId }: { locationCode: string; exchangeId: string }) {
-  const [detail, setDetail] = useState<AifShopSaleDetailResponse | null>(null);
-  const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
-  useEffect(() => {
-    let active = true;
-    setDetail(null);
-    setError("");
-    apiAifShopSaleDetail({ location: locationCode, id: exchangeId, recordType: "exchange" })
-      .then(result => {
-        if (!active) return;
-        if (!result.exchange) throw new Error("A csere részletei nem érhetők el.");
-        setDetail(result);
-      })
-      .catch(caught => { if (active) setError(caught instanceof Error ? caught.message : "A csere részletei nem tölthetők be."); });
-    return () => { active = false; };
-  }, [locationCode, exchangeId, retry]);
-
-  if (error) return <div role="alert" className="rounded-xl bg-rose-500/10 p-3 text-sm text-rose-100">
-    {error} <button type="button" className="ml-3 rounded-lg border border-white/15 px-3 py-1 text-white" onClick={() => setRetry(value => value + 1)}>Újrapróbálás</button>
-  </div>;
-  if (!detail?.exchange) return <p role="status" className="p-3 text-sm text-white/60">Csere részleteinek betöltése…</p>;
-  const exchange = detail.exchange;
-  const returned = detail.returnedLines || (detail.returnedLine ? [{ ...detail.returnedLine, quantity: exchange.returnedQty, lineTotal: exchange.returnCredit }] : []);
-  const difference = numberValue(exchange.difference);
-  const productList = (title: string, lines: typeof detail.lines) => (
-    <section className="min-w-0 rounded-2xl border border-white/10 bg-black/10 p-3">
-      <h4 className="mb-2 flex items-center gap-2 text-sm text-[#bdf8f5]"><ArrowRightLeft size={15} />{title}</h4>
-      {lines.length ? lines.map((line, index) => (
-        <div key={`${line.id}-${index}`} className="flex gap-3 border-t border-white/[0.08] py-3 first:border-t-0">
-          <ProductThumb src={line.imageUrl} alt={line.productTitle || "Termék"} />
-          <div className="min-w-0 flex-1">
-            <p className="break-words text-sm text-white">{line.productTitle || "Ismeretlen termék"}</p>
-            <p className="mt-1 text-xs text-white/55">{[line.colorName, line.size, line.barcode || line.productCode].filter(Boolean).join(" • ")}</p>
-            <div className="mt-2 flex flex-wrap justify-between gap-2 text-xs text-white/70">
-              <span>{line.quantity} db × {money(line.unitPrice)}</span>
-              <span className="text-sm tabular-nums text-white">{money(line.lineTotal)}</span>
-            </div>
-            {numberValue(line.listPrice) > numberValue(line.unitPrice) + 0.005 ? <p className="mt-2 flex flex-wrap items-center gap-2 text-xs text-white/85">
-              <span>Listaár {money(line.listPrice)} / db</span>
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#93efe8]/70 bg-[#108D8B] px-2 py-1 font-semibold text-white">
-                Kedvezmény <span className="rounded bg-white px-1.5 text-sm font-bold tabular-nums text-[#075957]">
-                  {(numberValue(line.discountPercent) || (1 - numberValue(line.unitPrice) / numberValue(line.listPrice)) * 100).toLocaleString("ro-RO", { maximumFractionDigits: 2 })}%
-                </span>
-                {money(numberValue(line.listPrice) * numberValue(line.quantity) - numberValue(line.lineTotal))}
-              </span>
-            </p> : null}
-          </div>
-        </div>
-      )) : <p className="py-2 text-xs text-white/50">Nincs megjeleníthető terméksor.</p>}
-    </section>
-  );
-  return <div className="space-y-3 rounded-2xl border border-[#8ee6e2]/15 bg-[#243245] p-3 sm:p-4">
-    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white/55">
-      <span>{detail.saleNumber} · {dateTime(detail.soldAt)}</span>
-      {detail.actor ? <span>Rögzítette: {detail.actor}</span> : null}
-    </div>
-    <div className="grid gap-3 xl:grid-cols-2">
-      {productList("Visszahozott termékek", returned)}
-      {productList("Elvitt termékek", detail.lines)}
-    </div>
-    <div className="grid gap-2 sm:grid-cols-3">
-      {[
-        ["Visszahozott érték", exchange.returnCredit],
-        ["Elvitt érték kedvezmény után", exchange.replacementTotal],
-        [difference > 0.005 ? "Különbözet · vevő ráfizetése" : difference < -0.005 ? "Különbözet · vevő javára" : detail.lines.length ? "Értékazonos csere" : "Pénzügyi különbözet", Math.abs(difference)],
-      ].map(([label, amount]) => <div key={String(label)} className="rounded-xl bg-white/[0.04] px-3 py-2">
-        <p className="text-[11px] text-white/55">{label}</p><p className="mt-1 text-lg tabular-nums text-white">{money(Number(amount))}</p>
-      </div>)}
-    </div>
-    {detail.lines.length > 0 && Math.abs(difference) < 0.005 && !numberValue(exchange.settlementAmount) &&
-      !numberValue(exchange.voucherRestored) ? <p className="text-sm font-medium text-[#95efe4]">Nincs pénzmozgás.</p> : null}
-    {numberValue(exchange.settlementAmount) > 0.005 ? <p className="text-xs text-[#bdf8f5]">
-      {exchange.settlementDirection === "out" ? "Visszafizetve a vevőnek" : "Vevőtől átvéve"}: {money(exchange.settlementAmount)} · {detail.paymentLabel}
-    </p> : null}
-    {numberValue(exchange.voucherRestored) > 0.005 ? <p className="text-xs text-[#bdf8f5]">Utalványra visszaírva: {money(exchange.voucherRestored)}</p> : null}
-    {detail.note ? <p className="text-xs text-white/55">{detail.note}</p> : null}
-  </div>;
-}
 
 function adminSaleDeleteMessage(error: any) {
   const code = String(error?.code || "");
@@ -3380,7 +3299,11 @@ export default function AllInAdminMagazinDashboard({
                       }`}
                     >
                       <td className="w-[54px] min-w-[54px] px-2 py-3 text-center align-middle">
-                        {rowNumber !== null ? (
+                        {returnOnly ? (
+                          <AllInReturnBadge />
+                        ) : isExchange ? (
+                          <AllInExchangeBadge rowNumber={rowNumber} />
+                        ) : rowNumber !== null ? (
                           <span
                             className="inline-flex h-8 min-w-8 items-center justify-center rounded-xl border border-[#7bd7d4]/28 bg-[#2a8d8b]/14 px-2 text-[12px] font-medium tabular-nums text-[#d7fffd]"
                             title={`${rowNumber}. eladott terméksor`}
@@ -3388,8 +3311,6 @@ export default function AllInAdminMagazinDashboard({
                           >
                             {rowNumber}
                           </span>
-                        ) : returnOnly ? (
-                          <span className="inline-flex h-8 min-w-8 items-center justify-center rounded-xl border border-amber-200/25 bg-amber-400/10 px-2 text-[9px] text-amber-100" title="Visszáru, nem új termékeladás">VÁ</span>
                         ) : (
                           <span
                             className="inline-flex h-8 min-w-8 items-center justify-center rounded-xl border border-[#9bc8ff]/30 bg-[#3978b9]/14 px-2 text-[9px] text-[#d9ecff]"
@@ -3468,11 +3389,8 @@ export default function AllInAdminMagazinDashboard({
                       </td>
                       <td className="min-w-[130px] px-2 py-3 text-center align-middle">
                         {isExchange ? (
-                          <button type="button" aria-expanded={exchangeExpanded} aria-controls={exchangeRegionId}
-                            onClick={() => setExpandedExchangeKey(exchangeExpanded ? null : exchangeKey)}
-                            className="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg border border-[#8ee6e2]/20 bg-[#2a8d8b]/20 px-2.5 text-xs text-[#cffffd] transition hover:bg-[#2a8d8b]/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#8ee6e2]">
-                            <ArrowRightLeft size={13} />{returnOnly ? "Visszáru" : "Csere"}<ChevronDown size={13} className={exchangeExpanded ? "rotate-180" : ""} />
-                          </button>
+                          <AllInTransactionToggle returnOnly={returnOnly} expanded={exchangeExpanded} panelId={exchangeRegionId}
+                            onToggle={() => setExpandedExchangeKey(exchangeExpanded ? null : exchangeKey)} />
                         ) : settlement ? (
                           <button type="button" aria-expanded={settlementExpanded} aria-controls={settlementRegionId}
                             onClick={() => setExpandedSettlementKey(settlementExpanded ? null : settlementKey)}
@@ -3592,8 +3510,9 @@ export default function AllInAdminMagazinDashboard({
                     {isExchange && exchangeExpanded ? (
                       <tr className="border-t border-[#8ee6e2]/10 bg-[#293548]">
                         <td colSpan={10} className="p-3">
-                          <div id={exchangeRegionId} role="region" aria-label="Csere részletei">
-                            <AdminExchangeDetails key={exchangeKey} locationCode={locationCode} exchangeId={exchangeId} />
+                          <div id={exchangeRegionId} role="region" aria-label={returnOnly ? "Visszáru részletei" : "Csere részletei"}>
+                            <AllInExchangeDetails key={exchangeKey} locationCode={locationCode} exchangeId={exchangeId} returnOnly={returnOnly}
+                              renderImage={(src, title) => <ProductThumb src={src} alt={title} />} />
                           </div>
                         </td>
                       </tr>
