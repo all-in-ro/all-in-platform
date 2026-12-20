@@ -3795,7 +3795,25 @@ export function apiAifSettlementAttribution(input: { location: string; from: str
   return fetchAifJSON<AifSettlementAttributionResponse>(`/shop-operations/settlement-attribution?${q.toString()}`, { cache:"no-store", signal:input.signal });
 }
 
-export type AifShopDailyProductItem = {
+// Shared by the daily receipt and its product rows. Values refer to the whole
+// document, even when an exchange has multiple outgoing product rows.
+type AifDailyExchangeInfo = {
+  exchangeReturnOnly?: boolean;
+  returnedQty?: number;
+  returnedLineCount?: number;
+  replacementLineCount?: number;
+  returnCredit?: number;
+  replacementTotal?: number;
+  exchangeDifference?: number;
+  settlementDirection?: string | null;
+  settlementMethod?: string | null;
+  settlementAmount?: number;
+  voucherRestored?: number;
+  creditReturn?: boolean;
+};
+
+export type AifShopDailyProductItem = AifDailyExchangeInfo & {
+  barcode?: string | null;
   cashCardPayment?: AifCashCardPayment | null;
   settlementOriginalActor?: string | null;
   settlementReceiptActor?: string | null;
@@ -3839,7 +3857,6 @@ export type AifShopDailyProductItem = {
   discountTotal: number;
   transactions: number;
   paymentLabel?: string | null;
-  settlementAmount?: number;
   settlementPartial?: boolean;
   returnedLaterQty?: number;
   returnedLaterAt?: string | null;
@@ -3982,11 +3999,12 @@ export type AifShopSaleDetailResponse = {
     settlementMethod?: string | null;
     settlementAmount: number;
     voucherRestored?: number;
+    creditReturn?: boolean;
   } | null;
   location: { id: string; code: string; name: string };
 };
 
-export type AifShopDailySaleItem = {
+export type AifShopDailySaleItem = AifDailyExchangeInfo & {
   cashCardPayment?: AifCashCardPayment | null;
   /** Credit-origin rows never become original-day cash sales after settlement. */
   dailyCategory?: "credit" | "sale" | "settlement" | "exchange";
@@ -5582,6 +5600,7 @@ export type AifAdminShopRecentSale = {
   recordType?: "sale" | "exchange" | string;
   deletable?: boolean;
   exchangeId?: string | null;
+  exchangeReturnOnly?: boolean;
   exchangeNumber?: string | null;
   returnCredit?: number;
   replacementTotal?: number;
