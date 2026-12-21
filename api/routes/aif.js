@@ -3477,6 +3477,9 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     }
     const known=Object.entries(AIF_EXACT_IMPORT_TYPE_GROUPS).find(([k,aliases])=>[k,...aliases].some(v=>normCode(v)===sourceKey));
     const keys=new Set([source,...(known?.[1]||[])].map(normCode).filter(Boolean));
+    // Keep an explicit thermal top as the product type. The broader category alone
+    // never implies a top, and a direct match in the active catalog still wins.
+    if (sourceKey === normCode("Bluză termică")) keys.add(normCode("Lenjerie de corp"));
     const values=c=>[c.id,c.code,c.name_ro,c.name_hu,...(Array.isArray(c.aliases)?c.aliases:[])];
     const preferred=known?.[1]?.[0];
     const preferredSub=preferred && preferred.includes('_') ? aifExactImportCategory(subs,preferred):null;
@@ -5535,7 +5538,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       : cleanModelLifecycleStatus(safeNormalized.modelStatus || safeNormalized.model_status || updateStatus, "active");
 
     const existing = await client.query(
-      `SELECT id,brand_id,title_ro FROM aif_product_models WHERE model_code=$1 LIMIT 1 FOR UPDATE`,
+      `SELECT id,brand_id,title_ro,category_id,subcategory_id,product_type
+         FROM aif_product_models WHERE model_code=$1 LIMIT 1 FOR UPDATE`,
       [modelCode]
     );
 
@@ -5544,6 +5548,15 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
       if(brandId && existing.rows[0].brand_id && String(existing.rows[0].brand_id)!==String(brandId)) throw aifReceiptIdentityError('A célmodell másik márkához tartozik.','receipt_product_code_conflict',safeNormalized.barcode);
       if(aifIsFundango(safeNormalized) || (receiptNames && text(safeNormalized.titleRo) && normCode(existing.rows[0].title_ro)!==normCode(safeNormalized.titleRo))) await aifAssertReceiptModelFamily(client,id,safeNormalized,brandId);
       if (receiptNames) await rememberAifReceiptModelNames(client, id, safeNormalized.titleRo);
+      // Re-read the classification on the locked target, even for a newly received size.
+      // Only fill gaps when the input agrees with the fields already set. A different
+      // supplier classification must neither mix two category trees nor block stock.
+      const saved = existing.rows[0];
+      const canFillClassification = !preserveExistingClassification || (
+        (!saved.category_id || String(saved.category_id) === String(categoryId)) &&
+        (!saved.subcategory_id || String(saved.subcategory_id) === String(subcategoryId)) &&
+        (!text(saved.product_type) || normCode(saved.product_type) === normCode(safeNormalized.productType))
+      );
       await client.query(
         `UPDATE aif_product_models SET
            brand_id = COALESCE($2, brand_id),
@@ -5559,7 +5572,8 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
                   AND lower(btrim(COALESCE($7,''))) NOT IN ('unisex','kids') THEN $7
              ELSE gender
            END,
-           product_type = COALESCE($8, product_type),
+           product_type = CASE WHEN $14::boolean AND NULLIF(btrim(product_type),'') IS NOT NULL
+                               THEN product_type ELSE COALESCE($8, product_type) END,
            season = CASE WHEN $15::boolean THEN $9 ELSE season END,
            material = COALESCE($10, material),
            shopify_title = COALESCE(NULLIF(btrim($11),''), shopify_title),
@@ -5573,17 +5587,17 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
         [
           id,
           brandId,
-          categoryId,
+          canFillClassification ? categoryId : null,
           safeNormalized.titleRo,
           safeNormalized.titleHu,
           safeNormalized.descriptionRo,
           safeNormalized.gender,
-          safeNormalized.productType,
+          canFillClassification ? safeNormalized.productType : null,
           safeNormalized.season,
           safeNormalized.material,
           safeNormalized.titleRo,
           modelUpdateStatus,
-          subcategoryId,
+          canFillClassification ? subcategoryId : null,
           Boolean(preserveExistingClassification),
           Boolean(safeNormalized._seasonExplicit || safeNormalized.season),
         ]
@@ -11820,7 +11834,7 @@ export default function createAifRouter({ pool, requireAuthed, requireAdminOrSec
     const refreshColor=aifLegacyReceiptMayRefreshColor(owner,normalized);
 
     // upsertModel gives us the same canonical model that a brand-new/current import row would use.
-    // It also refreshes the model name/description/category/product type with the current import data.
+    // Refresh names and descriptions while preserving the target's warehouse classification.
     const targetModelId = await upsertModel(client, {
       supplierCode,
       normalized,
