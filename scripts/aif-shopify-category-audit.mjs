@@ -83,11 +83,33 @@ function group(rows,key) {
   return groups;
 }
 
+// Összevonás után a régi termékeken megmaradhat az SKU. Az archív sorok
+// csak az SKU egyediségének ellenőrzésénél kaphatnak kivételt.
+function archiveCounts(rows, bySku) {
+  const products=new Set(rows.map(r=>r.shopify_product_id));
+  const variants=new Set(rows.map(r=>r.shopify_variant_id));
+  const inventory=new Set(rows.map(r=>r.shopify_inventory_item_id));
+  const counts=new Map();
+  for (const [sku,items] of bySku) {
+    if (!sku?.trim() || items.length<2) continue;
+    const active=items.filter(v=>v.product.status==="ACTIVE");
+    if (active.length!==1) continue;
+    const archived=items.filter(v=>v.product.status!=="ACTIVE");
+    if (archived.every(v=>v.product.status==="ARCHIVED" && v.inventoryQuantity===0 &&
+      v.inventoryItem?.id && !products.has(v.product.id) && !variants.has(v.id) &&
+      !inventory.has(v.inventoryItem.id))) {
+      counts.set(active[0].id,archived.length);
+    }
+  }
+  return counts;
+}
+
 function compare(rows, variants) {
   const local=group(rows,r=>r.shopify_product_id);
   const remote=group(variants,v=>v.product?.id);
   const byId=group(rows,r=>r.shopify_variant_id), bySku=group(variants,v=>v.sku);
-  const report=[], known=new Map();
+  const archiveByVariant=archiveCounts(rows,bySku);
+  const report=[], known=new Map(), archives=[];
   const localSku=group(rows,r=>r.sku);
   let matches=0, differences=0, uncertain=0, inactive=0;
   for (const id of new Set([...remote.keys(),...local.keys()])) {
@@ -101,12 +123,17 @@ function compare(rows, variants) {
       const links=byId.get(v.id), r=links?.[0];
       return links?.length===1 && r.shopify_product_id===id && r.model_id && r.brand_active &&
         r.variant_status==="active" && r.model_status==="active" && ["mapped","synced"].includes(r.sync_status) &&
-        v.sku?.trim() && bySku.get(v.sku).length===1 && r.sku===v.sku && localSku.get(r.sku).length===1 && r.barcode===v.sku &&
+        v.sku?.trim() && (bySku.get(v.sku).length===1 || archiveByVariant.has(v.id)) &&
+        r.sku===v.sku && localSku.get(r.sku).length===1 && r.barcode===v.sku &&
         (!v.barcode || v.barcode===v.sku) && v.inventoryItem?.id && v.inventoryItem.id===r.shopify_inventory_item_id;
     };
     let issue=!p ? "A párosítás Shopify-terméke hiányzik" : !rs.length ? "Nincs AllIn-párosítás" :
       new Set(rs.map(r=>r.model_id)).size!==1 ? "Több AllIn-modell" :
       rs.length!==vs.length || !vs.every(pairOK) ? "Hiányos, eltérő vagy inaktív párosítás" : "";
+    if (!issue) {
+      const count=vs.reduce((n,v)=>n+(archiveByVariant.get(v.id) ?? 0),0);
+      if (count) archives.push({termék:p.handle,archív:count});
+    }
     const expected=issue ? {} : classify(rs[0]);
     issue ||= expected.issue || (!expected.path || !expected.type ? "Hiányos AllIn-besorolás" : "");
     const path=p?.category?.fullName ?? "", type=p?.productType ?? "";
@@ -121,9 +148,10 @@ function compare(rows, variants) {
     }
     if (issue || mismatch.length || id===akira || args.includes("--all")) {
       const line=[model || "–",p?.handle || id || "–",issue || mismatch.join(" + ") || "Egyezik"].join(" · ");
-      const detail=issue ? (rs.length ? "\n  AllIn     " +
-        [rs[0].category_name_ro,rs[0].subcategory_name_ro,rs[0].product_type].filter(Boolean).join(" / ") : "") : "\n  Shopify   "+(type || "–")+" · "+(path || "–")+
-        (mismatch.length ? "\n  AllIn     "+expected.type+" · "+expected.path : "");
+      let detail=p ? "\n  Shopify   "+(type || "–")+" · "+(path || "–") : "";
+      if (issue && rs.length) detail+="\n  AllIn     "+
+        [rs[0].category_name_ro,rs[0].subcategory_name_ro,rs[0].product_type].filter(Boolean).join(" / ");
+      if (mismatch.length) detail+="\n  AllIn     "+expected.type+" · "+expected.path;
       report.push({rank:id===akira?0:mismatch.length?1:issue?2:3,line:line+detail});
     }
   }
@@ -131,6 +159,8 @@ function compare(rows, variants) {
   for (const r of visible) console.log(r.line);
   if (visible.length<report.length) console.log("További",report.length-visible.length,"tétel. A teljes listához használd a --all kapcsolót.");
   console.table([{egyezik:matches, eltér:differences, bizonytalan:uncertain, inaktív_Shopify_kihagyva:inactive}]);
+  console.log("Külön kezelt archív SKU-sorok",archives.reduce((n,r)=>n+r.archív,0),"· érintett aktív termékek",archives.length);
+  if (archives.length && args.includes("--all")) console.table(archives);
   if (differences) console.log("Az eltérés vizsgálandó. A szűkebb Shopify-kategória is lehet helyes.");
   return {issues:differences+uncertain, known};
 }
@@ -234,7 +264,7 @@ async function main() {
   stage="AllIn-párosítások";
   const rows=await localRows();
   stage="Shopify-termékek";
-  const variants=await pages("productVariants",`sku barcode inventoryItem{id}
+  const variants=await pages("productVariants",`sku barcode inventoryQuantity inventoryItem{id}
     product{id handle status productType category{fullName}}`,100);
   check(variants.some(v=>v.product?.status==="ACTIVE") && variants.every(v=>v.product?.id && v.product.status &&
     typeof v.product.productType==="string" && (v.product.category===null || v.product.category?.fullName)),
