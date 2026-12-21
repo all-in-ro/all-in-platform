@@ -1,3 +1,4 @@
+import { resolveAifShopifyClassification } from "./aifShopifyClassification.js";
 import { randomUUID } from "node:crypto";
 import { colorIdentityKey, preferredColorLabel, canonicalShopifyColorLabel } from "./aifShopifyColorNames.js";
 import { masterColorJoin, trustedColorName } from "./aifShopifyColorSource.js";
@@ -274,169 +275,25 @@ function shopifyAgeGroup(value) {
     : "adult";
 }
 
-function audienceSignalText(row) {
-  if (!row || typeof row !== "object") return normalizeKey(row);
-  return normalizeKey([
-    row?.gender,
-    row?.brand_name,
-    row?.brand,
-    row?.brand_code,
-    row?.shopify_title,
-    row?.title_ro,
-    row?.title_hu,
-    row?.title,
-    row?.model_code,
-    row?.productCode,
-    row?.product_code,
-    row?.supplier_product_code,
-    row?.supplier_variant_code,
-    row?.internal_sku,
-    row?.category_name_ro,
-    row?.category_name_hu,
-    row?.category_code,
-    row?.subcategory_name_ro,
-    row?.subcategory_name_hu,
-    row?.subcategory_code,
-    row?.product_type,
-  ].filter(Boolean).join(" "))
-    .replace(/[^a-z0-9]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+// These are the AllIn gender families. Unsupported custom codes require a
+// decision in AllIn instead of falling back to adult/unisex from a title.
+const audienceKeys = new Map();
+for (const [family, aliases] of [
+  ["men", "men man male masculin barbati barbat ferfi"],
+  ["women", "women woman female feminin femei femeie dama noi no"],
+  ["boys", "boys boy baieti baiat fiuk fiu kisfiu gyerek_fiu copii_baieti"],
+  ["girls", "girls girl fete fata lany lanyok kislany gyerek_lany copii_fete"],
+  ["kids", "kids kid copii copil gyerek junior youth children child"],
+  ["unisex", "unisex universal mixt mixed"],
+]) for (const alias of aliases.split(" ")) audienceKeys.set(alias, family);
 
-function brandSpecificAudienceProfile(row) {
-  if (!row || typeof row !== "object") return { ageGroup: "", gender: "" };
-
-  const brand = normalizeKey(row?.brand_name || row?.brand || row?.brand_code);
-  const sources = [
-    row?.shopify_title,
-    row?.title_ro,
-    row?.title_hu,
-    row?.title,
-    row?.model_code,
-    row?.productCode,
-    row?.product_code,
-    row?.supplier_product_code,
-    row?.supplier_variant_code,
-    row?.internal_sku,
-  ].map((value) => normalizeKey(value)).filter(Boolean);
-  const codeText = sources.join(" ")
-    .replace(/[^a-z0-9]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const padded = ` ${codeText} `;
-
-  // Under Armour naming is highly regular in the legacy catalog:
-  // UA M = men, UA W = women, UA B = boys, UA G = girls, UA Y = youth.
-  // These short prefixes are much stronger than an empty / wrong legacy gender field.
-  if (brand.includes("under armour") || padded.includes(" ua ")) {
-    if (/\bua\s+b\b/.test(codeText)) return { ageGroup: "kids", gender: "male" };
-    if (/\bua\s+g\b/.test(codeText)) return { ageGroup: "kids", gender: "female" };
-    if (/\bua\s+y\b/.test(codeText)) return { ageGroup: "kids", gender: "unisex" };
-    if (/\bua\s+w\b/.test(codeText)) return { ageGroup: "adult", gender: "female" };
-    if (/\bua\s+m\b/.test(codeText)) return { ageGroup: "adult", gender: "male" };
-  }
-
-  // 4F product codes need two layers of interpretation.
-  // 4FJ... is the junior line, while M/F/U in the model suffix indicates
-  // boy / girl / unisex inside that junior line. This junior marker MUST win
-  // before the generic adult M/F/U rule, otherwise codes such as
-  // 4FJ...M520 are incorrectly classified as adult men.
-  if (brand === "4f" || brand.startsWith("4f ")) {
-    const junior4f = sources.some((source) => /(?:^|[^a-z0-9])4fj/i.test(source) || /^4fj/i.test(source));
-
-    let modelToken = "";
-    for (const source of sources) {
-      const match = source.match(/(?:^|[^a-z0-9])([mfu])\s*0*\d{2,4}(?:[^a-z0-9]|$)/i);
-      if (!match) continue;
-      modelToken = normalizeKey(match[1]);
-      break;
-    }
-
-    if (junior4f) {
-      if (modelToken === "f") return { ageGroup: "kids", gender: "female" };
-      if (modelToken === "m") return { ageGroup: "kids", gender: "male" };
-      return { ageGroup: "kids", gender: "unisex" };
-    }
-
-    // Adult 4F legacy model names use M/F/U directly before the model number.
-    // Only apply this rule to 4F so a random letter+number in another brand cannot
-    // silently change the audience.
-    if (modelToken === "f") return { ageGroup: "adult", gender: "female" };
-    if (modelToken === "m") return { ageGroup: "adult", gender: "male" };
-    if (modelToken === "u") return { ageGroup: "adult", gender: "unisex" };
-
-    for (const source of sources) {
-      const juniorToken = source.match(/(?:^|[^a-z0-9])j\s*0*\d{2,4}(?:[^a-z0-9]|$)/i);
-      if (juniorToken) return { ageGroup: "kids", gender: "unisex" };
-    }
-  }
-
-  return { ageGroup: "", gender: "" };
-}
-
-function hasAudienceToken(haystack, tokens) {
-  const padded = ` ${text(haystack)} `;
-  return (tokens || []).some((token) => padded.includes(` ${normalizeKey(token)} `));
-}
-
-function shopifyAudienceProfile(value) {
-  if (!value || typeof value !== "object") {
-    const ageGroup = shopifyAgeGroup(value);
-    const gender = shopifyGender(value);
-    return {
-      ageGroup,
-      gender,
-      audience: ageGroup === "kids"
-        ? "Copii"
-        : gender === "female"
-          ? "Femei"
-          : gender === "male"
-            ? "Bărbați"
-            : "Unisex",
-    };
-  }
-
-  const haystack = audienceSignalText(value);
-  const rawGender = text(value?.gender);
-  const rawGenderNormalized = shopifyGender(rawGender);
-  const brandProfile = brandSpecificAudienceProfile(value);
-
-  const explicitChildSignal = hasAudienceToken(haystack, [
-    "copii", "copil", "copila", "copilasi", "junior", "kids", "kid", "children", "child",
-    "boys", "boy", "girls", "girl", "baieti", "baiat", "fete", "fata",
-    "gyerek", "gyermek", "fiuk", "fiu", "lanyok", "lany", "youth",
-  ]);
-
-  const femaleSignal = hasAudienceToken(haystack, [
-    "women", "woman", "female", "femei", "femeie", "feminin", "dama", "doamne",
-    "lady", "ladies", "noi", "no", "girls", "girl", "fete", "fata", "lany", "lanyok",
-  ]);
-
-  const maleSignal = hasAudienceToken(haystack, [
-    "men", "man", "male", "barbati", "barbat", "masculin", "ferfi", "ferfiak",
-    "boys", "boy", "baieti", "baiat", "fiuk", "fiu",
-  ]);
-
-  // Human-readable title/category wording wins. If the legacy title is neutral,
-  // brand-specific model conventions are the next strongest signal; raw gender is last.
-  let gender = rawGenderNormalized;
-  if (femaleSignal && !maleSignal) gender = "female";
-  else if (maleSignal && !femaleSignal) gender = "male";
-  else if (brandProfile.gender) gender = brandProfile.gender;
-  else if (femaleSignal && maleSignal && rawGenderNormalized === "unisex") gender = "unisex";
-
-  const ageGroup = explicitChildSignal || shopifyAgeGroup(rawGender) === "kids" || brandProfile.ageGroup === "kids"
-    ? "kids"
-    : "adult";
-  const audience = ageGroup === "kids"
-    ? "Copii"
-    : gender === "female"
-      ? "Femei"
-      : gender === "male"
-        ? "Bărbați"
-        : "Unisex";
-
+function shopifyAudienceProfile(row) {
+  const family = audienceKeys.get(normalizeKey(row?.gender));
+  if (!family) return { gender:"", ageGroup:"", audience:"" };
+  const ageGroup = shopifyAgeGroup(family);
+  const gender = shopifyGender(family);
+  const audience = ageGroup === "kids" ? "Copii" :
+    gender === "female" ? "Femei" : gender === "male" ? "Bărbați" : "Unisex";
   return { ageGroup, gender, audience };
 }
 
@@ -486,234 +343,21 @@ function shopifyStyle(row) {
 }
 
 function productCategory(row) {
-  /*
-   * AIF_PRODUCT_TYPE_TAXONOMY_V1
-   *
-   * Saját AllIn product_type elsőbbséget élvez a legacy / supplier
-   * kategóriákkal és a termékcímben előforduló véletlen szavakkal szemben.
-   */
-  const productTypeKey = text(row.product_type)
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/\s+/g, " ")
-    .trim();
+  return resolveAifShopifyClassification(row).path;
+}
 
-  const productTitleKey = [
-    row.shopify_title,
-    row.title_ro,
-    row.title,
-  ]
-    .map(text)
-    .filter(Boolean)
-    .join(" ")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase();
-
-  if (productTypeKey === "tricouri") {
-    return "Apparel & Accessories > Clothing > Clothing Tops > T-Shirts";
+function exportClassification(row) {
+  const resolved = resolveAifShopifyClassification(row);
+  const profile = shopifyAudienceProfile(row);
+  let issue = resolved.issue;
+  if (!issue && !profile.audience) issue = "Hiányzó vagy ismeretlen AllIn-célcsoport.";
+  // The 4F junior code can veto an adult assignment but cannot reassign it.
+  if (!issue && profile.ageGroup === "adult" && normalizeKey(row.brand_name || row.brand_code) === "4f" &&
+      [row.model_code, row.supplier_product_code, row.internal_sku].some(code => /(?:^|[^a-z0-9])4fj/i.test(text(code)))) {
+    issue = "A 4F junior termékkódhoz felnőtt célcsoport tartozik. Ellenőrizd az AllIn-adatlapot.";
   }
-
-  if (productTypeKey === "pantaloni" || productTypeKey === "pantaloni softshell") {
-    return "Apparel & Accessories > Clothing > Pants";
-  }
-
-  if (productTypeKey === "pantaloni scurti") {
-    return "Apparel & Accessories > Clothing > Shorts";
-  }
-
-  if (productTypeKey === "colanti") {
-    return "Apparel & Accessories > Clothing > Pants > Leggings";
-  }
-
-  if (productTypeKey === "jachete") {
-    return "Apparel & Accessories > Clothing > Outerwear > Coats & Jackets";
-  }
-
-  if (productTypeKey === "bluza") {
-    return "Apparel & Accessories > Clothing > Clothing Tops";
-  }
-
-  if (productTypeKey === "sorturi de baie") {
-    return "Apparel & Accessories > Clothing > Swimwear > Swim Shorts";
-  }
-
-  if (productTypeKey === "papuci") {
-    return "Apparel & Accessories > Shoes > Slippers";
-  }
-
-  if (productTypeKey === "pantofi sport") {
-    return "Apparel & Accessories > Shoes";
-  }
-
-  if (productTypeKey === "caciula") {
-    return "Apparel & Accessories > Clothing Accessories > Hats > Beanies";
-  }
-
-  if (productTypeKey === "sepci") {
-    return "Apparel & Accessories > Clothing Accessories > Hats > Baseball Caps";
-  }
-
-  if (productTypeKey === "sosete") {
-    return "Apparel & Accessories > Clothing > Socks";
-  }
-
-  if (productTypeKey === "boxeri") {
-    return "Apparel & Accessories > Clothing > Men's Undergarments > Men's Underwear > Boxer Briefs";
-  }
-
-  if (productTypeKey === "genti") {
-    return "Apparel & Accessories > Handbags, Wallets & Cases";
-  }
-
-  if (productTypeKey === "bentita") {
-    return "Apparel & Accessories > Clothing Accessories";
-  }
-
-  if (productTypeKey === "hanorac") {
-    const hasHood =
-      /\bhoodie\b/.test(productTitleKey) ||
-      /\bgluga\b/.test(productTitleKey);
-
-    return hasHood
-      ? "Apparel & Accessories > Clothing > Clothing Tops > Hoodies"
-      : "Apparel & Accessories > Clothing > Clothing Tops > Sweatshirts";
-  }
-
-  if (productTypeKey === "veste") {
-    return "Apparel & Accessories > Clothing > Outerwear > Vests";
-  }
-
-  if (productTypeKey === "polar") {
-    const hasHood =
-      /\bhoodie\b/.test(productTitleKey) ||
-      /\bgluga\b/.test(productTitleKey);
-
-    return hasHood
-      ? "Apparel & Accessories > Clothing > Clothing Tops > Hoodies"
-      : "Apparel & Accessories > Clothing > Clothing Tops > Sweatshirts";
-  }
-
-  if (productTypeKey === "treninguri") {
-    return "Apparel & Accessories > Clothing > Activewear";
-  }
-
-  const structuredHaystack = normalizeKey([
-    row.category_name_ro,
-    row.category_name_hu,
-    row.category_code,
-    row.subcategory_name_ro,
-    row.subcategory_name_hu,
-    row.subcategory_code,
-    row.product_type,
-  ].filter(Boolean).join(" "));
-
-  // Softshell is a material used for trousers, vests and jackets alike.
-  // Only an actual jacket signal qualifies for the outerwear fallback.
-  const titleHaystack = normalizeKey([
-    row.shopify_title,
-    row.title_ro,
-    row.title,
-  ].filter(Boolean).join(" "));
-
-  const structuredOuterwear =
-    /jacket|jacheta|jachete|geaca|geci|dzseki|kab[aá]t|palton|outerwear|puffer|parka/.test(structuredHaystack) ||
-    (
-      /(^|\s)(vest|vesta|veste)(\s|$)/.test(structuredHaystack) &&
-      /jacket|down|puffer|parka/.test(titleHaystack)
-    );
-
-  if (structuredOuterwear) {
-    return "Apparel & Accessories > Clothing > Outerwear > Coats & Jackets";
-  }
-
-  // Strong structured T-Shirt classification must win over an incorrectly
-  // inherited Dress category from legacy / supplier catalog data.
-  const structuredTshirt =
-    /\bt-?shirt\b|\btricou(?:ri)?\b/.test(structuredHaystack);
-
-  if (structuredTshirt) {
-    return "Apparel & Accessories > Clothing > Clothing Tops > T-Shirts";
-  }
-
-  // Explicit Dress classification wins over incidental title words,
-  // unless our own structured product data already identified a T-Shirt.
-  // "Ruházat" is the entire clothing department, not a dress ("ruha").
-  const dress = /dress|ruha(?!zat)|rochie/;
-  if (dress.test(structuredHaystack)) {
-    return "Apparel & Accessories > Clothing > Dresses";
-  }
-  if (/sock|zokni|soset|șoset/.test(structuredHaystack)) {
-    return "Apparel & Accessories > Clothing > Socks";
-  }
-  if (/boxer|boxeri|boxer brief|boxer-brief|alsonadrag|alsónadrág|chiloti|chiloți/.test(structuredHaystack)) {
-    return "Apparel & Accessories > Clothing > Men's Undergarments > Men's Underwear > Boxer Briefs";
-  }
-
-  const haystack = normalizeKey([
-    row.shopify_title,
-    row.title_ro,
-    row.title,
-    structuredHaystack,
-  ].filter(Boolean).join(" "));
-
-  // Papuci / Slapi / Flipflop / Slides
-  // Az általános Shoes szabály előtt kell eldönteni.
-  if (/papuc|slapi|flip[\s_-]?flop|slides?/.test(haystack)) {
-    return "Apparel & Accessories > Shoes > Slippers";
-  }
-
-  if (/shoe|shoes|cip[oő]|pantof|incalt|incălț|sneaker|sportcip/.test(haystack)) {
-    return "Apparel & Accessories > Shoes";
-  }
-  if (/jacket|jacheta|jachete|dzseki|kab[aá]t|geaca|geci|palton|outerwear|puffer|parka/.test(haystack)) {
-    return "Apparel & Accessories > Clothing > Outerwear > Coats & Jackets";
-  }
-  if (/\bt-?shirt\b|p[oó]l[oó]|\btricou(?:ri)?\b/.test(haystack)) {
-    return "Apparel & Accessories > Clothing > Clothing Tops > T-Shirts";
-  }
-  if (/shirt|bluz|top|fels[oő]|camasa|cămaș/.test(haystack)) {
-    return "Apparel & Accessories > Clothing > Clothing Tops";
-  }
-  if (/short|pantaloni[ _-]?scurti|r[oö]vidnadr[aá]g/.test(haystack)) {
-    return "Apparel & Accessories > Clothing > Shorts";
-  }
-  if (/pants|trouser|nadr[aá]g|pantalon/.test(haystack)) {
-    return "Apparel & Accessories > Clothing > Pants";
-  }
-  if (dress.test(haystack)) {
-    return "Apparel & Accessories > Clothing > Dresses";
-  }
-  if (/skirt|szoknya|fusta|fustă/.test(haystack)) {
-    return "Apparel & Accessories > Clothing > Skirts";
-  }
-  if (/sock|zokni|soset|șoset/.test(haystack)) {
-    // Shopify 2026 taxonomy: the old "Underwear & Socks > Socks" path is archived.
-    return "Apparel & Accessories > Clothing > Socks";
-  }
-  if (/boxer|boxeri|boxer brief|boxer-brief|alsonadrag|alsónadrág|chiloti|chiloți/.test(haystack)) {
-    return "Apparel & Accessories > Clothing > Men's Undergarments > Men's Underwear > Boxer Briefs";
-  }
-  if (/baseball[ _-]?cap|sapca|șapcă|sepci|blitzing/.test(haystack)) {
-    return "Apparel & Accessories > Clothing Accessories > Hats > Baseball Caps";
-  }
-  if (/beanie|caciul|căciul/.test(haystack)) {
-    return "Apparel & Accessories > Clothing Accessories > Hats > Beanies";
-  }
-  if (/cap|hat|sapka|kalap/.test(haystack)) {
-    return "Apparel & Accessories > Clothing Accessories > Hats";
-  }
-  if (/bag|taska|t[aá]ska|geant|rucsac/.test(haystack)) {
-    return "Apparel & Accessories > Handbags, Wallets & Cases";
-  }
-  if (/accessor|kieg[eé]sz[ií]t/.test(haystack)) {
-    return "Apparel & Accessories > Clothing Accessories";
-  }
-  if (/clothing|ruhazat|ruh[aá]zat|imbracaminte|îmbrăcăminte/.test(haystack)) {
-    return "Apparel & Accessories > Clothing";
-  }
-  return "";
+  const signature = JSON.stringify([resolved.type, resolved.path, profile.ageGroup, profile.gender, profile.audience]);
+  return { ...resolved, issue, profile, signature };
 }
 
 function descriptionHtml(row) {
@@ -731,18 +375,6 @@ function descriptionHtml(row) {
 
 
 function derivedCatalogTags(row) {
-  /*
-   * AIF_DERIVED_CATALOG_TAGS_V2
-   *
-   * Fontos:
-   * row.product_type a nyers AllIn / supplier típus.
-   * Pl. GEACA, GEACA SOFTSHELL, Training, BOXER,
-   * RUCSAC, BORSETA.
-   *
-   * A storefront fő terméktípus elsődleges forrása ezért
-   * subcategory_name_ro, ugyanúgy, ahogy az export többi
-   * részében is.
-   */
 
   const normalize = (value) =>
     text(value)
@@ -752,11 +384,8 @@ function derivedCatalogTags(row) {
       .replace(/\s+/g, " ")
       .trim();
 
-  const catalogTypeKey =
-    normalize(
-      row?.subcategory_name_ro ||
-      row?.product_type
-    );
+  const classification = resolveAifShopifyClassification(row);
+  const catalogTypeKey = normalize(classification.type);
 
   const rawTypeKey =
     normalize(
@@ -782,7 +411,8 @@ function derivedCatalogTags(row) {
   if (
     catalogTypeKey === "jachete" &&
     (
-      rawTypeKey.includes("softshell") ||
+      /\bsoftshell\b/.test(rawTypeKey) ||
+      /\bsoftshell\b/.test(normalize(row.subcategory_name_ro)) ||
       /\bsoftshell\b/.test(titleKey)
     )
   ) {
@@ -831,7 +461,8 @@ function derivedCatalogTags(row) {
     catalogTypeKey === "pantaloni" &&
     (
       rawTypeKey === "training" ||
-      /trening/.test(titleKey) ||
+      /\btrening\b/.test(normalize(row.subcategory_name_ro)) ||
+      /\btrening\b/.test(titleKey) ||
       /\bjogger/.test(titleKey) ||
       /sweatpant/.test(titleKey) ||
       /track pant/.test(titleKey)
@@ -867,33 +498,9 @@ function derivedCatalogTags(row) {
     );
   }
 
-  /*
-   * GENȚI
-   */
-
-  if (catalogTypeKey === "genti") {
-    if (
-      rawTypeKey === "rucsac" ||
-      /rucsac|backpack|sackpack/.test(
-        titleKey
-      )
-    ) {
-      tags.push(
-        "rucsacuri"
-      );
-    }
-
-    if (
-      rawTypeKey === "borseta" ||
-      /borset|crossbody|xbody|waist bag|bum bag/.test(
-        titleKey
-      )
-    ) {
-      tags.push(
-        "borsete"
-      );
-    }
-  }
+  // Keep the subcollection tags tied to the same decision as the taxonomy.
+  if (classification.path === "Luggage & Bags > Backpacks") tags.push("rucsacuri");
+  if (classification.path === "Luggage & Bags > Fanny Packs") tags.push("borsete");
 
   return unique(tags);
 }
@@ -926,6 +533,7 @@ function buildTags(row) {
     row.brand_name,
     row.category_name_ro,
     row.subcategory_name_ro,
+    resolveAifShopifyClassification(row).type,
     row.product_type,
     row.season,
     resolvedRowColorName(row),
@@ -1619,6 +1227,9 @@ async function prepareExport(client, options = {}) {
     };
   });
 
+  // A single bad or unidentified size must hold back the whole group.
+  items = await assignVerifiedShopifyCategories(items);
+
   // Never create an incomplete Shopify product with only the valid sizes.
   // This applies to product_code too, not just model_colors.
   {
@@ -1641,9 +1252,7 @@ async function prepareExport(client, options = {}) {
     });
   }
 
-  // A termékkategóriát a Shopify élő taxonómiája validálja még export előtt.
-  // A CSV kizárólag bizonyított, rövid Taxonomy UID-t tartalmazhat.
-  items = await assignVerifiedShopifyCategories(items);
+
   const validItems = items.filter((item) => item.export_state === "valid");
   const invalidItems = items.filter((item) => item.export_state === "invalid");
   const skippedItems = items.filter((item) => item.export_state === "skipped_mapped");
@@ -1711,37 +1320,40 @@ async function verifiedShopifyCategoryUid(path) {
   const uid = gid.startsWith("gid://shopify/TaxonomyCategory/")
     ? gid.slice("gid://shopify/TaxonomyCategory/".length) : "";
   const exact = isUid ? uid === value : normalizedCategoryPath(resolved?.fullName) === key;
-  const safeUid = exact && !resolved?.isArchived && /^[a-z]{1,4}-\d+(?:-\d+)*$/i.test(uid)
+  const safeUid = exact && resolved?.isArchived === false && /^[a-z]{1,4}-\d+(?:-\d+)*$/i.test(uid)
     ? uid : "";
-  verifiedCategoryUidCache.set(key, { uid: safeUid, expires: Date.now() + 15 * 60 * 1000 });
+  if (safeUid) verifiedCategoryUidCache.set(key, { uid: safeUid, expires: Date.now() + 15 * 60 * 1000 });
   return safeUid;
 }
 
 async function assignVerifiedShopifyCategories(rows) {
-  const paths = unique(rows
-    .filter((item) => item.export_state === "valid")
-    .map((item) => productCategory(item))
-    .filter(Boolean));
+  const identified = new Map(), signatures = new Map();
+  for (const item of rows) {
+    if (item.export_state !== "valid") continue;
+    const c = exportClassification(item);
+    identified.set(item, c);
+    const group = signatures.get(item.product_group_key) || new Set();
+    group.add(c.signature);
+    signatures.set(item.product_group_key, group);
+  }
   const ids = new Map();
-  for (const path of paths) {
+  for (const c of identified.values()) {
+    if (c.issue || ids.has(c.path)) continue;
     try {
-      ids.set(normalizedCategoryPath(path), await verifiedShopifyCategoryUid(path));
+      ids.set(c.path, await verifiedShopifyCategoryUid(c.path));
     } catch {
-      // Shopify ideiglenes hiba esetén sem küldünk hibás kategóriát a CSV-be.
-      ids.set(normalizedCategoryPath(path), "");
+      ids.set(c.path, "");
     }
   }
-  return rows.map((item) => {
-    const path = productCategory(item);
-    const uid = path ? ids.get(normalizedCategoryPath(path)) || "" : "";
-    return {
-      ...item,
-      shopify_category_uid: uid,
-      validation_warnings: path && !uid && item.export_state === "valid"
-        ? [...item.validation_warnings,
-            `A Shopify nem igazolta a termékkategóriát: ${path}. A CSV-be üres kategória kerül, nem érvénytelen érték.`]
-        : item.validation_warnings,
-    };
+  return rows.map(item => {
+    const c = identified.get(item);
+    if (!c) return item;
+    const uid = ids.get(c.path);
+    const issue = c.issue || (signatures.get(item.product_group_key).size !== 1
+      ? "A variánsok kategóriája, típusa vagy célcsoportja eltér."
+      : !uid ? "A Shopify nem igazolta a kategóriát. Próbáld újra: " + c.path : "");
+    if (issue) return { ...item, export_state: "invalid", validation_errors: [...item.validation_errors, issue] };
+    return { ...item, shopify_category_uid: uid };
   });
 }
 
@@ -1775,6 +1387,7 @@ function googleProductCategoryForShopifyCategory(category) {
   return "";
 }
 
+
 function productRowsForItems(items, productStatus) {
   const byProduct = new Map();
   for (const item of items) {
@@ -1802,8 +1415,7 @@ function productRowsForItems(items, productStatus) {
     sortedItems.forEach((item, index) => {
       const first = index === 0;
       const title = text(item.shopify_title || item.title_ro);
-      const category = productCategory(item);
-      const type = text(item.subcategory_name_ro || item.product_type || item.category_name_ro);
+      const {path: category, type} = resolveAifShopifyClassification(item);
       const description = descriptionHtml(item);
       const seoDescription = plainText([item.description_ro, item.material].filter(Boolean).join(" ")).slice(0, 320);
       const row = {
@@ -2419,6 +2031,7 @@ export async function getAifShopifyProductExportCsv(client, exportId) {
   }
   // Old prepared CSVs were created before the complete-size-group safeguard.
   // Never let an older partial S/M-only CSV bypass the new export logic.
+  const liveById = new Map();
   if (exportableItems.length) {
     const savedVariantIds = new Set(exportableItems.map((row) => text(row.variant_id)));
     const liveSource = await loadExportCandidates(client, [...savedVariantIds], "all_model_variants");
@@ -2427,7 +2040,7 @@ export async function getAifShopifyProductExportCsv(client, exportId) {
     const live = normalizeExportRowsForOptions(liveSource.map(row => ({
       ...row, master_color_name: null, master_color_id: null, color_name: legacyExportColorName(row),
     })), groupMode);
-    const liveById = new Map(live.map((row) => [text(row.variant_id), row]));
+    for (const row of live) liveById.set(text(row.variant_id), row);
     const savedGroupKeys = new Set();
     for (const stored of exportableItems) {
       const liveRow = liveById.get(text(stored.variant_id));
@@ -2438,6 +2051,7 @@ export async function getAifShopifyProductExportCsv(client, exportId) {
           variantId: text(stored.variant_id),
         });
       }
+
       savedGroupKeys.add(text(liveRow.product_group_key));
     }
     const missingSiblings = live.filter((row) => savedGroupKeys.has(text(row.product_group_key))
@@ -2528,12 +2142,43 @@ export async function getAifShopifyProductExportCsv(client, exportId) {
         safeTitle = fallbacks[0];
       }
       first["Title"] = safeTitle;
-      if (text(first["Product category"])) {
-        try {
-          first["Product category"] = await verifiedShopifyCategoryUid(first["Product category"]);
-        } catch {
-          first["Product category"] = "";
+      // Compare the actual CSV against today's AllIn source, not a stale snapshot.
+      // Blank continuation cells are required and carry no extra decision.
+      let signature = "";
+      for (const {item, productRow} of group) {
+        const live = liveById.get(text(item.variant_id));
+        const c = exportClassification(live);
+        const uid = !c.issue && await verifiedShopifyCategoryUid(c.path);
+        const oldType = text(productRow.Type), oldUid = text(productRow["Product category"]);
+        const matches = uid && (!signature || signature === c.signature) &&
+          text(item.sku) === variantSku(live) && text(productRow.SKU) === text(item.sku) &&
+          first.Type === c.type && first["Product category"] === uid &&
+          (!oldType || oldType === c.type) && (!oldUid || oldUid === uid) &&
+          (productRow === first || (!text(productRow.Tags) && !text(productRow.Title))) &&
+          text(first["Google Shopping / Gender"]) === c.profile.gender &&
+          text(first["Google Shopping / Age group"]) === c.profile.ageGroup;
+        if (!matches) {
+          throw Object.assign(new Error("Elavult vagy bizonytalan CSV-besorolás (" + text(item.handle) +
+            "). Készíts új exportot. " + (c.issue || "")), {
+            code: "shopify_saved_export_classification_changed", variantId: text(item.variant_id),
+          });
         }
+        signature = c.signature;
+      }
+      // Preserve the saved non-category fields. Reject stale derived tags, too.
+      const current = liveById.get(text(group[0].item.variant_id));
+      const tagKey = value => String(value || "").split(",").map(normalizeKey).filter(Boolean).sort().join(",");
+      const expectedTags = buildTags({
+        ...current,
+        shopify_title: aifShopifyResolvedExportTitle(current).title,
+        // A saved option label belongs to its original export. A later master
+        // colour correction must not cause a false category discrepancy.
+        color_name: group[0].item.snapshot?.color ?? current.color_name,
+        supplier_color_name: "", master_color_name: null, master_color_id: null,
+      });
+      if (tagKey(first.Tags) !== tagKey(expectedTags)) {
+        throw Object.assign(new Error("A mentett CSV címkéi megváltoztak. Készíts új exportot: " + text(first["URL handle"])),
+          { code: "shopify_saved_export_tags_changed" });
       }
       if (text(first["SEO title"]) && !aifShopifyHumanExportTitle(first["SEO title"])) {
         first["SEO title"] = safeTitle.slice(0, 70);
@@ -2644,7 +2289,7 @@ async function loadShopifyVariantsByExactSku(skuValue) {
         barcode
         title
         inventoryItem { id }
-        product { id title status handle category { id name fullName } }
+        product { id title status handle productType category { id name fullName isArchived } }
       }
     }
   }`;
@@ -2676,7 +2321,7 @@ async function loadAllShopifyVariants() {
         barcode
         title
         inventoryItem { id }
-        product { id title status handle category { id name fullName } }
+        product { id title status handle productType category { id name fullName isArchived } }
       }
     }
   }`;
@@ -2686,6 +2331,10 @@ async function loadAllShopifyVariants() {
   for (let page = 0; page < 200; page += 1) {
     const response = await shopifyGraphql(query, { first: 250, after });
     const connection = response.data?.productVariants;
+    if (!Array.isArray(connection?.nodes) || typeof connection.pageInfo?.hasNextPage !== "boolean") {
+      throw Object.assign(new Error("Hiányos Shopify-katalógus. Az ellenőrzés leállt."),
+        { code: "shopify_export_incomplete_remote_catalog" });
+    }
     variants.push(...(connection?.nodes || []));
     if (!connection?.pageInfo?.hasNextPage) break;
     const nextCursor = text(connection?.pageInfo?.endCursor);
@@ -4279,141 +3928,15 @@ async function taxonomyCategoryByPath(path, cache) {
     candidates.push(...(response.data?.taxonomy?.categories?.nodes || []));
   }
 
-  const deduped = Array.from(
-    new Map(candidates.map((row) => [text(row?.id), row])).values()
-  ).filter((row) => text(row?.id) && !row?.isArchived);
-
-  const wantedKey = normalizedCategoryPath(wanted);
-  const exact = deduped.find((row) => normalizedCategoryPath(row?.fullName) === wantedKey);
-
-  const suffix = exact || deduped
-    .filter((row) => normalizeKey(row?.name) === normalizeKey(leaf))
-    .sort((a, b) => {
-      const aPath = normalizedCategoryPath(a?.fullName);
-      const bPath = normalizedCategoryPath(b?.fullName);
-      const aScore = aPath.endsWith(`> ${normalizeKey(leaf)}`) ? 1 : 0;
-      const bScore = bPath.endsWith(`> ${normalizeKey(leaf)}`) ? 1 : 0;
-      return bScore - aScore;
-    })[0] || null;
-
-  cache?.set(cacheKey, suffix);
-  return suffix;
-}
-
-
-function shouldRepairExistingShopifyCategory(task) {
-  const currentId = text(task?.categoryId);
-  const currentName = text(task?.categoryName);
-  const desired = text(task?.desiredCategoryPath);
-
-  if (!desired) return false;
-
-  // Empty category: safe to set.
-  if (!currentId && !currentName) return true;
-
-  // Archived Shopify taxonomy IDs must be migrated.
-  if (/\/archived-/i.test(currentId)) return true;
-
-  // Very broad Clothing Accessories is safe to refine only when the product is
-  // unmistakably underwear/boxer from our own catalog data.
-  if (
-    normalizedCategoryPath(currentName) === normalizedCategoryPath("Apparel & Accessories > Clothing Accessories") &&
-    /boxer briefs$/i.test(desired)
-  ) {
-    return true;
+  const exact = new Map();
+  for (const row of candidates) {
+    if (row?.isArchived !== false || normalizedCategoryPath(row.fullName) !== cacheKey) continue;
+    if (!/^gid:\/\/shopify\/TaxonomyCategory\/[a-z]{1,4}-\d+(?:-\d+)*$/i.test(row.id)) continue;
+    exact.set(row.id, row);
   }
-
-  // A broad Shoes kategória biztonságosan finomítható Slippersre,
-  // ha az AllIn adat egyértelműen Papuci / Slapi / Flipflop.
-  if (
-    normalizedCategoryPath(currentName) ===
-      normalizedCategoryPath("Apparel & Accessories > Shoes") &&
-    normalizedCategoryPath(desired) ===
-      normalizedCategoryPath("Apparel & Accessories > Shoes > Slippers")
-  ) {
-    return true;
-  }
-
-  // Legacy / supplier classification can incorrectly leave an unmistakable
-  // jacket in Dresses. If productCategory() now confidently resolves the
-  // product as Coats & Jackets, this specific correction is safe.
-  if (
-    normalizedCategoryPath(currentName) ===
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") &&
-    normalizedCategoryPath(desired) ===
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Outerwear > Coats & Jackets")
-  ) {
-    return true;
-  }
-
-  // Legacy / supplier classification can also leave a real T-Shirt in Dresses.
-  // If productCategory() confidently resolves it as T-Shirts, repair it.
-  if (
-    normalizedCategoryPath(currentName) ===
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") &&
-    normalizedCategoryPath(desired) ===
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Clothing Tops > T-Shirts")
-  ) {
-    return true;
-  }
-
-  /*
-   * AIF_SAFE_CATEGORY_REPAIRS_V1
-   *
-   * Ezeknél a desired kategória már a saját product_type alapján készült,
-   * ezért a régi hibás Dresses / Pants besorolás biztonságosan javítható.
-   */
-  const currentKey = normalizedCategoryPath(currentName);
-  const desiredKey = normalizedCategoryPath(desired);
-
-  const safeRepairs = new Set([
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Clothing Tops > T-Shirts"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Clothing Tops > Hoodies"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Clothing Tops > Sweatshirts"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Clothing Tops"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Pants"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Pants > Leggings"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Shorts"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Swimwear > Swim Shorts"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Outerwear > Coats & Jackets"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Pants") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Shorts"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Outerwear > Vests"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Outerwear > Coats & Jackets") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Outerwear > Vests"),
-
-    normalizedCategoryPath("Apparel & Accessories > Clothing > Dresses") + "=>" +
-      normalizedCategoryPath("Apparel & Accessories > Clothing > Activewear")
-  ]);
-
-  if (safeRepairs.has(currentKey + "=>" + desiredKey)) {
-    return true;
-  }
-
-  // Never auto-reclassify an already valid, specific category unless one of
-  // the explicit safe repair rules above applies.
-  return false;
+  const category = exact.size === 1 ? exact.values().next().value : null;
+  cache?.set(cacheKey, category);
+  return category;
 }
 
 async function updateShopifyProductCategory(productId, categoryId) {
@@ -4440,7 +3963,7 @@ async function updateShopifyProductCategory(productId, categoryId) {
     product: {
       id: product,
       category,
-      deleteConflictingConstrainedMetafields: true,
+      deleteConflictingConstrainedMetafields: false,
     },
   });
 
@@ -4457,7 +3980,7 @@ async function updateShopifyProductCategory(productId, categoryId) {
     );
   }
 
-  return payload?.product?.category || null;
+  return payload?.product?.id === product ? payload.product.category || null : null;
 }
 
 
@@ -4801,7 +4324,7 @@ async function setShopifyProductMetadata({
       exactKey: "target-gender",
       aliases: ["Target gender", "Gender", "Célzott nem", "Nem", "Gen", "Sex"],
       preferredNamespaces: ["shopify"],
-      candidates: targetGenderCandidates(gender || audience),
+      candidates: gender ? targetGenderCandidates(gender) : [],
     },
     {
       field: "ageGroup",
@@ -4809,7 +4332,7 @@ async function setShopifyProductMetadata({
       exactKey: "age-group",
       aliases: ["Age group", "Korosztály", "Grupă de vârstă", "Grupa de varsta"],
       preferredNamespaces: ["shopify"],
-      candidates: ageGroupCandidates(ageGroup || gender || audience),
+      candidates: ageGroup ? ageGroupCandidates(ageGroup) : [],
     },
     {
       field: "audience",
@@ -4817,13 +4340,13 @@ async function setShopifyProductMetadata({
       exactKey: "public",
       aliases: ["Public", "Audience", "Public țintă", "Target audience"],
       preferredNamespaces: ["custom"],
-      candidates: audienceCandidates(audience),
+      candidates: audience ? audienceCandidates(audience) : [],
     },
     {
       field: "style",
       aliases: ["Stil", "Style"],
       preferredNamespaces: ["custom"],
-      candidates: styleCandidates(style),
+      candidates: style ? styleCandidates(style) : [],
     },
   ];
 
@@ -5033,6 +4556,9 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
        e.*,
        b.name AS live_brand_name,
        b.code AS live_brand_code,
+       m.title_ro AS live_title_ro, m.shopify_title AS live_shopify_title,
+       c.name_hu AS live_category_name_hu, c.code AS live_category_code,
+       subc.name_hu AS live_subcategory_name_hu, subc.code AS live_subcategory_code,
        v.color_name AS live_color_name,
        v.color_code,
        aif_master.name_ro AS master_color_name,
@@ -5080,6 +4606,18 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
   const errorItems = [];
   const prpVariantIds = [];
   const productTasks = new Map();
+  // Check completeness on both sides, including variants that did not match.
+  const sourceCounts = new Map(), remoteMembers = new Map();
+  for (const item of itemsResult.rows) {
+    const handle = text(item.handle);
+    sourceCounts.set(handle, (sourceCounts.get(handle) || 0) + 1);
+  }
+  for (const variant of shopifyVariants) {
+    const id = text(variant.product?.id);
+    const members = remoteMembers.get(id) || new Set();
+    members.add(text(variant.id));
+    remoteMembers.set(id, members);
+  }
   for (const item of itemsResult.rows) {
     const sku = normalizeKey(item.sku);
     // A teljes katalógus lapozott listája időnként régi vagy átmeneti találatot adhat.
@@ -5120,6 +4658,11 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
     }
 
     try {
+      if (item.color_source_active !== true || !text(item.handle) ||
+          text(item.handle) !== text(variant.product?.handle) || text(item.sku) !== text(variant.sku) ||
+          (text(variant.barcode) && text(variant.barcode) !== text(item.sku))) {
+        throw new Error("Eltérő Shopify-hivatkozás, inaktív AllIn-forrás vagy megváltozott vonalkód. Ellenőrizd a párosítást.");
+      }
       await client.query(
         `INSERT INTO aif_shopify_variant_map (
            variant_id, sku, shopify_product_id, shopify_variant_id, shopify_inventory_item_id,
@@ -5159,6 +4702,21 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
       if (!metadataOnly && options.enqueueStock !== false) {
         await enqueueInitialMiercureaProductExportStock(client, item.variant_id, item.snapshot?.availableQty, "product_export_reconcile");
       }
+      const live = {
+        gender: item.live_gender, product_type: item.live_product_type,
+        category_name_ro: item.live_category_name_ro, category_name_hu: item.live_category_name_hu,
+        category_code: item.live_category_code, subcategory_name_ro: item.live_subcategory_name_ro,
+        subcategory_name_hu: item.live_subcategory_name_hu, subcategory_code: item.live_subcategory_code,
+        shopify_title: item.live_shopify_title, title_ro: item.live_title_ro,
+        brand_name: item.live_brand_name, brand_code: item.live_brand_code, model_code: item.live_model_code,
+        supplier_product_code: item.live_supplier_product_code, internal_sku: item.live_internal_sku,
+      };
+      const c = exportClassification(live);
+      const current = variant.product;
+      const remoteIssue = !["ACTIVE", "DRAFT"].includes(current.status) ? "A Shopify-termék állapota nem kezelhető automatikusan."
+        : current.productType !== c.type ? "A Shopify terméktípusa eltér az AllIn besorolásától."
+        : current.category !== null && (!current.category?.id || current.category?.isArchived !== false ||
+            current.category.fullName !== c.path) ? "Eltérő, archivált vagy ismeretlen Shopify-kategória." : "";
       const taskData = {
         productId,
         modelId: item.model_id,
@@ -5166,84 +4724,11 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
         colors: exportMetadataColors(item, variant),
         sizes: unique([text(item.snapshot?.size), text(item.live_size)]),
         materials: unique([text(item.snapshot?.material), text(item.live_material)]),
-        genders: unique([
-          shopifyGenderForRow({
-            gender: text(item.snapshot?.gender || item.live_gender),
-            shopify_title: text(item.snapshot?.title),
-            title_ro: text(item.snapshot?.title),
-            category_name_ro: text(item.snapshot?.categoryNameRo || item.live_category_name_ro),
-            category_name_hu: text(item.snapshot?.categoryNameHu),
-            category_code: text(item.snapshot?.categoryCode),
-            subcategory_name_ro: text(item.snapshot?.subcategoryNameRo || item.live_subcategory_name_ro),
-            subcategory_name_hu: text(item.snapshot?.subcategoryNameHu),
-            subcategory_code: text(item.snapshot?.subcategoryCode),
-            product_type: text(item.snapshot?.productType || item.live_product_type),
-            brand_name: text(item.snapshot?.brand || item.live_brand_name),
-            brand_code: text(item.snapshot?.brandCode || item.live_brand_code),
-            model_code: text(item.live_model_code),
-            productCode: text(item.snapshot?.productCode),
-            supplier_product_code: text(item.live_supplier_product_code),
-            supplier_variant_code: text(item.live_supplier_variant_code),
-            internal_sku: text(item.live_internal_sku),
-          }),
-        ]),
-        ageGroups: unique([
-          shopifyAgeGroupForRow({
-            gender: text(item.snapshot?.gender || item.live_gender),
-            shopify_title: text(item.snapshot?.title),
-            title_ro: text(item.snapshot?.title),
-            category_name_ro: text(item.snapshot?.categoryNameRo || item.live_category_name_ro),
-            category_name_hu: text(item.snapshot?.categoryNameHu),
-            category_code: text(item.snapshot?.categoryCode),
-            subcategory_name_ro: text(item.snapshot?.subcategoryNameRo || item.live_subcategory_name_ro),
-            subcategory_name_hu: text(item.snapshot?.subcategoryNameHu),
-            subcategory_code: text(item.snapshot?.subcategoryCode),
-            product_type: text(item.snapshot?.productType || item.live_product_type),
-            brand_name: text(item.snapshot?.brand || item.live_brand_name),
-            brand_code: text(item.snapshot?.brandCode || item.live_brand_code),
-            model_code: text(item.live_model_code),
-            productCode: text(item.snapshot?.productCode),
-            supplier_product_code: text(item.live_supplier_product_code),
-            supplier_variant_code: text(item.live_supplier_variant_code),
-            internal_sku: text(item.live_internal_sku),
-          }),
-        ]),
-        audience: shopifyAudience({
-          gender: text(item.snapshot?.gender || item.live_gender),
-          shopify_title: text(item.snapshot?.title),
-          title_ro: text(item.snapshot?.title),
-          category_name_ro: text(item.snapshot?.categoryNameRo || item.live_category_name_ro),
-          category_name_hu: text(item.snapshot?.categoryNameHu),
-          category_code: text(item.snapshot?.categoryCode),
-          subcategory_name_ro: text(item.snapshot?.subcategoryNameRo || item.live_subcategory_name_ro),
-          subcategory_name_hu: text(item.snapshot?.subcategoryNameHu),
-          subcategory_code: text(item.snapshot?.subcategoryCode),
-          product_type: text(item.snapshot?.productType || item.live_product_type),
-          brand_name: text(item.snapshot?.brand || item.live_brand_name),
-          brand_code: text(item.snapshot?.brandCode || item.live_brand_code),
-          model_code: text(item.live_model_code),
-          productCode: text(item.snapshot?.productCode),
-          supplier_product_code: text(item.live_supplier_product_code),
-          supplier_variant_code: text(item.live_supplier_variant_code),
-          internal_sku: text(item.live_internal_sku),
-        }),
-        style: text(item.snapshot?.style) || shopifyStyle({
-          brand_name: item.live_brand_name,
-          category_name_ro: item.live_category_name_ro,
-          subcategory_name_ro: item.live_subcategory_name_ro,
-          product_type: item.live_product_type,
-        }),
-        desiredCategoryPath: productCategory({
-          shopify_title: text(item.snapshot?.title),
-          title_ro: text(item.snapshot?.title),
-          category_name_ro: text(item.snapshot?.categoryNameRo || item.live_category_name_ro),
-          category_name_hu: text(item.snapshot?.categoryNameHu),
-          category_code: text(item.snapshot?.categoryCode),
-          subcategory_name_ro: text(item.snapshot?.subcategoryNameRo || item.live_subcategory_name_ro),
-          subcategory_name_hu: text(item.snapshot?.subcategoryNameHu),
-          subcategory_code: text(item.snapshot?.subcategoryCode),
-          product_type: text(item.snapshot?.productType || item.live_product_type),
-        }) || text(item.snapshot?.productCategory),
+        genders: [c.profile.gender], ageGroups: [c.profile.ageGroup], audience: c.profile.audience,
+        style: shopifyStyle(live),
+        desiredCategoryPath: c.path, desiredType: c.type, signature: c.signature,
+        classificationIssue: c.issue || remoteIssue,
+        handle: text(item.handle), members: [variantId], newImport: item.item_status === "exported_pending",
         categoryId: text(variant.product?.category?.id),
         categoryName: text(variant.product?.category?.fullName || variant.product?.category?.name),
         currentStatus: text(variant.product?.status),
@@ -5258,11 +4743,12 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
         materials: unique([...(existingTask.materials || []), ...taskData.materials]),
         genders: unique([...(existingTask.genders || []), ...taskData.genders]),
         ageGroups: unique([...(existingTask.ageGroups || []), ...taskData.ageGroups]),
-        audience: existingTask.audience || taskData.audience,
-        style: existingTask.style || taskData.style,
-        desiredCategoryPath: existingTask.desiredCategoryPath || taskData.desiredCategoryPath,
-        categoryId: existingTask.categoryId || taskData.categoryId,
-        categoryName: existingTask.categoryName || taskData.categoryName,
+        members: [...existingTask.members, variantId],
+        newImport: existingTask.newImport && taskData.newImport,
+        classificationIssue: existingTask.classificationIssue || taskData.classificationIssue ||
+          (existingTask.signature !== taskData.signature || existingTask.handle !== taskData.handle ||
+            existingTask.categoryId !== taskData.categoryId || existingTask.currentStatus !== taskData.currentStatus
+            ? "A variánsok besorolása vagy Shopify-állapota eltér." : ""),
       } : taskData);
       mapped += 1;
       if (!metadataOnly) prpVariantIds.push(item.variant_id);
@@ -5345,61 +4831,53 @@ export async function reconcileAifShopifyProductExport(client, exportId, options
 
   for (const task of productTasks.values()) {
     try {
-      if (!metadataOnly && exportRow.product_status === "active") {
+      const remote = remoteMembers.get(task.productId);
+      const complete = sourceCounts.get(task.handle) === task.members.length &&
+        remote?.size === task.members.length && new Set(task.members).size === remote.size &&
+        task.members.every(id => remote.has(id));
+      let issue = !complete ? "Hiányos Shopify-termékcsoport." : task.classificationIssue;
+      // Do not reclassify an existing category, even if a historical CSV disagrees.
+      // Only a new, unclassified draft can be completed during a normal import.
+      if (!issue && !task.categoryId) {
+        if (metadataOnly || task.currentStatus !== "DRAFT" || !task.newImport) {
+          issue = "A Shopify-kategória üres. Kézi ellenőrzés szükséges.";
+        } else {
+          try {
+            const target = await taxonomyCategoryByPath(task.desiredCategoryPath, taxonomyCategorySearchCache);
+            if (!target) throw new Error("Nem igazolható a Shopify-kategória.");
+            const updated = await updateShopifyProductCategory(task.productId, target.id);
+            if (updated?.id !== target.id || updated?.fullName !== task.desiredCategoryPath ||
+                updated?.isArchived !== false) throw new Error("A kategóriamentést a Shopify nem igazolta.");
+            task.categoryId = updated.id;
+            task.categoryName = updated.fullName;
+            categoryUpdatedProducts += 1;
+            metadataDefinitionCache.delete(updated.id);
+          } catch (error) {
+            issue = error?.message || "A kategória mentése sikertelen.";
+          }
+        }
+      }
+      if (issue) {
+        categorySkippedProducts += 1;
+        const entry = {
+          scope: "category", productId: task.productId, error: issue, reason: "category_review_required",
+          handle: task.handle, category: task.categoryName || null,
+          desiredCategoryPath: task.desiredCategoryPath, desiredType: task.desiredType,
+        };
+        if (!metadataOnly && exportRow.product_status === "active") productErrors.push(entry);
+        else productWarnings.push(entry);
+        if (!complete || !["DRAFT","ACTIVE"].includes(task.currentStatus)) continue;
+        // An independent colour/size sync must not reassign automatic collections.
+        task.audience = "";
+        task.genders = [];
+        task.ageGroups = [];
+        task.style = "";
+      } else if (!metadataOnly && exportRow.product_status === "active") {
         await activateShopifyProduct(task.productId, task.brand);
         activatedProducts += 1;
         if (onlinePublicationId) {
           const published = await publishShopifyProductToOnlineStore(task.productId, onlinePublicationId);
           if (published) publishedProducts += 1;
-        }
-      }
-
-      // Repair obsolete / overly broad Shopify categories before resolving
-      // category metafields. This is required for archived taxonomy IDs such as
-      // the old Socks category and for products that were exported into a broad
-      // parent category even though the model/title clearly identifies a leaf.
-      if (task.desiredCategoryPath && shouldRepairExistingShopifyCategory(task)) {
-        try {
-          const oldCategoryId = text(task.categoryId);
-          const desiredCategory = await taxonomyCategoryByPath(
-            task.desiredCategoryPath,
-            taxonomyCategorySearchCache,
-          );
-
-          if (desiredCategory?.id && text(desiredCategory.id) !== oldCategoryId) {
-            const updatedCategory = await updateShopifyProductCategory(
-              task.productId,
-              desiredCategory.id,
-            );
-            task.categoryId = text(updatedCategory?.id || desiredCategory.id);
-            task.categoryName = text(updatedCategory?.fullName || desiredCategory.fullName);
-            categoryUpdatedProducts += 1;
-
-            // A category changed, so applicable metafield definitions must be
-            // resolved fresh for both the old and the new category keys.
-            if (oldCategoryId) metadataDefinitionCache.delete(oldCategoryId);
-            if (task.categoryId) metadataDefinitionCache.delete(task.categoryId);
-          } else if (!desiredCategory?.id) {
-            categorySkippedProducts += 1;
-            productWarnings.push({
-              scope: "category",
-              productId: task.productId,
-              category: task.categoryName || task.categoryId || null,
-              reason: "taxonomy_category_not_found",
-              desiredCategoryPath: task.desiredCategoryPath,
-            });
-          }
-        } catch (error) {
-          categorySkippedProducts += 1;
-          productWarnings.push({
-            scope: "category",
-            productId: task.productId,
-            category: task.categoryName || task.categoryId || null,
-            reason: "category_update_failed",
-            desiredCategoryPath: task.desiredCategoryPath,
-            error: error?.message || String(error),
-            code: error?.code || null,
-          });
         }
       }
 
