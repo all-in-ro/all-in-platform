@@ -1822,6 +1822,8 @@ function incomingStrictSourceCategory(row: any, categories: AifCategoryOption[])
   const sourceKey = normMatchKey(source);
   const known = Object.entries(AIF_EXACT_IMPORT_TYPE_GROUPS).find(([k,aliases]) => [k,...aliases].some(v => normMatchKey(v) === sourceKey));
   const keys = new Set([source, ...(known?.[1] || [])].map(normMatchKey).filter(Boolean));
+  // Match the server's one-way fallback. The original RODESCR stays specific.
+  if (sourceKey === normMatchKey("Bluză termică")) keys.add(normMatchKey("Lenjerie de corp"));
   if (n._manualCategory || n._manualSubCategory) {
     const sub = incomingExactCategory(subs, n.subCategoryCode || n.subcategoryCode);
     const main = incomingExactCategory(roots, n.categoryCode || n.parentCategoryCode);
@@ -7152,7 +7154,7 @@ function AllInIncomingReception(_props: Props) {
                         <IncomingSmartSelect compact value={mainCategoryValue} onChange={(value) => updateRowField(globalIndex, "categoryCode", value)} placeholder="Nincs" ariaLabel="Főkategória" options={[{ value: "", label: "Nincs" }, ...(mainCategories.length ? mainCategories : activeCategories.filter((c) => !isSubcategoryOption(c))).map((c) => ({ value: String(c.code || c.id), label: categoryLabel(c) }))]} />
                       </label>
                       <label className={previewField}>
-                        <span className={compactFieldLabel} title={incomingSourceType(r) ? `Eredeti RODESCR: ${incomingSourceType(r)}` : "Alkategória / terméktípus"}>Alkat. / típus</span>
+                        <span className={compactFieldLabel} title={`${incomingSourceType(r) ? `Eredeti RODESCR: ${incomingSourceType(r)}` : "Alkategória / terméktípus"}\nMeglévő modellnél a raktárban beállított besorolás marad érvényben.`}>Alkat. / típus</span>
                         <IncomingSmartSelect compact value={subCategoryValue} onChange={(value) => updateRowField(globalIndex, "subCategoryCode", value)} placeholder="Nincs" invalid={Boolean((n as any).aifCategoryConflict)} ariaLabel="Alkategória / terméktípus" options={[{ value: "", label: "Nincs" }, ...subCategoryOptions.map((c) => ({ value: String(c.code || c.id), label: categoryLabel(c) }))]} />
                       </label>
                       <label className={previewField}>
