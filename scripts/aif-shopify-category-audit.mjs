@@ -6,9 +6,9 @@ import { resolveAifShopifyClassification as classify } from "../api/lib/aifShopi
 
 const help = `node scripts/aif-shopify-category-audit.mjs [--memberships] [--rules] [--all]
 Az aktív Shopify-termékeket és az AllIn-párosításokat vizsgálja. Csak olvas.
-  --memberships  Gyanús bekerülések keresése az ismert termékcsaládok kollekcióiban.
+  --memberships  Gyanús bekerülések és kihagyott tagságok az ismert termékcsaládokban.
   --rules  Az Akira II két tagsága és a kollekciók típus- és kategóriafeltételei.
-  --all    Az összes eltérést, bizonytalan és egyező terméket is kiírja.
+  --all    Az összes összevetést kiírja, tagságvizsgálatkor a kihagyott inaktívakat is.
 Kilépési kódok: 0 egyezés, 1 hiányos futás, 2 ellenőrizendő tételek.`;
 const akira = "gid://shopify/Product/11312615817543";
 const args = process.argv.slice(2);
@@ -109,7 +109,7 @@ function compare(rows, variants) {
   const remote=group(variants,v=>v.product?.id);
   const byId=group(rows,r=>r.shopify_variant_id), bySku=group(variants,v=>v.sku);
   const archiveByVariant=archiveCounts(rows,bySku);
-  const report=[], known=new Map(), archives=[];
+  const report=[], known=new Map(), excluded=new Map(), archives=[];
   const localSku=group(rows,r=>r.sku);
   let matches=0, differences=0, uncertain=0, inactive=0;
   for (const id of new Set([...remote.keys(),...local.keys()])) {
@@ -117,7 +117,11 @@ function compare(rows, variants) {
     check(vs.every(v=>v.product.status===p.status && v.product.handle===p.handle &&
       v.product.productType===p.productType && v.product.category?.fullName===p.category?.fullName),
       "Lapozás közben megváltozott egy Shopify-termék. Próbáld újra.");
-    if (p && p.status!=="ACTIVE") { inactive++; continue; }
+    if (p && p.status!=="ACTIVE") {
+      inactive++;
+      excluded.set(id,{status:p.status,handle:p.handle,reason:"Nem aktív Shopify-termék"});
+      continue;
+    }
     const model=[...new Set(rs.map(r=>r.model_code))].join(", ");
     const pairOK=v=>{
       const links=byId.get(v.id), r=links?.[0];
@@ -138,8 +142,10 @@ function compare(rows, variants) {
     issue ||= expected.issue || (!expected.path || !expected.type ? "Hiányos AllIn-besorolás" : "");
     const path=p?.category?.fullName ?? "", type=p?.productType ?? "";
     const mismatch=[];
-    if (issue) uncertain++;
-    else {
+    if (issue) {
+      uncertain++;
+      excluded.set(id,{status:p?.status,handle:p?.handle,reason:issue});
+    } else {
       known.set(id,{model, handle:p.handle, type:expected.type, path:expected.path});
       if (type!==expected.type) mismatch.push("típus");
       if (path!==expected.path) mismatch.push(path.startsWith(expected.path+" > ") ? "szűkebb kategória" : "kategória");
@@ -151,7 +157,12 @@ function compare(rows, variants) {
       let detail=p ? "\n  Shopify   "+(type || "–")+" · "+(path || "–") : "";
       if (issue && rs.length) detail+="\n  AllIn     "+
         [rs[0].category_name_ro,rs[0].subcategory_name_ro,rs[0].product_type].filter(Boolean).join(" / ");
-      if (mismatch.length) detail+="\n  AllIn     "+expected.type+" · "+expected.path;
+      if (mismatch.length) {
+        const r=rs[0];
+        detail+="\n  AllIn     "+expected.type+" · "+expected.path;
+        detail+="\n  Forrás    "+[r.category_name_ro,r.subcategory_name_ro].filter(Boolean).join(" / ")+
+          " · RODESCR "+(r.product_type || "–");
+      }
       report.push({rank:id===akira?0:mismatch.length?1:issue?2:3,line:line+detail});
     }
   }
@@ -162,7 +173,7 @@ function compare(rows, variants) {
   console.log("Külön kezelt archív SKU-sorok",archives.reduce((n,r)=>n+r.archív,0),"· érintett aktív termékek",archives.length);
   if (archives.length && args.includes("--all")) console.table(archives);
   if (differences) console.log("Az eltérés vizsgálandó. A szűkebb Shopify-kategória is lehet helyes.");
-  return {issues:differences+uncertain, known};
+  return {issues:differences+uncertain, known, excluded};
 }
 
 // Exact storefront handles. Allow related types in broader families. Ignore
@@ -179,7 +190,23 @@ const families=new Map(Object.entries({
   polar:["Polar"], treninguri:["Treninguri"], fuste:["Fuste"], rochii:["Rochii"], genti:["Genți"], rucsacuri:["Genți"], borsete:["Genți"]
 }));
 
-async function memberships(known) {
+function reportSkipped(skipped, excluded, count) {
+  console.log("Kihagyott tagságok összesen",count,"· egyedi termékek",skipped.size);
+  const byStatus=group(skipped.keys(),id=>excluded.get(id)?.status || "UNKNOWN");
+  for (const [status,ids] of byStatus) {
+    const total=ids.reduce((n,id)=>n+skipped.get(id).length,0);
+    console.log(status,"· egyedi termékek",ids.length,"· kihagyott tagságok",total);
+    if (status!=="ACTIVE" && status!=="UNKNOWN" && !args.includes("--all")) continue;
+    for (const id of ids) {
+      const entry=excluded.get(id);
+      const reason=status==="UNKNOWN" ? "ellenőrizendő · hiányzik a Shopify-variánslistából" : entry.reason;
+      const label=status==="UNKNOWN" ? id : entry.handle || id;
+      console.log("  "+[label,reason,skipped.get(id).join(", ")].join(" · "));
+    }
+  }
+}
+
+async function memberships(known, excluded) {
   const all=await pages("collections","handle",100);
   check(all.every(c=>c.handle),"Hiányos kollekciólista.");
   const family=c=>families.get(c.handle.replace(/-(copii|femei|barbati)$/,""));
@@ -187,13 +214,18 @@ async function memberships(known) {
   check(list.length,"Nincs azonosítható termékcsalád a kollekciók között.");
   console.log("Tagságvizsgálat ·",list.length,"kollekció");
   let compared=0, skipped=0, done=0;
-  const flags=[];
+  const flags=[], skippedByProduct=new Map();
   for (const c of list) {
     stage="tagság · "+c.handle;
     const types=family(c);
     for (const p of await pages("products","",100,c)) {
       const row=known.get(p.id);
-      if (!row) { skipped++; continue; }
+      if (!row) {
+        skipped++;
+        if (!skippedByProduct.has(p.id)) skippedByProduct.set(p.id,[]);
+        skippedByProduct.get(p.id).push(c.handle);
+        continue;
+      }
       compared++;
       const otherBag = (c.handle.startsWith("borsete") && row.path === "Luggage & Bags > Backpacks") ||
         (c.handle.startsWith("rucsacuri") && row.path === "Luggage & Bags > Fanny Packs");
@@ -205,6 +237,7 @@ async function memberships(known) {
   }
   console.log("Ellenőrzött tagság",compared,"· kihagyott",skipped,"· gyanús bekerülés",flags.length);
   for (const line of flags) console.log(line);
+  reportSkipped(skippedByProduct,excluded,skipped);
   console.log("Csak egyértelműen párosított aktív termékek meglévő tagságait vizsgáltuk. Az átfedés lehet szándékos.");
   return flags.length;
 }
@@ -271,9 +304,9 @@ async function main() {
     "Üres vagy hiányos Shopify-katalógus.");
   console.log(rows.length,"AllIn-párosítás ·",variants.length,"Shopify-variáns");
   stage="besorolás";
-  const {issues,known}=compare(rows,variants);
+  const {issues,known,excluded}=compare(rows,variants);
   stage="tagságok";
-  const suspicious=args.includes("--memberships") && await memberships(known);
+  const suspicious=args.includes("--memberships") && await memberships(known,excluded);
   stage="kollekciók";
   const membershipIssue=args.includes("--rules") && await rules();
   if (issues || membershipIssue || suspicious) process.exitCode=2;
